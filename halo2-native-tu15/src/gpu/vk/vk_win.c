@@ -8,6 +8,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 #include <wchar.h>
 
@@ -146,7 +147,7 @@ BOOL ReadProcessMemory(HANDLE p, const void *from, void *to, SIZE_T n, SIZE_T *d
     struct iovec local = { to, n }, remote = { (void *)from, n };
     ssize_t r;
     (void)p;
-    r = process_vm_readv(getpid(), &local, 1, &remote, 1, 0);
+    r = syscall(SYS_process_vm_readv, getpid(), &local, 1UL, &remote, 1UL, 0UL);
     if (done) *done = r > 0 ? (SIZE_T)r : 0;
     return r == (ssize_t)n;
 }

@@ -20,7 +20,13 @@
  * the SPIR-V.
  */
 #include <glslang/Public/ShaderLang.h>
+#ifdef VKD_SHADERC
+/* Android: glslang from the NDK's shaderc sources, whose default limits live in shaderc_util */
+#include <libshaderc_util/resources.h>
+static const TBuiltInResource *GetDefaultResources() { return &shaderc_util::kDefaultTBuiltInResource; }
+#else
 #include <glslang/Public/ResourceLimits.h>
+#endif
 #include <SPIRV/GlslangToSpv.h>
 
 #include <stdint.h>

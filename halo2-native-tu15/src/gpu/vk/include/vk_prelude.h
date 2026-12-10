@@ -89,6 +89,13 @@ NTSTATUS BCryptHash(void *alg, PUCHAR secret, ULONG nsecret, PUCHAR in, ULONG ni
 
 /* d3d11_backend.c calls these before it defines them (MSVC allows that). */
 #ifdef VKD_BACKEND_TU
+#include <math.h>
+#include "tex_pack.h"           /* included by the renderer only in debug builds; MSVC lets C call it undeclared */
+/* video/gpu_present.h is Windows-only: the calls the renderer makes (vk_present.c) */
+int gpu_present_shared_ready(uint32_t width, uint32_t height);
+int gpu_present_output_size(uint32_t *width, uint32_t *height);
+uint64_t xbox_FramebufferWindowNextFrameId(void);
+int gpu_present_submit_shared(HANDLE handle, uint32_t width, uint32_t height, uint64_t frame_id);
 static int rtlog_on(void);
 static int arbdbg(void);
 static uint32_t arbdbg_sum(uint32_t va, uint32_t pitch, uint32_t h);

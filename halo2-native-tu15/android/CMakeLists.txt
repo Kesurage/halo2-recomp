@@ -87,5 +87,31 @@ target_include_directories(h2server PRIVATE ${H2_ROOT}/src ${H2_RECOMP_DIR} ${XB
 target_compile_definitions(h2server PRIVATE H2_LINUX_SERVER=1 H2_ANDROID=1)
 target_compile_options(h2server PRIVATE -Wno-deprecated-declarations -Wno-int-conversion -Wno-incompatible-pointer-types -Wno-pointer-sign)
 target_link_libraries(h2server PRIVATE xboxrecomp OpenSSL::Crypto m dl log c++_static c++abi)  # c++: static SDL2s hidapi
+# Step 2: the PC renderer on Vulkan (src/gpu/vk), drawn with H2_GPU=1. H2_SHADERC: the NDK's shaderc sources built
+# with ndk-build (libshaderc_combined: glslang with HLSL, SPIRV-Tools), e.g. a copy of $NDK/sources/third_party/shaderc.
+set(H2_SHADERC "" CACHE PATH "shaderc source tree built with ndk-build (obj/local/arm64-v8a/libshaderc_combined.a)")
+if(H2_SHADERC)
+    enable_language(CXX)
+    set(VK_DIR ${H2_ROOT}/src/gpu/vk)
+    add_library(h2_vk OBJECT
+        ${H2_ROOT}/src/gpu/d3d11_backend.c ${H2_ROOT}/src/gpu/render_scale.c ${H2_ROOT}/src/gpu/fxaa.c
+        ${H2_ROOT}/src/gpu/smaa.c ${H2_ROOT}/src/gpu/texture_decode.c ${H2_ROOT}/src/gpu/texture_sampler.c
+        ${H2_ROOT}/src/gpu/tex_pack.c ${H2_ROOT}/src/gpu/shader_cache.c ${H2_ROOT}/src/perf_counters.c
+        ${VK_DIR}/d3d11_vk.c ${VK_DIR}/vk_bc.c ${VK_DIR}/vk_win.c ${VK_DIR}/vk_present.c)
+    target_include_directories(h2_vk BEFORE PRIVATE ${VK_DIR}/include ${H2_SERVER}/compat)
+    target_include_directories(h2_vk PRIVATE ${VK_DIR} ${H2_ROOT}/src ${H2_ROOT}/src/gpu ${H2_RECOMP_DIR}
+        ${XBOXRECOMP_DIR}/include ${XBOXRECOMP_DIR}/src ${XBOXRECOMP_DIR}/src/kernel ${XBOXRECOMP_DIR}/src/d3d
+        ${XBOXRECOMP_DIR}/src/video)
+    target_compile_definitions(h2_vk PRIVATE H2_LINUX_SERVER=1 H2_ANDROID=1 H2_VULKAN=1)
+    target_compile_options(h2_vk PRIVATE -w -include ${VK_DIR}/include/vk_prelude.h)
+    set_source_files_properties(${H2_ROOT}/src/gpu/d3d11_backend.c PROPERTIES COMPILE_DEFINITIONS VKD_BACKEND_TU=1)
+    add_library(h2_vk_hlsl OBJECT ${VK_DIR}/vk_hlsl.cpp)
+    target_compile_definitions(h2_vk_hlsl PRIVATE ENABLE_HLSL=1 ENABLE_OPT=1 VKD_SHADERC=1)
+    target_include_directories(h2_vk_hlsl PRIVATE ${VK_DIR} ${H2_SHADERC}/third_party/glslang
+        ${H2_SHADERC}/libshaderc_util/include ${H2_SHADERC}/third_party/spirv-tools/include)
+    target_sources(h2server PRIVATE $<TARGET_OBJECTS:h2_vk> $<TARGET_OBJECTS:h2_vk_hlsl>)
+    target_compile_definitions(h2server PRIVATE H2_VULKAN=1)
+    target_link_libraries(h2server PRIVATE ${H2_SHADERC}/obj/local/arm64-v8a/libshaderc_combined.a vulkan)
+endif()
 # the Windows sources' #pragma comment(lib, "ws2_32.lib") etc.: lld honours them on ELF unless told not to
 target_link_options(h2server PRIVATE -Wl,--no-dependent-libraries)
