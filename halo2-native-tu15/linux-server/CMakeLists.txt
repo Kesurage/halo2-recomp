@@ -48,13 +48,15 @@ set(H2_SERVER_SOURCES
     ${H2_ROOT}/src/h2_release.c
     ${CMAKE_CURRENT_SOURCE_DIR}/compat/win_shim.c
     ${CMAKE_CURRENT_SOURCE_DIR}/server_stubs.c
+    ${H2_ROOT}/src/gpu/vsh_hlsl.c
+    ${H2_ROOT}/src/gpu/rc_hlsl.c
     ${CMAKE_CURRENT_SOURCE_DIR}/server_main.c
     ${CMAKE_CURRENT_SOURCE_DIR}/tray_linux.c
     ${CMAKE_CURRENT_SOURCE_DIR}/disc_setup.c
 )
 add_executable(h2server ${H2_SERVER_SOURCES} $<TARGET_OBJECTS:h2_gen>)
 target_include_directories(h2server BEFORE PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/compat)
-target_include_directories(h2server PRIVATE ${H2_ROOT}/src ${H2_ROOT}/src/recomp ${XBOXRECOMP_DIR}/include ${XBOXRECOMP_DIR}/src
+target_include_directories(h2server PRIVATE ${H2_ROOT}/src ${H2_ROOT}/src/recomp ${XBOXRECOMP_DIR}/include ${XBOXRECOMP_DIR}/src ${XBOXRECOMP_DIR}/src/kernel
     ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_definitions(h2server PRIVATE H2_LINUX_SERVER=1)
 target_compile_options(h2server PRIVATE -Wno-deprecated-declarations -Wno-int-conversion -Wno-incompatible-pointer-types -Wno-pointer-sign)

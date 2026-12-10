@@ -73,6 +73,8 @@ set(H2_SERVER_SOURCES
     ${H2_ROOT}/src/h2_release.c
     ${H2_SERVER}/compat/win_shim.c
     ${H2_SERVER}/server_stubs.c
+    ${H2_ROOT}/src/gpu/vsh_hlsl.c
+    ${H2_ROOT}/src/gpu/rc_hlsl.c
     ${H2_SERVER}/server_main.c
     ${H2_SERVER}/tray_linux.c
     ${H2_SERVER}/disc_setup.c
@@ -80,7 +82,7 @@ set(H2_SERVER_SOURCES
 find_package(OpenSSL REQUIRED)
 add_executable(h2server ${H2_SERVER_SOURCES} $<TARGET_OBJECTS:h2_gen>)
 target_include_directories(h2server BEFORE PRIVATE ${H2_SERVER}/compat)
-target_include_directories(h2server PRIVATE ${H2_ROOT}/src ${H2_RECOMP_DIR} ${XBOXRECOMP_DIR}/include ${XBOXRECOMP_DIR}/src
+target_include_directories(h2server PRIVATE ${H2_ROOT}/src ${H2_RECOMP_DIR} ${XBOXRECOMP_DIR}/include ${XBOXRECOMP_DIR}/src ${XBOXRECOMP_DIR}/src/kernel
     ${H2_SERVER} ${H2_OPENSSL}/include)
 target_compile_definitions(h2server PRIVATE H2_LINUX_SERVER=1 H2_ANDROID=1)
 target_compile_options(h2server PRIVATE -Wno-deprecated-declarations -Wno-int-conversion -Wno-incompatible-pointer-types -Wno-pointer-sign)

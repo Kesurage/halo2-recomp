@@ -110,7 +110,45 @@ static void null_clear(const Nv2aSurface *s, const Nv2aRenderState *rs, uint32_t
 static void null_draw(const Nv2aSurface *s, const Nv2aBatch *b) { (void)s; (void)b; }
 static void null_flip(void) {}
 static void null_xdraw(const Nv2aSurface *s, const Nv2aXBatch *b) { (void)s; (void)b; }
-static int null_xdraw_vsh(const Nv2aSurface *s, const Nv2aXVsBatch *b) { (void)s; (void)b; return 1; }
+/* H2_VSH_DUMP=<dir>: write each distinct vertex program as the HLSL the PC renderer would compile
+ * (gpu_vsh_hlsl), for testing the shaders on other GPU APIs (the Android experiment). */
+#include "gpu/vsh_hlsl.h"
+static void vsh_dump(const Nv2aXVsBatch *b)
+{
+    static const char *dir;
+    static int checked, n;
+    static uint64_t seen[4096];
+    static char src[256 * 1024];
+    uint8_t conv[16] = {0};
+    uint64_t h = 1469598103934665603ull;
+    uint32_t i, k;
+    if (!checked) { checked = 1; dir = getenv("H2_VSH_DUMP"); if (dir && !*dir) dir = NULL; }
+    if (!dir || !b->program || n >= 4096) return;
+    if (b->nstreams)
+        for (k = 0; k < b->ninputs && k < 16; k++) {
+            uint8_t c = b->in[k].conv;
+            switch (c >> 4) {
+            case NV2A_XVS_COLOR: case NV2A_XVS_UBYTE: case NV2A_XVS_SHORT: case NV2A_XVS_CMP:
+            case NV2A_XVS_SHORT_NORM: conv[k] = c; break;
+            default: break;
+            }
+        }
+    for (i = 0; i < b->ninstr; i++)
+        for (k = 0; k < 4; k++) h = (h ^ b->program[i][k]) * 1099511628211ull;
+    h = (h ^ b->input_mask) * 1099511628211ull;
+    for (k = 0; k < 16; k++) h = (h ^ conv[k]) * 1099511628211ull;
+    for (i = 0; i < (uint32_t)n; i++)
+        if (seen[i] == h) return;
+    seen[n++] = h;
+    {
+        size_t len = gpu_vsh_hlsl(b->program, b->ninstr, b->input_mask, conv, 0, src, sizeof src);
+        char path[512];
+        FILE *f;
+        snprintf(path, sizeof path, "%s/vsh_%016llX.hlsl", dir, (unsigned long long)h);
+        if (len && (f = fopen(path, "wb")) != NULL) { fwrite(src, 1, len, f); fclose(f); }
+    }
+}
+static int null_xdraw_vsh(const Nv2aSurface *s, const Nv2aXVsBatch *b) { (void)s; vsh_dump(b); return 1; }
 static int null_raw_ok(void) { return 1; }
 static const Nv2aBackend s_null_backend = { null_clear, null_draw, null_flip };
 static const Nv2aBackendExt s_null_backend_ext = { null_xdraw, null_xdraw_vsh, NULL, null_raw_ok, NULL,
