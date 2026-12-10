@@ -6,6 +6,8 @@
 
 #include <stdint.h>
 #include "vk_core.h"
+#include "nv2a_backend.h"
+#include "texture_decode.h"   /* GpuTextureLayout (with VKR_NO_D3D: no D3D parts) */
 
 #ifdef __cplusplus
 extern "C" {
@@ -30,9 +32,10 @@ unsigned vkr_texture_sampler_info(VkSamplerCreateInfo *ci, uint32_t addr_u, uint
                                   uint32_t control0, unsigned levels, int enable_mips, int aniso_level);
 
 /* texture_decode: guest texels to an image (CPU decode; swizzled and palettised formats) */
-typedef struct { int unavailable; } GpuTextureDecoder;
-struct GpuTextureLayoutTag;
-int vkr_texture_decode(GpuTextureDecoder *decoder, const Nv2aTexture *texture, const void *layout,
+typedef struct { VkrShader *shader; int unavailable; } GpuTextureDecoder;
+/* same contract as gpu_texture_decode (texture_decode.c): *output is a new image holding every
+ * face and level of the layout, decoded; 1 on success */
+int vkr_texture_decode(GpuTextureDecoder *decoder, const Nv2aTexture *texture, const GpuTextureLayout *layout,
                        const void *bytes, size_t byte_count, const void *palette, unsigned palette_entries,
                        VkrImage **output);
 

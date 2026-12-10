@@ -86,8 +86,6 @@ extern ptrdiff_t xbox_GetMemoryOffset(void);
 
 #define GUEST(va) ((uint8_t *)((uintptr_t)(va) + xbox_GetMemoryOffset()))
 
-static ID3D11Device *s_dev;
-static ID3D11DeviceContext *s_ctx;
 enum GuestReadKind {
     GUEST_READ_SURFACE,
     GUEST_READ_DEPTH,
@@ -95,23 +93,242 @@ enum GuestReadKind {
     GUEST_READ_PALETTE,
     GUEST_READ_KINDS
 };
+
+/* ---- Vulkan draw state ----------------------------------------------------
+ *
+ * The PC renderer kept fixed-function state in D3D11 state objects and bound everything on an
+ * immediate context. Here the same pieces are plain Vulkan-shaped structs, cached by the renderer
+ * exactly as before (so "same pointer" still means "same state"), and R below is the state the
+ * next draw uses. rs_draw turns it into a pipeline key (vk_core caches the pipelines), pushes the
+ * descriptors and records the draw. */
+typedef struct { VkPipelineColorBlendAttachmentState a; } RBlend;
+typedef struct { uint8_t test, write, op, stencil; VkStencilOpState front, back; } RDepth;
+typedef struct {
+    uint8_t cull;               /* VkCullModeFlags */
+    uint8_t front_ccw, depth_clip, scissor, bias;
+    float bias_const, bias_slope, bias_clamp;
+} RRaster;
+typedef struct { char name[24]; VkFormat format; uint32_t slot, offset; } RInputEl;  /* name: SEMANTIC<index> */
+typedef struct { uint32_t n; RInputEl el[16]; } RLayout;
+/* A constant buffer: written on the CPU, copied into the batch's ring when a draw uses it changed. */
+typedef struct { uint8_t *data; uint32_t size; int dirty; VkBuffer buf; VkDeviceSize off; } RCBuf;
+
+static struct {
+    VkrDraw d;                  /* shaders, views, samplers, vertex/index buffers, viewport */
+    const RBlend *blend;
+    const RDepth *depth;
+    const RRaster *raster;
+    const RLayout *il;
+    VkPrimitiveTopology topology;
+    uint32_t vb_stride[16];
+    RCBuf *cb[VKD_STAGES][8];
+    VkRect2D scissor;           /* applied when the raster state enables scissoring */
+} R;
+
+static RCBuf *rcb_create(uint32_t size)
+{
+    RCBuf *cb = (RCBuf *)calloc(1, sizeof *cb);
+    if (!cb) return NULL;
+    cb->size = (size + 15) & ~15u;
+    cb->data = (uint8_t *)calloc(1, cb->size);
+    if (!cb->data) { free(cb); return NULL; }
+    cb->dirty = 1;
+    return cb;
+}
+static void rcb_release(RCBuf *cb) { if (cb) { free(cb->data); free(cb); } }
+/* the CPU copy, for writing (the next draw that uses it sends it) */
+static void *rcb_map(RCBuf *cb) { cb->dirty = 1; return cb->data; }
+static void rcb_update(RCBuf *cb, const void *p, uint32_t n)
+{
+    if (n > cb->size) n = cb->size;
+    memcpy(cb->data, p, n);
+    cb->dirty = 1;
+}
+static int rcb_send(RCBuf *cb)
+{
+    void *p;
+    if (!cb->dirty && cb->buf) return 1;
+    p = vkr_ring_alloc(cb->size, 256, &cb->buf, &cb->off);
+    if (!p) return 0;
+    memcpy(p, cb->data, cb->size);
+    cb->dirty = 0;
+    return 1;
+}
+/* the ring is per batch: every new batch needs the data again */
+static void rcb_batch_changed(void)
+{
+    static uint64_t serial;
+    unsigned s, i;
+    if (serial == vkr_serial()) return;
+    serial = vkr_serial();
+    for (s = 0; s < VKD_STAGES; s++)
+        for (i = 0; i < 8; i++)
+            if (R.cb[s][i]) R.cb[s][i]->dirty = 1;
+}
+
+static void rs_reset(void)
+{
+    memset(&R, 0, sizeof R);
+    R.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+}
+static void rs_vs(VkrShader *s) { R.d.vs = s; }
+static void rs_gs(VkrShader *s) { R.d.gs = s; }
+static void rs_ps(VkrShader *s) { R.d.ps = s; }
+static void rs_layout(const RLayout *il) { R.il = il; }
+static void rs_topology(VkPrimitiveTopology t) { R.topology = t; }
+static void rs_vb(unsigned slot, VkBuffer b, VkDeviceSize off, uint32_t stride)
+{
+    if (slot >= 16) return;
+    R.d.vb[slot] = b;
+    R.d.vb_off[slot] = off;
+    R.vb_stride[slot] = stride;
+}
+static void rs_ib(VkBuffer b, VkDeviceSize off, VkIndexType type) { R.d.ib = b; R.d.ib_off = off; R.d.ib_type = type; }
+static void rs_cb(unsigned stage, unsigned slot, RCBuf *cb) { if (slot < 8) R.cb[stage][slot] = cb; }
+static void rs_srv(unsigned stage, unsigned slot, VkImageView v) { if (slot < 16) { R.d.srv[stage][slot] = v; R.d.texel[stage][slot] = VK_NULL_HANDLE; } }
+static void rs_texel(unsigned stage, unsigned slot, VkBufferView v) { if (slot < 16) { R.d.texel[stage][slot] = v; R.d.srv[stage][slot] = VK_NULL_HANDLE; } }
+static void rs_sampler(unsigned stage, unsigned slot, VkSampler s) { if (slot < 8) R.d.smp[stage][slot] = s; }
+static void rs_blend(const RBlend *b, const float factor[4])
+{
+    R.blend = b;
+    if (factor) memcpy(R.d.blend_const, factor, sizeof R.d.blend_const);
+}
+static void rs_depth(const RDepth *d, uint32_t ref) { R.depth = d; R.d.stencil_ref = ref; }
+static void rs_raster(const RRaster *r) { R.raster = r; }
+static void rs_viewport(float x, float y, float w, float h, float min_z, float max_z)
+{
+    R.d.viewport.x = x; R.d.viewport.y = y; R.d.viewport.width = w; R.d.viewport.height = h;
+    R.d.viewport.minDepth = min_z; R.d.viewport.maxDepth = max_z;
+}
+static void rs_scissor(int32_t left, int32_t top, int32_t right, int32_t bottom)
+{
+    R.scissor.offset.x = left;
+    R.scissor.offset.y = top;
+    R.scissor.extent.width = right > left ? (uint32_t)(right - left) : 0;
+    R.scissor.extent.height = bottom > top ? (uint32_t)(bottom - top) : 0;
+}
+/* one colour target (NULL: none) and a depth target (NULL: none); views NULL: the whole image */
+static void rs_targets(VkrImage *color, VkImageView color_view, VkrImage *depth, VkImageView depth_view)
+{
+    vkr_set_targets(&color, &color_view, color ? 1 : 0, depth, depth_view);
+}
+/* a texel-buffer view (cached on nothing: the caller keeps it) */
+static VkBufferView rs_texel_view(VkBuffer b, VkFormat f, VkDeviceSize off, VkDeviceSize range)
+{
+    VkBufferViewCreateInfo ci = { VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO };
+    VkBufferView v = VK_NULL_HANDLE;
+    ci.buffer = b;
+    ci.format = f;
+    ci.offset = off;
+    ci.range = range;
+    vkCreateBufferView(vkr.dev, &ci, NULL, &v);
+    return v;
+}
+
+static int rs_prepare(void)
+{
+    VkrDraw *d = &R.d;
+    VkrPipeKey *k = &d->key;
+    uint32_t i, s, used = 0;
+    if (!d->vs) return 0;
+    rcb_batch_changed();
+    memset(k, 0, sizeof *k);
+    k->topology = (uint32_t)R.topology;
+    if (R.il) {
+        for (i = 0; i < R.il->n && k->nattr < 16; i++) {
+            const RInputEl *e = &R.il->el[i];
+            uint32_t j;
+            for (j = 0; j < d->vs->info.ninputs; j++)
+                if (!strcasecmp(d->vs->info.inputs[j].semantic, e->name)) break;
+            if (j == d->vs->info.ninputs) continue;     /* the shader does not read it */
+            k->attr[k->nattr].location = d->vs->info.inputs[j].location;
+            k->attr[k->nattr].binding = e->slot;
+            k->attr[k->nattr].format = (uint32_t)e->format;
+            k->attr[k->nattr].offset = e->offset;
+            k->nattr++;
+            used |= 1u << e->slot;
+        }
+        for (i = 0; i < 16; i++)
+            if (used & (1u << i)) {
+                k->binding[k->nbind] = i;
+                k->stride[k->nbind] = R.vb_stride[i];
+                k->nbind++;
+            }
+    }
+    if (R.raster) {
+        k->cull = R.raster->cull;
+        k->front_ccw = R.raster->front_ccw;
+        k->depth_clamp = !R.raster->depth_clip;
+        k->bias = R.raster->bias;
+        if (k->bias) {
+            k->bias_const = R.raster->bias_const;
+            k->bias_slope = R.raster->bias_slope;
+            k->bias_clamp = R.raster->bias_clamp;
+        }
+    } else {
+        k->cull = VK_CULL_MODE_BACK_BIT;
+    }
+    if (R.raster && R.raster->scissor) {
+        d->scissor = R.scissor;
+        if (!d->scissor.extent.width || !d->scissor.extent.height) {
+            /* an empty scissor rectangle draws nothing */
+            return 0;
+        }
+    } else {
+        memset(&d->scissor, 0, sizeof d->scissor);
+    }
+    if (R.depth) {
+        k->depth_test = R.depth->test;
+        k->depth_write = R.depth->write;
+        k->depth_op = R.depth->op;
+        k->stencil_test = R.depth->stencil;
+        if (k->stencil_test) { k->front = R.depth->front; k->back = R.depth->back; }
+    } else {
+        k->depth_test = 1;
+        k->depth_write = 1;
+        k->depth_op = VK_COMPARE_OP_LESS;
+    }
+    for (i = 0; i < 4; i++) {
+        if (R.blend) k->blend[i] = R.blend->a;
+        else k->blend[i].colorWriteMask = 15;
+    }
+    for (s = 0; s < VKD_STAGES; s++)
+        for (i = 0; i < 8; i++) {
+            RCBuf *cb = R.cb[s][i];
+            if (!cb) { d->cb[s][i].buf = VK_NULL_HANDLE; continue; }
+            if (!rcb_send(cb)) return 0;
+            d->cb[s][i].buf = cb->buf;
+            d->cb[s][i].off = cb->off;
+            d->cb[s][i].range = cb->size;
+        }
+    return 1;
+}
+static int rs_draw(uint32_t n, uint32_t first)
+{
+    return rs_prepare() && vkr_draw(&R.d, n, first);
+}
+static int rs_draw_indexed(uint32_t n, uint32_t first, int32_t base)
+{
+    return rs_prepare() && vkr_draw_indexed(&R.d, n, first, base);
+}
+
 static struct {
     int valid;
-    ID3D11PixelShader *ps;
-    ID3D11RasterizerState *raster;
-    ID3D11BlendState *blend;
-    ID3D11DepthStencilState *depth;
-    ID3D11SamplerState *samplers[4];
+    VkrShader *ps;
+    const RRaster *raster;
+    const RBlend *blend;
+    const RDepth *depth;
+    VkSampler samplers[4];
     float factor[4];
     UINT stencil;
     /* Per-draw bindings skipped when unchanged (RECOMP_GPU_BIND_CACHE=0: always
      * set). Only trusted while valid is set; srv_valid and scissor_valid also
      * drop when a target bind or a clear changes them behind this cache. */
-    ID3D11ShaderResourceView *srv[4];
+    VkImageView srv[4];
     int srv_valid;
-    D3D11_RECT scissor;
+    VkRect2D scissor;
     int scissor_valid;
-    ID3D11Buffer *window_cb;
+    RCBuf *window_cb;
 } s_fragment;
 
 static int bind_cache_on(void)
@@ -133,19 +350,19 @@ static int bind_cache_on(void)
  * clears set their own geometry shader (none). */
 static struct {
     int valid;
-    ID3D11InputLayout *il;
-    ID3D11VertexShader *vs;
-    ID3D11GeometryShader *gs;
+    const RLayout *il;
+    VkrShader *vs;
+    VkrShader *gs;
 } s_pipe;
 
-static int d3d_scale_blit(ID3D11ShaderResourceView *source, UINT source_width, UINT source_height,
-                         ID3D11RenderTargetView *target, UINT target_width, UINT target_height,
+static int d3d_scale_blit(VkImageView source, UINT source_width, UINT source_height,
+                         VkrImage *target, UINT target_width, UINT target_height,
                          enum GpuScaleBlitMode mode)
 {
     s_fragment.valid = 0;
     s_pipe.valid = 0;
-    return gpu_scale_blit(source, source_width, source_height, target, target_width,
-                          target_height, mode);
+    return vkr_scale_blit(source, source_width, source_height, target, target_width,
+                          target_height, (int)mode);
 }
 static int s_failed;
 static int s_warp;
@@ -196,196 +413,7 @@ static int scale_test_failure(const char *stage)
 static int scale_test_failure(const char *stage) { (void)stage; return 0; }
 #endif
 
-void gpu_d3d11_check_device(ID3D11Device *device, HRESULT result, const char *operation)
-{
-    HRESULT reason;
-    if (SUCCEEDED(result) && device && !rpz_ab_off(2)) {
-        static ULONGLONG last_ms;
-        ULONGLONG now = GetTickCount64();
-        if (now - last_ms < 50)
-            return;
-        last_ms = now;
-    }
-    reason = device ? ID3D11Device_GetDeviceRemovedReason(device) : S_OK;
-    if (FAILED(reason) || result == DXGI_ERROR_DEVICE_REMOVED || result == DXGI_ERROR_DEVICE_RESET
-        || result == DXGI_ERROR_DEVICE_HUNG || result == DXGI_ERROR_DRIVER_INTERNAL_ERROR) {
-        fprintf(stderr, "[GPU-D3D11] device lost during %s: result 0x%08lX,"
-                        " removed reason 0x%08lX; recovery is not implemented,"
-                        " stopping rather than completing outstanding GPU work\n",
-                operation, (unsigned long)result, (unsigned long)reason);
-        fflush(stderr);
-        abort();
-    }
-}
-
-HRESULT gpu_d3d11_get_data(ID3D11Device *device, ID3D11DeviceContext *context,
-                           ID3D11Asynchronous *query, void *data, UINT size, UINT flags,
-                           const char *operation)
-{
-    HRESULT hr = ID3D11DeviceContext_GetData(context, query, data, size, flags);
-    if (FAILED(hr) || rpz_ab_off(2))  /* S_FALSE (not ready yet) is the common answer */
-        gpu_d3d11_check_device(device, hr, operation);
-    return hr;
-}
-
-static int gpu_call_failed(HRESULT result, const char *operation)
-{
-    if (FAILED(result)) {
-        gpu_d3d11_check_device(s_dev, result, operation);
-        fprintf(stderr, "[GPU-D3D11] %s failed 0x%08lX\n",
-                operation, (unsigned long)result);
-        return 1;
-    }
-    return 0;
-}
-
-/* Which adapter the device is created on.
- *
- * D3D11CreateDevice(NULL, ...) takes DXGI's first adapter, which on a hybrid
- * laptop is the integrated GPU driving the panel. A test laptop (Intel UHD +
- * GTX 1650) ran the whole renderer on the Intel part that way. Ask DXGI for
- * the high-performance adapter instead (IDXGIFactory6, Windows 10 1803+).
- *
- * RECOMP_GPU_ADAPTER overrides it: a number picks that index in
- * high-performance order (0 = fastest; the list is printed at startup), any
- * other text picks the first adapter whose name contains it,
- * case-insensitively ("nvidia", "intel", "amd"). "default" restores the old
- * NULL adapter. Returns NULL (old behaviour) when nothing better is found;
- * otherwise an adapter reference the caller releases. */
-static IDXGIAdapter *pick_adapter(void)
-{
-    const char *want = getenv("RECOMP_GPU_ADAPTER");
-    IDXGIFactory1 *f1 = NULL;
-    IDXGIFactory6 *f6 = NULL;
-    IDXGIAdapter1 *chosen = NULL;
-    char want_lc[128] = "";
-    int want_index = -1;
-    UINT i;
-
-    if (want && _stricmp(want, "default") == 0)
-        return NULL;
-    if (want && *want) {
-        char *end = NULL;
-        long v = strtol(want, &end, 10);
-        if (end && *end == 0 && v >= 0)
-            want_index = (int)v;
-        else {
-            size_t k;
-            for (k = 0; want[k] && k + 1 < sizeof want_lc; k++)
-                want_lc[k] = (char)tolower((unsigned char)want[k]);
-            want_lc[k] = 0;
-        }
-    }
-    if (FAILED(CreateDXGIFactory1(&IID_IDXGIFactory1, (void **)&f1)))
-        return NULL;
-    if (FAILED(IDXGIFactory1_QueryInterface(f1, &IID_IDXGIFactory6, (void **)&f6)))
-        f6 = NULL;
-    for (i = 0;; i++) {
-        IDXGIAdapter1 *a = NULL;
-        DXGI_ADAPTER_DESC1 d;
-        char name[256], name_lc[256];
-        HRESULT hr;
-        size_t k;
-        int take;
-
-        hr = f6 ? IDXGIFactory6_EnumAdapterByGpuPreference(
-                      f6, i, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
-                      &IID_IDXGIAdapter1, (void **)&a)
-                : IDXGIFactory1_EnumAdapters1(f1, i, &a);
-        if (FAILED(hr) || !a)
-            break;
-        if (FAILED(IDXGIAdapter1_GetDesc1(a, &d))) {
-            IDXGIAdapter1_Release(a);
-            continue;
-        }
-        if (!WideCharToMultiByte(CP_UTF8, 0, d.Description, -1, name, sizeof name,
-                                 NULL, NULL))
-            snprintf(name, sizeof name, "?");
-        for (k = 0; name[k] && k + 1 < sizeof name_lc; k++)
-            name_lc[k] = (char)tolower((unsigned char)name[k]);
-        name_lc[k] = 0;
-        fprintf(stderr, "[GPU-D3D11] adapter %u%s: \"%s\" vendor=0x%04X vram=%llu MB%s\n",
-                i, f6 ? " (high-performance order)" : "", name, d.VendorId,
-                (unsigned long long)(d.DedicatedVideoMemory >> 20),
-                (d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) ? " software" : "");
-        if (chosen || (d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) {
-            IDXGIAdapter1_Release(a);
-            continue;
-        }
-        if (want_index >= 0)
-            take = (int)i == want_index;
-        else if (want_lc[0])
-            take = strstr(name_lc, want_lc) != NULL;
-        else
-            take = f6 != NULL;   /* first high-performance hardware adapter */
-        if (take)
-            chosen = a;
-        else
-            IDXGIAdapter1_Release(a);
-    }
-    if (f6)
-        IDXGIFactory6_Release(f6);
-    IDXGIFactory1_Release(f1);
-    if (!chosen && want && *want)
-        fprintf(stderr, "[GPU-D3D11] RECOMP_GPU_ADAPTER=%s matched no adapter; using the default\n",
-                want);
-    return (IDXGIAdapter *)chosen;
-}
-
-static void report_device_identity(D3D_FEATURE_LEVEL feature_level)
-{
-    IDXGIDevice *dxgi_device = NULL;
-    IDXGIAdapter *adapter = NULL;
-    DXGI_ADAPTER_DESC desc;
-    LARGE_INTEGER driver_version;
-    char adapter_name[512];
-    char driver[64];
-    HRESULT hr;
-
-    hr = ID3D11Device_QueryInterface(s_dev, &IID_IDXGIDevice, (void **)&dxgi_device);
-    if (FAILED(hr)) {
-        fprintf(stderr, "[GPU-D3D11] cannot query DXGI device identity 0x%08lX\n",
-                (unsigned long)hr);
-        return;
-    }
-    hr = IDXGIDevice_GetAdapter(dxgi_device, &adapter);
-    IDXGIDevice_Release(dxgi_device);
-    if (FAILED(hr)) {
-        fprintf(stderr, "[GPU-D3D11] cannot query adapter identity 0x%08lX\n",
-                (unsigned long)hr);
-        return;
-    }
-    hr = IDXGIAdapter_GetDesc(adapter, &desc);
-    if (FAILED(hr)) {
-        fprintf(stderr, "[GPU-D3D11] cannot read adapter description 0x%08lX\n",
-                (unsigned long)hr);
-        IDXGIAdapter_Release(adapter);
-        return;
-    }
-    if (!WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, desc.Description, -1,
-                             adapter_name, sizeof adapter_name, NULL, NULL)) {
-        fprintf(stderr, "[GPU-D3D11] cannot encode adapter description (Windows error %lu)\n",
-                (unsigned long)GetLastError());
-        snprintf(adapter_name, sizeof adapter_name, "<encoding unavailable>");
-    }
-    hr = IDXGIAdapter_CheckInterfaceSupport(adapter, &IID_ID3D11Device, &driver_version);
-    if (SUCCEEDED(hr)) {
-        snprintf(driver, sizeof driver, "%u.%u.%u.%u",
-                 HIWORD(driver_version.HighPart), LOWORD(driver_version.HighPart),
-                 HIWORD(driver_version.LowPart), LOWORD(driver_version.LowPart));
-    } else {
-        snprintf(driver, sizeof driver, "unavailable:0x%08lX", (unsigned long)hr);
-    }
-    fprintf(stderr, "[GPU-D3D11] device adapter=\"%s\" vendor=0x%04X device=0x%04X"
-                    " subsystem=0x%08X revision=%u dedicated_vram=%llu"
-                    " luid=%08lX:%08lX driver=%s feature_level=0x%04X\n",
-            adapter_name, desc.VendorId, desc.DeviceId, desc.SubSysId, desc.Revision,
-            (unsigned long long)desc.DedicatedVideoMemory,
-            (unsigned long)desc.AdapterLuid.HighPart,
-            (unsigned long)desc.AdapterLuid.LowPart,
-            driver, (unsigned)feature_level);
-    IDXGIAdapter_Release(adapter);
-}
+/* Vulkan reports a lost device as VK_ERROR_DEVICE_LOST from submit or wait; vk_core logs it. */
 
 /* ---- statistics ---------------------------------------------------------- */
 
@@ -612,24 +640,39 @@ static void stats_flip(void)
 
 /* ---- shaders ------------------------------------------------------------- */
 
-#define SHADER_COMPILE_FLAGS D3DCOMPILE_OPTIMIZATION_LEVEL3
+#define SHADER_COMPILE_FLAGS 0x5600u   /* cache key tag: SPIR-V blobs (VKD1) */
 
+/* HLSL to a SPIR-V blob (glslang, vk_hlsl.cpp); the blob is what the disk cache keeps. */
+#define BLOB_SIZE(b) (sizeof(VkdShaderBlob) + (size_t)(b)->nwords * 4)
 static int compile(const char *src, size_t len, const char *name, const char *entry,
-                   const char *target, ID3DBlob **out)
+                   const char *target, VkdShaderBlob **out)
 {
-    ID3DBlob *err = NULL;
-    HRESULT hr = D3DCompile(src, len, name, NULL, NULL, entry, target,
-                            SHADER_COMPILE_FLAGS, 0, out, &err);
-    if (FAILED(hr)) {
-        fprintf(stderr, "[GPU-D3D11] shader %s/%s failed: %s\n", name, entry,
-                err ? (const char *)ID3D10Blob_GetBufferPointer(err) : "?");
-        if (err)
-            ID3D10Blob_Release(err);
+    char *log = NULL;
+    *out = vkd_hlsl_compile(src, len, name, entry, target, &log);
+    if (!*out) {
+        fprintf(stderr, "[GPU-VK] shader %s/%s failed: %s\n", name, entry, log ? log : "?");
+        free(log);
         return 0;
     }
-    if (err)
-        ID3D10Blob_Release(err);
+    free(log);
     return 1;
+}
+/* a shader object from a compiled blob (NULL: none) */
+static VkrShader *shader_from_blob(const void *blob, size_t size)
+{
+    const VkdShaderBlob *b = (const VkdShaderBlob *)blob;
+    if (!b || size < sizeof *b || b->magic != VKD_SHADER_MAGIC || BLOB_SIZE(b) > size) return NULL;
+    return vkr_shader_spirv(b);
+}
+/* compiles straight to a shader object (built-in shaders) */
+static VkrShader *build_shader(const char *src, const char *name, const char *entry, const char *target)
+{
+    VkdShaderBlob *b = NULL;
+    VkrShader *s;
+    if (!compile(src, strlen(src), name, entry, target, &b)) return NULL;
+    s = shader_from_blob(b, BLOB_SIZE(b));
+    free(b);
+    return s;
 }
 
 /* Screen-space batches (base interface): stage 0 times the diffuse colour,
@@ -697,22 +740,25 @@ GPU_RC_CBUFFER
 "  return o;\n"
 "}\n";
 
-static ID3D11VertexShader *s_base_vs, *s_xvs;
-static ID3D11PixelShader *s_base_ps;
-static ID3D11InputLayout *s_base_layout, *s_xlayout;
-static ID3D11Buffer *s_base_cb, *s_xcb, *s_window_cb;
-static ID3D11RasterizerState *s_rs;
-static ID3D11RasterizerState *s_rs_cull[2][2];  /* [cull back][front counter-clockwise] */
+static VkDevice s_dev;              /* vkr.dev once the renderer is ready */
+static VkrShader *s_base_vs, *s_xvs;
+static VkrShader *s_base_ps;
+static RLayout s_base_layout_obj, s_xlayout_obj;
+static const RLayout *s_base_layout, *s_xlayout;
+static RCBuf *s_base_cb, *s_xcb, *s_window_cb;
+static RRaster s_rs_obj, s_rs_cull_obj[2][2], s_rs_bias_obj, s_rs_cull_bias_obj[2][2];
+static const RRaster *s_rs;
+static const RRaster *s_rs_cull[2][2];  /* [cull back][front counter-clockwise] */
 /* Depth-biased twins for blended LEQUAL draws that write no depth (Halo 2's
  * light and decal passes over already-drawn surfaces). Without the bias
  * those passes depth-fight the surface and cut off on hard, flickering
  * edges (fire glow, corridor lights; tested 2026-11-18). On by default;
  * RECOMP_GPU_DECAL_BIAS=0 disables, =<units>,<slope> tunes (default -64,-1);
  * RECOMP_GPU_DECAL_BIAS_FILE=<path> applies it only while that file exists. */
-static ID3D11RasterizerState *s_rs_bias, *s_rs_cull_bias[2][2];
+static const RRaster *s_rs_bias, *s_rs_cull_bias[2][2];
 
 #define MAX_PS 1024
-typedef struct { GpuRcKey key; ID3D11PixelShader *ps; } PsEntry;
+typedef struct { GpuRcKey key; VkrShader *ps; } PsEntry;
 static PsEntry *s_ps;
 static int s_nps;
 /* Hash index over s_ps (open addressing, 0 = empty, else index + 1). Every
@@ -820,7 +866,7 @@ static DWORD WINAPI rc_prebuild_worker(LPVOID arg)
     while (src) {
         LONG i = InterlockedIncrement(&s_pre_next) - 1;
         size_t len;
-        ID3DBlob *blob = NULL, *err = NULL;
+        VkdShaderBlob *blob = NULL;
         if (i >= s_pre_n)
             break;
         if (!idle && s_pre_background) {     /* the player went on: give way to the game */
@@ -832,14 +878,11 @@ static DWORD WINAPI rc_prebuild_worker(LPVOID arg)
             InterlockedIncrement(&s_pre_done_keys);
             continue;
         }
-        if (SUCCEEDED(D3DCompile(src, len, name, NULL, NULL, entry, target,
-                                 SHADER_COMPILE_FLAGS, 0, &blob, &err)) && blob) {
-            gpu_pscache_store(src, len, name, entry, target, SHADER_COMPILE_FLAGS,
-                              ID3D10Blob_GetBufferPointer(blob), ID3D10Blob_GetBufferSize(blob));
+        if (compile(src, len, name, entry, target, &blob)) {
+            gpu_pscache_store(src, len, name, entry, target, SHADER_COMPILE_FLAGS, blob, BLOB_SIZE(blob));
             InterlockedIncrement(&s_pre_built);
         }
-        if (blob) ID3D10Blob_Release(blob);
-        if (err) ID3D10Blob_Release(err);
+        free(blob);
         InterlockedIncrement(&s_pre_done_keys);
     }
     free(src);
@@ -1074,15 +1117,14 @@ static void rc_key_record(const GpuRcKey *k)
     LeaveCriticalSection(&s_keylog_lock);
 }
 
-static ID3D11PixelShader *get_rc_shader(const GpuRcKey *k)
+static VkrShader *get_rc_shader(const GpuRcKey *k)
 {
     static char src[64 * 1024];
     static const char name[] = "rc", entry[] = "ps_main", target[] = "ps_5_0";
     size_t len, cached_size = 0;
     void *cached = NULL;
-    ID3DBlob *blob = NULL;
-    ID3D11PixelShader *ps = NULL;
-    HRESULT hr;
+    VkdShaderBlob *blob = NULL;
+    VkrShader *ps = NULL;
     double started;
     uint64_t perf_started;
     int perf = g_bruteforce_perf_counters_enabled;
@@ -1115,16 +1157,10 @@ static ID3D11PixelShader *get_rc_shader(const GpuRcKey *k)
     started = qpc_ms();
     if (gpu_pscache_load(src, len, name, entry, target, SHADER_COMPILE_FLAGS,
                          &cached, &cached_size)) {
-        hr = ID3D11Device_CreatePixelShader(s_dev, cached, cached_size, NULL, &ps);
+        ps = shader_from_blob(cached, cached_size);
         free(cached);
-        if (FAILED(hr) || !ps) {
-            gpu_d3d11_check_device(s_dev, hr, "creating cached pixel shader");
-            fprintf(stderr, "[GPU-PSCACHE] cached shader rejected 0x%08lX; recompiling\n",
-                    (unsigned long)hr);
-            if (ps)
-                ID3D11PixelShader_Release(ps);
-            ps = NULL;
-        }
+        if (!ps)
+            fprintf(stderr, "[GPU-PSCACHE] cached shader rejected; recompiling\n");
     }
     if (!ps) {
         started = qpc_ms();
@@ -1136,16 +1172,13 @@ static ID3D11PixelShader *get_rc_shader(const GpuRcKey *k)
                     0, bruteforce_perf_clock() - perf_started);
             return NULL;
         }
-        hr = ID3D11Device_CreatePixelShader(s_dev, ID3D10Blob_GetBufferPointer(blob),
-                                            ID3D10Blob_GetBufferSize(blob), NULL, &ps);
-        if (FAILED(hr) || !ps) {
+        ps = shader_from_blob(blob, BLOB_SIZE(blob));
+        if (!ps) {
             if (perf)
                 bruteforce_perf_record_pixel_shader_compile(
                     0, bruteforce_perf_clock() - perf_started);
-            gpu_d3d11_check_device(s_dev, hr, "creating pixel shader");
-            fprintf(stderr, "[GPU-D3D11] CreatePixelShader(rc) failed 0x%08lX\n",
-                    (unsigned long)hr);
-            ID3D10Blob_Release(blob);
+            fprintf(stderr, "[GPU-VK] combiner shader module failed\n");
+            free(blob);
             return NULL;
         }
         if (perf)
@@ -1156,10 +1189,9 @@ static ID3D11PixelShader *get_rc_shader(const GpuRcKey *k)
         if (gpu_pscache_enabled()) {
             fprintf(stderr, "[GPU-PSCACHE] compiled in %.3f ms\n", qpc_ms() - started);
             gpu_pscache_store(src, len, name, entry, target, SHADER_COMPILE_FLAGS,
-                              ID3D10Blob_GetBufferPointer(blob),
-                              ID3D10Blob_GetBufferSize(blob));
+                              blob, BLOB_SIZE(blob));
         }
-        ID3D10Blob_Release(blob);
+        free(blob);
     }
     s_ps[s_nps].key = *k;
     s_ps[s_nps].ps = ps;
@@ -1178,141 +1210,70 @@ static ID3D11PixelShader *get_rc_shader(const GpuRcKey *k)
 
 static void park_clear(void);
 static void msaa_query_device(void);
+static void layout_el(RLayout *l, const char *name, VkFormat f, uint32_t slot, uint32_t off)
+{
+    RInputEl *e = &l->el[l->n++];
+    snprintf(e->name, sizeof e->name, "%s", name);
+    e->format = f;
+    e->slot = slot;
+    e->offset = off;
+}
+
 static int ensure_device_for_scale(int scale_requested)
 {
-    static const D3D11_INPUT_ELEMENT_DESC base_il[3] = {
-        { "POSITION", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 0,  D3D11_INPUT_PER_VERTEX_DATA, 0 },
-        { "COLOR",    0, DXGI_FORMAT_B8G8R8A8_UNORM,     0, 16, D3D11_INPUT_PER_VERTEX_DATA, 0 },
-        { "TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT,       0, 20, D3D11_INPUT_PER_VERTEX_DATA, 0 },
-    };
-    /* Nv2aXVertex: x y z rhw | d0 | d1 | fog pad[3] | tc[4]. */
-    static const D3D11_INPUT_ELEMENT_DESC x_il[8] = {
-        { "POSITION", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 0,   D3D11_INPUT_PER_VERTEX_DATA, 0 },
-        { "COLOR",    0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 16,  D3D11_INPUT_PER_VERTEX_DATA, 0 },
-        { "COLOR",    1, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 32,  D3D11_INPUT_PER_VERTEX_DATA, 0 },
-        { "TEXCOORD", 4, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 48,  D3D11_INPUT_PER_VERTEX_DATA, 0 },
-        { "TEXCOORD", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 64,  D3D11_INPUT_PER_VERTEX_DATA, 0 },
-        { "TEXCOORD", 1, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 80,  D3D11_INPUT_PER_VERTEX_DATA, 0 },
-        { "TEXCOORD", 2, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 96,  D3D11_INPUT_PER_VERTEX_DATA, 0 },
-        { "TEXCOORD", 3, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 112, D3D11_INPUT_PER_VERTEX_DATA, 0 },
-    };
-    D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_0, got;
-    ID3DBlob *vsb = NULL, *psb = NULL, *xvsb = NULL;
-    D3D11_BUFFER_DESC bd;
-    D3D11_RASTERIZER_DESC rd;
-    HRESULT hr;
-
-    /* GetDeviceRemovedReason is a kernel call; per draw it was ~11% of the
-     * GPU thread. Failed calls still check at once (gpu_call_failed). */
-    if (s_dev) {
-        static ULONGLONG s_dev_check_ms;
-        ULONGLONG now = GetTickCount64();
-        if (now - s_dev_check_ms >= 50 || rpz_ab_off(2)) {
-            s_dev_check_ms = now;
-            gpu_d3d11_check_device(s_dev, S_OK, "starting GPU work");
-        }
-    }
     if (s_failed)
         return 0;
     if (s_dev)
-        return !scale_requested || gpu_scale_gpu_init(s_dev, s_ctx);
+        return !scale_requested || vkr_scale_init();
     s_failed = 1;               /* until everything below has worked */
-    {
-        IDXGIAdapter *adapter = s_warp ? NULL : pick_adapter();
-        /* Multithreaded by default (2026-11-26): the hi-res pack's loader threads create their
-         * textures on it (tex_pack.c; a 4 MB texture took up to 27 ms on this thread). The
-         * immediate context stays on this thread alone. RECOMP_GPU_DEVICE_ST=1: single-threaded. */
-        const char *st = getenv("RECOMP_GPU_DEVICE_ST");
-        UINT devflags = st && st[0] == '1' ? D3D11_CREATE_DEVICE_SINGLETHREADED : 0;
-        hr = D3D11CreateDevice(adapter,
-                               s_warp ? D3D_DRIVER_TYPE_WARP
-                                      : adapter ? D3D_DRIVER_TYPE_UNKNOWN
-                                                : D3D_DRIVER_TYPE_HARDWARE,
-                               NULL, devflags, &fl, 1,
-                               D3D11_SDK_VERSION, &s_dev, &got, &s_ctx);
-        if (FAILED(hr) && adapter) {
-            fprintf(stderr, "[GPU-D3D11] device on the chosen adapter failed 0x%08lX; "
-                    "retrying on the default adapter\n", (unsigned long)hr);
-            hr = D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL,
-                                   devflags, &fl, 1,
-                                   D3D11_SDK_VERSION, &s_dev, &got, &s_ctx);
-        }
-        if (adapter)
-            IDXGIAdapter_Release(adapter);
-    }
-    if (FAILED(hr)) {
-        gpu_d3d11_check_device(NULL, hr, "creating D3D11 device");
-        fprintf(stderr, "[GPU-D3D11] D3D11CreateDevice failed 0x%08lX\n", (unsigned long)hr);
-        goto failed;
+    if (!vkr_init()) {
+        fprintf(stderr, "[GPU-VK] no Vulkan device\n");
+        return 0;
     }
     InterlockedExchange(&s_device_thread, (LONG)GetCurrentThreadId());
-    {
-        const char *st = getenv("RECOMP_GPU_DEVICE_ST");
-        texpack_set_device(s_dev, !(st && st[0] == '1'));
-    }
-    report_device_identity(got);
     msaa_query_device();
-    if (!compile(s_base_hlsl, sizeof s_base_hlsl - 1, "base", "vs_main", "vs_5_0", &vsb)
-        || !compile(s_base_hlsl, sizeof s_base_hlsl - 1, "base", "ps_main", "ps_5_0", &psb)
-        || !compile(s_xvs_hlsl, sizeof s_xvs_hlsl - 1, "xvs", "vs_main", "vs_5_0", &xvsb)) {
-        goto failed;
-    }
-    gpu_call_failed(ID3D11Device_CreateVertexShader(s_dev, ID3D10Blob_GetBufferPointer(vsb),
-                                                    ID3D10Blob_GetBufferSize(vsb), NULL, &s_base_vs),
-                    "creating base vertex shader");
-    gpu_call_failed(ID3D11Device_CreatePixelShader(s_dev, ID3D10Blob_GetBufferPointer(psb),
-                                                   ID3D10Blob_GetBufferSize(psb), NULL, &s_base_ps),
-                    "creating base pixel shader");
-    gpu_call_failed(ID3D11Device_CreateInputLayout(s_dev, base_il, 3, ID3D10Blob_GetBufferPointer(vsb),
-                                                   ID3D10Blob_GetBufferSize(vsb), &s_base_layout),
-                    "creating base input layout");
-    gpu_call_failed(ID3D11Device_CreateVertexShader(s_dev, ID3D10Blob_GetBufferPointer(xvsb),
-                                                    ID3D10Blob_GetBufferSize(xvsb), NULL, &s_xvs),
-                    "creating extended vertex shader");
-    gpu_call_failed(ID3D11Device_CreateInputLayout(s_dev, x_il, 8, ID3D10Blob_GetBufferPointer(xvsb),
-                                                   ID3D10Blob_GetBufferSize(xvsb), &s_xlayout),
-                    "creating extended input layout");
-    ID3D10Blob_Release(vsb);
-    ID3D10Blob_Release(psb);
-    ID3D10Blob_Release(xvsb);
-    vsb = psb = xvsb = NULL;
+    rs_reset();
+    s_base_vs = build_shader(s_base_hlsl, "base", "vs_main", "vs_5_0");
+    s_base_ps = build_shader(s_base_hlsl, "base", "ps_main", "ps_5_0");
+    s_xvs = build_shader(s_xvs_hlsl, "xvs", "vs_main", "vs_5_0");
+    /* base: POSITION float4 | COLOR bgra8 | TEXCOORD float2 */
+    s_base_layout_obj.n = 0;
+    layout_el(&s_base_layout_obj, "POSITION0", VK_FORMAT_R32G32B32A32_SFLOAT, 0, 0);
+    layout_el(&s_base_layout_obj, "COLOR0", VK_FORMAT_B8G8R8A8_UNORM, 0, 16);
+    layout_el(&s_base_layout_obj, "TEXCOORD0", VK_FORMAT_R32G32_SFLOAT, 0, 20);
+    s_base_layout = &s_base_layout_obj;
+    /* Nv2aXVertex: x y z rhw | d0 | d1 | fog pad[3] | tc[4]. */
+    s_xlayout_obj.n = 0;
+    layout_el(&s_xlayout_obj, "POSITION0", VK_FORMAT_R32G32B32A32_SFLOAT, 0, 0);
+    layout_el(&s_xlayout_obj, "COLOR0", VK_FORMAT_R32G32B32A32_SFLOAT, 0, 16);
+    layout_el(&s_xlayout_obj, "COLOR1", VK_FORMAT_R32G32B32A32_SFLOAT, 0, 32);
+    layout_el(&s_xlayout_obj, "TEXCOORD4", VK_FORMAT_R32G32B32A32_SFLOAT, 0, 48);
+    layout_el(&s_xlayout_obj, "TEXCOORD0", VK_FORMAT_R32G32B32A32_SFLOAT, 0, 64);
+    layout_el(&s_xlayout_obj, "TEXCOORD1", VK_FORMAT_R32G32B32A32_SFLOAT, 0, 80);
+    layout_el(&s_xlayout_obj, "TEXCOORD2", VK_FORMAT_R32G32B32A32_SFLOAT, 0, 96);
+    layout_el(&s_xlayout_obj, "TEXCOORD3", VK_FORMAT_R32G32B32A32_SFLOAT, 0, 112);
+    s_xlayout = &s_xlayout_obj;
 
-    memset(&bd, 0, sizeof bd);
-    bd.Usage = D3D11_USAGE_DYNAMIC;
-    bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
-    bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-    bd.ByteWidth = sizeof(BaseConsts);
-    gpu_call_failed(ID3D11Device_CreateBuffer(s_dev, &bd, NULL, &s_base_cb),
-                    "creating base constants");
-    bd.ByteWidth = (sizeof(GpuRcConsts) + 15) & ~15u;
-    gpu_call_failed(ID3D11Device_CreateBuffer(s_dev, &bd, NULL, &s_xcb),
-                    "creating extended constants");
-    bd.ByteWidth = 9 * 16;
-    gpu_call_failed(ID3D11Device_CreateBuffer(s_dev, &bd, NULL, &s_window_cb),
-                    "creating window clip constants");
+    s_base_cb = rcb_create(sizeof(BaseConsts));
+    s_xcb = rcb_create((sizeof(GpuRcConsts) + 15) & ~15u);
+    s_window_cb = rcb_create(9 * 16);
 
-    memset(&rd, 0, sizeof rd);
-    rd.FillMode = D3D11_FILL_SOLID;
-    rd.CullMode = D3D11_CULL_NONE;      /* the executor culls, as the CPU path */
-    rd.DepthClipEnable = FALSE;         /* the executor clips at the near plane; far
+    memset(&s_rs_obj, 0, sizeof s_rs_obj);
+    s_rs_obj.cull = VK_CULL_MODE_NONE;  /* the executor culls, as the CPU path */
+    s_rs_obj.depth_clip = 0;            /* the executor clips at the near plane; far
                                          * geometry is clamped, which Halo 2's distant
                                          * scenery relies on (tested 2026-11-18) */
-    rd.ScissorEnable = TRUE;
-    rd.MultisampleEnable = TRUE;        /* used when a target has MSAA samples */
-    gpu_call_failed(ID3D11Device_CreateRasterizerState(s_dev, &rd, &s_rs),
-                    "creating rasterizer state");
+    s_rs_obj.scissor = 1;
+    s_rs = &s_rs_obj;
     {
         int back, ccw;
         for (back = 0; back < 2; back++)
             for (ccw = 0; ccw < 2; ccw++) {
-                rd.CullMode = back ? D3D11_CULL_BACK : D3D11_CULL_FRONT;
-                rd.FrontCounterClockwise = ccw ? TRUE : FALSE;
-                gpu_call_failed(ID3D11Device_CreateRasterizerState(s_dev, &rd,
-                                                                   &s_rs_cull[back][ccw]),
-                                "creating cull state");
+                s_rs_cull_obj[back][ccw] = s_rs_obj;
+                s_rs_cull_obj[back][ccw].cull = back ? VK_CULL_MODE_BACK_BIT : VK_CULL_MODE_FRONT_BIT;
+                s_rs_cull_obj[back][ccw].front_ccw = (uint8_t)ccw;
+                s_rs_cull[back][ccw] = &s_rs_cull_obj[back][ccw];
             }
-        rd.CullMode = D3D11_CULL_NONE;
-        rd.FrontCounterClockwise = FALSE;
     }
     if (!(getenv("RECOMP_GPU_DECAL_BIAS") && getenv("RECOMP_GPU_DECAL_BIAS")[0] == '0')) {
         int back, ccw, units = -64;
@@ -1320,74 +1281,37 @@ static int ensure_device_for_scale(int scale_requested)
         const char *e = getenv("RECOMP_GPU_DECAL_BIAS");
         if (e)
             sscanf(e, "%d,%f", &units, &slope);
-        rd.DepthBias = units;
-        rd.SlopeScaledDepthBias = slope;
-        ID3D11Device_CreateRasterizerState(s_dev, &rd, &s_rs_bias);
+        /* D3D's DepthBias counts units of the depth format's resolution, as Vulkan's constant factor does */
+        s_rs_bias_obj = s_rs_obj;
+        s_rs_bias_obj.bias = 1;
+        s_rs_bias_obj.bias_const = (float)units;
+        s_rs_bias_obj.bias_slope = slope;
+        s_rs_bias = &s_rs_bias_obj;
         for (back = 0; back < 2; back++)
             for (ccw = 0; ccw < 2; ccw++) {
-                rd.CullMode = back ? D3D11_CULL_BACK : D3D11_CULL_FRONT;
-                rd.FrontCounterClockwise = ccw ? TRUE : FALSE;
-                ID3D11Device_CreateRasterizerState(s_dev, &rd, &s_rs_cull_bias[back][ccw]);
+                s_rs_cull_bias_obj[back][ccw] = s_rs_bias_obj;
+                s_rs_cull_bias_obj[back][ccw].cull = back ? VK_CULL_MODE_BACK_BIT : VK_CULL_MODE_FRONT_BIT;
+                s_rs_cull_bias_obj[back][ccw].front_ccw = (uint8_t)ccw;
+                s_rs_cull_bias[back][ccw] = &s_rs_cull_bias_obj[back][ccw];
             }
-        rd.CullMode = D3D11_CULL_NONE;
-        rd.FrontCounterClockwise = FALSE;
-        rd.DepthBias = 0;
-        rd.SlopeScaledDepthBias = 0.0f;
         fprintf(stderr, "[DECALBIAS] armed: units %d slope %g\n", units, slope);
     }
 
     s_ps = (PsEntry *)calloc(MAX_PS, sizeof *s_ps);
-    if (!s_base_vs || !s_base_ps || !s_base_layout || !s_xvs || !s_xlayout || !s_base_cb
-        || !s_xcb || !s_window_cb || !s_rs || !s_rs_cull[0][0] || !s_rs_cull[0][1]
-        || !s_rs_cull[1][0] || !s_rs_cull[1][1] || !s_ps)
+    if (!s_base_vs || !s_base_ps || !s_xvs || !s_base_cb || !s_xcb || !s_window_cb || !s_ps)
         goto failed;
-    if (scale_requested &&
-        (scale_test_failure("resolve-init") || !gpu_scale_gpu_init(s_dev, s_ctx))) {
-        gpu_d3d11_check_device(s_dev, S_OK, "initializing scaled resolve");
+    if (scale_requested && (scale_test_failure("resolve-init") || !vkr_scale_init())) {
         fprintf(stderr, "[GPU-SCALE] resolve initialization failed; configuration not committed\n");
         goto failed;
     }
+    s_dev = vkr.dev;
     s_failed = 0;
-    fprintf(stderr, "[GPU-D3D11] %s device ready (feature level 0x%x)\n",
-            s_warp ? "WARP" : "hardware", (unsigned)got);
+    fprintf(stderr, "[GPU-VK] %s ready\n", vkr_device_name());
     return 1;
 
 failed:
-    if (vsb) ID3D10Blob_Release(vsb);
-    if (psb) ID3D10Blob_Release(psb);
-    if (xvsb) ID3D10Blob_Release(xvsb);
-    free(s_ps); s_ps = NULL;
-    {
-        int back, ccw;
-        for (back = 0; back < 2; ++back)
-            for (ccw = 0; ccw < 2; ++ccw) {
-                if (s_rs_cull[back][ccw]) ID3D11RasterizerState_Release(s_rs_cull[back][ccw]);
-                s_rs_cull[back][ccw] = NULL;
-            }
-    }
-    if (s_rs) ID3D11RasterizerState_Release(s_rs);
-    if (s_window_cb) ID3D11Buffer_Release(s_window_cb);
-    if (s_xcb) ID3D11Buffer_Release(s_xcb);
-    if (s_base_cb) ID3D11Buffer_Release(s_base_cb);
-    if (s_xlayout) ID3D11InputLayout_Release(s_xlayout);
-    if (s_base_layout) ID3D11InputLayout_Release(s_base_layout);
-    if (s_xvs) ID3D11VertexShader_Release(s_xvs);
-    if (s_base_ps) ID3D11PixelShader_Release(s_base_ps);
-    if (s_base_vs) ID3D11VertexShader_Release(s_base_vs);
-    s_rs = NULL;
-    s_window_cb = s_xcb = s_base_cb = NULL;
-    s_xlayout = s_base_layout = NULL;
-    s_xvs = s_base_vs = NULL;
-    s_base_ps = NULL;
-    texpack_set_device(NULL, 0);        /* no loader thread on this device any more */
-    park_clear();                       /* parked textures belong to this device */
-    if (s_ctx) ID3D11DeviceContext_Release(s_ctx);
-    if (s_dev) ID3D11Device_Release(s_dev);
-    s_ctx = NULL;
-    s_fragment.valid = 0;
-    s_pipe.valid = 0;
-    s_dev = NULL;
-    s_failed = 0;
+    /* a Vulkan device that cannot run the renderer stays unused: the null back end takes over */
+    fprintf(stderr, "[GPU-VK] renderer initialization failed\n");
     InterlockedExchange(&s_device_thread, 0);
     return 0;
 }
@@ -1396,12 +1320,12 @@ static int ensure_device(void)
 {
     if (s_scale_pending) {
         if (!ensure_device_for_scale(s_pending_scale.requested)) {
-            fprintf(stderr, "[GPU-SCALE] D3D11 initialization failed;"
+            fprintf(stderr, "[GPU-SCALE] Vulkan initialization failed;"
                             " retaining prior configuration\n");
             return 0;
         }
         if (!gpu_scale_commit_config(&s_pending_scale)) {
-            fprintf(stderr, "[GPU-SCALE] cannot commit D3D11 configuration\n");
+            fprintf(stderr, "[GPU-SCALE] cannot commit the scale configuration\n");
             return 0;
         }
         s_scale_pending = 0;
@@ -1428,13 +1352,13 @@ typedef struct {
 typedef struct {
     uint32_t va, pitch, bpp, w, h, pw, ph, aa_sx, aa_sy;
     unsigned scale_epoch;
-    ID3D11Texture2D *tex;
-    ID3D11RenderTargetView *rtv;
-    ID3D11ShaderResourceView *srv;
-    ID3D11Texture2D *guest_tex;
-    ID3D11ShaderResourceView *guest_srv;
-    ID3D11Texture2D *sample_copy;
-    ID3D11ShaderResourceView *sample_copy_srv;
+    VkrImage *tex;
+    VkImageView rtv;
+    VkImageView srv;
+    VkrImage *guest_tex;
+    VkImageView guest_srv;
+    VkrImage *sample_copy;
+    VkImageView sample_copy_srv;
     uint8_t *guest_shadow;
     size_t guest_shadow_bytes;
     GuestSpanIdentity identity;
@@ -1446,8 +1370,8 @@ typedef struct {
     unsigned write_gen;             /* s_gen at the last color write */
     uint32_t mclear_argb, mclear_seq; /* the last full clear mirrored to guest memory, and the host-write counter after it */
     int mclear_valid;
-    ID3D11Texture2D *msaa_tex;
-    ID3D11RenderTargetView *msaa_rtv;
+    VkrImage *msaa_tex;
+    VkImageView msaa_rtv;
     UINT msaa_count;
     int msaa_dirty;
 } Surf;
@@ -1461,14 +1385,14 @@ typedef struct {
     uint8_t *guest_shadow;
     size_t guest_shadow_bytes;
     GuestSpanIdentity identity;
-    ID3D11Texture2D *tex, *snapshot;
-    ID3D11DepthStencilView *dsv;
-    ID3D11ShaderResourceView *srv, *snapshot_srv;
-    ID3D11ShaderResourceView *stencil_srv, *snapshot_stencil_srv, *packed_srv;
-    ID3D11Texture2D *packed;
-    ID3D11UnorderedAccessView *packed_uav;
-    ID3D11Texture2D *msaa_tex;
-    ID3D11DepthStencilView *msaa_dsv;
+    VkrImage *tex, *snapshot;
+    VkImageView dsv;
+    VkImageView srv, snapshot_srv;
+    VkImageView stencil_srv, snapshot_stencil_srv, packed_srv;
+    VkrImage *packed;
+    VkImageView packed_uav;
+    VkrImage *msaa_tex;
+    VkImageView msaa_dsv;
     UINT msaa_count;
     int msaa_dirty;
     uint64_t zserial;               /* s_wserial at the last draw with this depth bound */
@@ -1501,7 +1425,7 @@ static int zeq_enabled(void);
 static uint32_t s_probe_armed;   /* debug probe window start (0 = off) */
 static uint32_t s_dl_seq;        /* draw sequence number (debug draw list) */
 static void zeq_measure(const Nv2aRenderState *rs, UINT n, UINT start);
-static ID3D11Query *query_create(D3D11_QUERY type);
+static VkrQuery *query_create(D3D11_QUERY type);
 static void probe_srv(uint32_t seq);
 
 #ifdef RECOMP_DEBUG_TOOLS
@@ -2655,13 +2579,13 @@ static int validate_seed_shadow(Surf *s)
 
 /* Seeded from guest memory: whatever the title (or the boot) left there.
  * After this the GPU copy is authoritative. */
-static int create_surf(Surf *s, ID3D11ShaderResourceView *gpu_seed,
+static int create_surf(Surf *s, VkImageView gpu_seed,
                        uint32_t gpu_seed_width, uint32_t gpu_seed_height)
 {
     D3D11_TEXTURE2D_DESC td;
     D3D11_SUBRESOURCE_DATA init, *pinit = NULL;
-    ID3D11Texture2D *seed = NULL;
-    ID3D11ShaderResourceView *seed_srv = NULL;
+    VkrImage *seed = NULL;
+    VkImageView seed_srv = NULL;
     HRESULT hr;
 
     s->sample_copy = NULL;
@@ -2793,7 +2717,7 @@ static unsigned s_relayout_rb, s_relayout_rb_fail;
 unsigned s_relayout_rb_n(void) { return s_relayout_rb; }
 unsigned s_relayout_rb_fail_n(void) { return s_relayout_rb_fail; }
 
-static ID3D11Texture2D *readback_source(Surf *sf);
+static VkrImage *readback_source(Surf *sf);
 
 enum {
     RELAYOUT_FAIL_NO_TEX = 0,
@@ -2833,11 +2757,11 @@ static void relayout_fail(Surf *s, int why)
 }
 
 /* Staging textures for relayout readbacks, by guest size. */
-static ID3D11Texture2D *relayout_staging(uint32_t w, uint32_t h, uint32_t bpp)
+static VkrImage *relayout_staging(uint32_t w, uint32_t h, uint32_t bpp)
 {
-    static struct { uint32_t w, h, bpp; ID3D11Texture2D *tex; } cache[4];
+    static struct { uint32_t w, h, bpp; VkrImage *tex; } cache[4];
     static int next;
-    ID3D11Texture2D *st = NULL;
+    VkrImage *st = NULL;
     int i;
     for (i = 0; i < 4; ++i)
         if (cache[i].tex && cache[i].w == w && cache[i].h == h && cache[i].bpp == bpp)
@@ -2893,7 +2817,7 @@ static void rla_complete(void);
 
 static int relayout_readback(Surf *s)
 {
-    ID3D11Texture2D *st, *src;
+    VkrImage *st, *src;
     D3D11_MAPPED_SUBRESOURCE m;
     HRESULT hr;
     size_t row = surf_guest_row(s);
@@ -2964,7 +2888,7 @@ static struct {
     int pending;
     uint32_t va, w, h, pitch, bpp;
     GuestSpanIdentity identity;
-    ID3D11Texture2D *st;            /* referenced while pending */
+    VkrImage *st;            /* referenced while pending */
     uint32_t lo;                    /* guest range, masked as s_tex_wr */
     uint64_t hi;
     int succ;                       /* successor surface slot, or -1 */
@@ -3144,7 +3068,7 @@ static void rla_touch(uint32_t va, uint64_t bytes)
  * successor on the GPU); 0: use the synchronous readback. */
 static int relayout_issue(Surf *s, int need_gpu_seed)
 {
-    ID3D11Texture2D *st, *src;
+    VkrImage *st, *src;
     size_t span;
     rla_complete();
     if (need_gpu_seed && (s->bpp != 4 || s->pitch % 4 || s->pw != s->w || s->ph != s->h))
@@ -4169,7 +4093,7 @@ static void depth_resolve_raw(Depth *d)
     d->msaa_dirty = 0;
 }
 
-static ID3D11ShaderResourceView *depth_view(Depth *d)
+static VkImageView depth_view(Depth *d)
 {
     D3D11_TEXTURE2D_DESC td;
     D3D11_SHADER_RESOURCE_VIEW_DESC sv;
@@ -4219,7 +4143,7 @@ failed:
     return NULL;
 }
 
-static ID3D11ShaderResourceView *get_depth_texture(const Nv2aTexture *t, int cube,
+static VkImageView get_depth_texture(const Nv2aTexture *t, int cube,
                                                     unsigned levels)
 {
     Depth *d = check_depth_texture(t, cube, levels, 1);
@@ -4265,14 +4189,14 @@ static const char s_depth_argb_hlsl[] =
     " (z >> 16) & 255u) / 255.0f;\n"
     "}\n";
 
-static ID3D11ComputeShader *s_depth_packed_cs, *s_depth_argb_cs;
+static VkrShader *s_depth_packed_cs, *s_depth_argb_cs;
 static int s_depth_packed_failed, s_depth_argb_failed;
 
-static ID3D11ComputeShader *packed_depth_cs(int layout)
+static VkrShader *packed_depth_cs(int layout)
 {
     ID3DBlob *code = NULL;
     HRESULT hr;
-    ID3D11ComputeShader **cs = layout ? &s_depth_argb_cs : &s_depth_packed_cs;
+    VkrShader **cs = layout ? &s_depth_argb_cs : &s_depth_packed_cs;
     int *failed = layout ? &s_depth_argb_failed : &s_depth_packed_failed;
     const char *src = layout ? s_depth_argb_hlsl : s_depth_packed_hlsl;
     size_t n = layout ? sizeof s_depth_argb_hlsl - 1 : sizeof s_depth_packed_hlsl - 1;
@@ -4331,15 +4255,15 @@ static int prepare_packed_depth(Depth *d, int layout)
     return 1;
 }
 
-static ID3D11ShaderResourceView *get_packed_depth_texture(const Nv2aTexture *t, int cube,
+static VkImageView get_packed_depth_texture(const Nv2aTexture *t, int cube,
                                                            unsigned levels, int layout)
 {
     Depth *d = check_depth_texture(t, cube, levels, layout ? 1 : 3);
-    ID3D11ShaderResourceView *views[2], *none[4] = { NULL, NULL, NULL, NULL };
-    ID3D11ShaderResourceView **stencil;
-    ID3D11UnorderedAccessView *no_uav = NULL;
+    VkImageView views[2], none[4] = { NULL, NULL, NULL, NULL };
+    VkImageView *stencil;
+    VkImageView no_uav = NULL;
     D3D11_SHADER_RESOURCE_VIEW_DESC sv;
-    ID3D11Texture2D *source;
+    VkrImage *source;
     HRESULT hr;
 
     if (!d || !prepare_packed_depth(d, layout))
@@ -4556,7 +4480,7 @@ static void rtdump_surface(Surf *s, const char *why)
     static unsigned n;
     D3D11_TEXTURE2D_DESC td;
     D3D11_MAPPED_SUBRESOURCE m;
-    ID3D11Texture2D *st = NULL;
+    VkrImage *st = NULL;
     char path[MAX_PATH];
     FILE *f;
     uint32_t x, y, row;
@@ -4679,7 +4603,7 @@ static void bind_targets(Surf *s, Depth *d)
                 s->va, s->w, s->h, s->pw, s->ph, s->aa_sx, s->aa_sy, s->pitch, s->bpp, s->gpu_dirty,
                 s->alias_uncertain, d ? d->va : 0, d ? d->w : 0, d ? d->h : 0);
     D3D11_VIEWPORT vp;
-    ID3D11ShaderResourceView *none[4] = { NULL, NULL, NULL, NULL };
+    VkImageView none[4] = { NULL, NULL, NULL, NULL };
 
     /* A surface about to be drawn into must not stay bound as a texture. */
     ID3D11DeviceContext_PSSetShaderResources(s_ctx, 0, 4, none);
@@ -5014,14 +4938,14 @@ typedef struct {
     uint8_t wide_kind;              /* widescreen handling, WIDE_* (wide_kind_of) */
     /* With a hi-res replacement: the game's own texture, kept for a stage
      * with alpha kill (upscaling and BC7 move alpha off exactly 0). */
-    ID3D11Texture2D *orig_tex;
-    ID3D11ShaderResourceView *orig_srv;
+    VkrImage *orig_tex;
+    VkImageView orig_srv;
     uint32_t orig_levels;
     uint32_t view_levels;           /* mip levels of that view */
     uint8_t *snapshot;
     size_t snapshot_bytes;
-    ID3D11Texture2D *tex;
-    ID3D11ShaderResourceView *srv;
+    VkrImage *tex;
+    VkImageView srv;
 } Tex;
 
 static Tex *s_tex;
@@ -5620,8 +5544,8 @@ static uint32_t tex_lod_control(uint32_t control0, unsigned extra)
 #define PARK_BUDGET ((size_t)256 << 20)
 typedef struct {
     uint64_t key;
-    ID3D11Texture2D *tex;
-    ID3D11ShaderResourceView *srv;
+    VkrImage *tex;
+    VkImageView srv;
     size_t bytes;
     uint32_t seq;
 } Parked;
@@ -5657,7 +5581,7 @@ static void park_clear(void)
 }
 
 /* Takes over the caller's references; 0: not parked (the caller releases them). */
-static int park_put(uint64_t key, ID3D11Texture2D *tex, ID3D11ShaderResourceView *srv, size_t bytes)
+static int park_put(uint64_t key, VkrImage *tex, VkImageView srv, size_t bytes)
 {
     int i;
     if (!key || !tex || !srv || !park_enabled() || bytes > PARK_BUDGET / 4)
@@ -5684,7 +5608,7 @@ static int park_put(uint64_t key, ID3D11Texture2D *tex, ID3D11ShaderResourceView
 }
 
 /* Hands back the parked copy of this content, if there is one (the caller owns it). */
-static int park_take(uint64_t key, ID3D11Texture2D **tex, ID3D11ShaderResourceView **srv)
+static int park_take(uint64_t key, VkrImage **tex, VkImageView *srv)
 {
     int i;
     if (!key || !s_npark)
@@ -6045,7 +5969,7 @@ static TextureUploadResult upload(Tex *e, const Nv2aTexture *t, int cube,
 
 static int s_texture_hard_reject;
 
-static ID3D11ShaderResourceView *snapshot_bound_surface(Surf *s)
+static VkImageView snapshot_bound_surface(Surf *s)
 {
     D3D11_TEXTURE2D_DESC desc;
     HRESULT hr;
@@ -6154,7 +6078,7 @@ static int pull_small_overlap(Surf *s, uint64_t start, uint64_t end)
 
 static int color_texture_alias(const Nv2aTexture *t, int cube,
                                const GpuTextureLayout *layout,
-                               ID3D11ShaderResourceView **view)
+                               VkImageView *view)
 {
     uint64_t start = t->offset, end = start + layout->span, phys = 0;
     int physical = physical_range(start, layout->span, &phys);
@@ -6332,7 +6256,7 @@ reject:
 /* A previously uploaded view of this descriptor, ignoring guest-identity
  * checks. Used when a color-alias or copy reject would otherwise drop a
  * whole character mesh. Never returns an unsupported placeholder. */
-static ID3D11ShaderResourceView *tex_stale_view(const Nv2aTexture *t, int cube,
+static VkImageView tex_stale_view(const Nv2aTexture *t, int cube,
                                                unsigned levels, unsigned *mip_levels)
 {
     Tex *best;
@@ -6404,8 +6328,8 @@ static float bspline(float p0, float p1, float p2, float p3, float t)
             p2 * (-3 * t3 + 3 * t2 + 3 * t + 1) + p3 * t3) / 6.0f;
 }
 
-static int sharp_text_build(const uint8_t *src, uint32_t pitch, ID3D11Texture2D **otex,
-                            ID3D11ShaderResourceView **osrv, unsigned *olevels)
+static int sharp_text_build(const uint8_t *src, uint32_t pitch, VkrImage **otex,
+                            VkImageView *osrv, unsigned *olevels)
 {
     enum { N = 256, S = 4, M = N * S };
     const float steep = 4.5f;                   /* edge width about a quarter of a source texel */
@@ -6413,8 +6337,8 @@ static int sharp_text_build(const uint8_t *src, uint32_t pitch, ID3D11Texture2D 
     uint8_t *out;
     D3D11_TEXTURE2D_DESC td;
     D3D11_SHADER_RESOURCE_VIEW_DESC sd;
-    ID3D11Texture2D *tex = NULL;
-    ID3D11ShaderResourceView *srv = NULL;
+    VkrImage *tex = NULL;
+    VkImageView srv = NULL;
     int x, y, i, j;
     if (pitch < N * 2)
         return 0;
@@ -6520,8 +6444,8 @@ static int sharp_text_build(const uint8_t *src, uint32_t pitch, ID3D11Texture2D 
  *  - elsewhere (thin strokes that never reach full coverage, soft icon glows) coverage is kept as it is;
  *  - colour (white for text, the button icons' own colours) is enlarged bilinearly.
  * Mips are regenerated after each update (1x and 2x sample the smaller levels). */
-static ID3D11Texture2D *s_gc_tex;
-static ID3D11ShaderResourceView *s_gc_srv;
+static VkrImage *s_gc_tex;
+static VkImageView s_gc_srv;
 static ID3D11Device *s_gc_dev;
 static uint8_t *s_gc_rgba;                      /* 1024x1024 RGBA, what s_gc_tex holds */
 static uint16_t s_gc_prev[256 * 256];           /* the cache as last drawn */
@@ -6607,8 +6531,8 @@ static void glyph_cache_draw(const uint16_t *c, int x0, int y0, int x1, int y1) 
     }
 }
 
-static int glyph_cache_build(const uint8_t *src, uint32_t pitch, ID3D11Texture2D **otex,
-                             ID3D11ShaderResourceView **osrv, unsigned *olevels)
+static int glyph_cache_build(const uint8_t *src, uint32_t pitch, VkrImage **otex,
+                             VkImageView *osrv, unsigned *olevels)
 {
     enum { N = 256, S = 4, M = N * S, MARGIN = 3 };
     static uint16_t cur[N * N];
@@ -6701,8 +6625,8 @@ static int glyph_cache_build(const uint8_t *src, uint32_t pitch, ID3D11Texture2D
  * use until it is there, then swapped in, the game's own texture kept for alpha-kill stages. */
 static void tex_pack_retry(Tex *e)
 {
-    ID3D11Texture2D *ptex;
-    ID3D11ShaderResourceView *psrv;
+    VkrImage *ptex;
+    VkImageView psrv;
     unsigned plevels, pextra;
     int found;
     if (!e->pack_pending || e->hires)
@@ -6732,11 +6656,11 @@ static void tex_pack_retry(Tex *e)
  * samples it with the stage's shadow compare (rc_hlsl.c tex_depth). */
 static int s_tex_depth_view;
 
-static ID3D11ShaderResourceView *get_texture(const Nv2aTexture *t, int cube, unsigned stage,
+static VkImageView get_texture(const Nv2aTexture *t, int cube, unsigned stage,
                                              float *tw, float *th, unsigned *mip_levels)
 {
     Tex *e = NULL;
-    ID3D11ShaderResourceView *alias = NULL;
+    VkImageView alias = NULL;
     Nv2aTexture normalized;
     GpuTextureLayout layout, base;
     uint64_t h, palette_hash = 0;
@@ -6803,7 +6727,7 @@ static ID3D11ShaderResourceView *get_texture(const Nv2aTexture *t, int cube, uns
         int found = 0;
         for (i = 0; on && !toggle_off("shadowmap_off", &poll, &off_state) && i < s_ndepth; i++)
             if (s_depth[i].tex && s_depth[i].va == t->offset) {
-                ID3D11ShaderResourceView *v;
+                VkImageView v;
                 found = 1;
                 if (!depth_still_current(&s_depth[i])) {
                     if (why_lines++ < 20) {
@@ -6875,7 +6799,7 @@ static ID3D11ShaderResourceView *get_texture(const Nv2aTexture *t, int cube, uns
         Depth *overlap = overlapping_depth(t, cube, &ambiguous);
         for (i = 0; overlap && i < s_ndepth; i++)
             if (s_depth[i].tex && s_depth[i].va == t->offset) {
-                ID3D11ShaderResourceView *v;
+                VkImageView v;
                 int still = depth_still_current(&s_depth[i]);
 #ifdef H2_BUGCAPTURE
                 {   /* capture build test: data\\zalias_force.txt (live) samples the GPU depth even when a colour
@@ -6958,7 +6882,7 @@ static ID3D11ShaderResourceView *get_texture(const Nv2aTexture *t, int cube, uns
                 alias_result < 0 ? "REJECT" : alias_result > 0 ? "rtt" : "guest",
                 s_cur ? s_cur->va : 0);
     if (alias_result < 0) {
-        ID3D11ShaderResourceView *stale = tex_stale_view(t, cube, layout.levels, mip_levels);
+        VkImageView stale = tex_stale_view(t, cube, layout.levels, mip_levels);
         if (stale) {
             s_tex_fail = "alias_stale_cache";
 #ifdef RECOMP_DEBUG_TOOLS
@@ -7082,7 +7006,7 @@ static ID3D11ShaderResourceView *get_texture(const Nv2aTexture *t, int cube, uns
                          " texture rejected", t, stage);
         report_texture_copy_failure(copy_result, t->offset, layout.span, 0, t->color == 0x0B);
         {
-            ID3D11ShaderResourceView *stale = tex_stale_view(t, cube, layout.levels, mip_levels);
+            VkImageView stale = tex_stale_view(t, cube, layout.levels, mip_levels);
             if (stale) {
                 s_tex_fail = "copy_stale_cache";
 #ifdef RECOMP_DEBUG_TOOLS
@@ -7103,7 +7027,7 @@ static ID3D11ShaderResourceView *get_texture(const Nv2aTexture *t, int cube, uns
         if (copy_result != GUEST_COPY_OK) {
             report_texture_copy_failure(copy_result, t->palette, palette_bytes, 1, 1);
             {
-                ID3D11ShaderResourceView *stale = tex_stale_view(t, cube, layout.levels, mip_levels);
+                VkImageView stale = tex_stale_view(t, cube, layout.levels, mip_levels);
                 if (stale) {
                     s_tex_fail = "palette_stale_cache";
 #ifdef RECOMP_DEBUG_TOOLS
@@ -7126,7 +7050,7 @@ static ID3D11ShaderResourceView *get_texture(const Nv2aTexture *t, int cube, uns
         report_texture_copy_failure(GUEST_COPY_CHANGED, t->offset, source_bytes, 0,
                                     t->color == 0x0B);
         {
-            ID3D11ShaderResourceView *stale = tex_stale_view(t, cube, layout.levels, mip_levels);
+            VkImageView stale = tex_stale_view(t, cube, layout.levels, mip_levels);
             if (stale) {
                 s_tex_fail = "identity_stale_cache";
 #ifdef RECOMP_DEBUG_TOOLS
@@ -7171,7 +7095,7 @@ static ID3D11ShaderResourceView *get_texture(const Nv2aTexture *t, int cube, uns
         report_texture_copy_failure(GUEST_COPY_CHANGED, t->offset, source_bytes, 0,
                                     t->color == 0x0B);
         {
-            ID3D11ShaderResourceView *stale = tex_stale_view(t, cube, layout.levels, mip_levels);
+            VkImageView stale = tex_stale_view(t, cube, layout.levels, mip_levels);
             if (stale) {
                 s_tex_fail = "alloc_stale_cache";
 #ifdef RECOMP_DEBUG_TOOLS
@@ -7408,8 +7332,8 @@ static ID3D11ShaderResourceView *get_texture(const Nv2aTexture *t, int cube, uns
         layout.subresource[0][0].size >= 256u * 512u && sharp_text_enabled()) {
         /* Halo 2's glyph cache (LIN_A4R4G4B4 256x256): a crisp 4x copy (sharp_text_build) */
         const GpuTextureSubresource *s0 = &layout.subresource[0][0];
-        ID3D11Texture2D *ftex;
-        ID3D11ShaderResourceView *fsrv;
+        VkrImage *ftex;
+        VkImageView fsrv;
         unsigned flevels;
         if (sharp_text_mode() == 2 ? sharp_text_build(snapshot + s0->offset, s0->size / 256u, &ftex, &fsrv, &flevels)
                                    : glyph_cache_build(snapshot + s0->offset, s0->size / 256u, &ftex, &fsrv, &flevels)) {
@@ -7428,8 +7352,8 @@ static ID3D11ShaderResourceView *get_texture(const Nv2aTexture *t, int cube, uns
      * treated as colour, and the replacement would not be stored offset-binary (issue #13). */
     if (texpack_enabled() && layout.subresource[0][0].size && !e->hires && t->color != 0x28 && t->color != 0x17) {
         const GpuTextureSubresource *s0 = &layout.subresource[0][0];
-        ID3D11Texture2D *ptex;
-        ID3D11ShaderResourceView *psrv;
+        VkrImage *ptex;
+        VkImageView psrv;
         unsigned plevels, pextra;
         uint64_t phash = hash_bytes(snapshot + s0->offset, s0->size);
         int found = texpack_lookup(s_dev, phash, t->width, t->height, cube, &ptex, &psrv, &plevels, &pextra);
@@ -7568,9 +7492,9 @@ static void depth_written(Depth *depth)
 }
 
 #define MAX_STATE 256
-typedef struct { uint32_t key[5]; ID3D11BlendState *bs; } BlendEntry;
-typedef struct { uint32_t key[10]; ID3D11DepthStencilState *ds; } DsEntry;
-typedef struct { D3D11_SAMPLER_DESC key; ID3D11SamplerState *ss; } SampEntry;
+typedef struct { uint32_t key[5]; RBlend *bs; } BlendEntry;
+typedef struct { uint32_t key[10]; RDepth *ds; } DsEntry;
+typedef struct { D3D11_SAMPLER_DESC key; VkSampler ss; } SampEntry;
 static BlendEntry s_blend[MAX_STATE];
 static int s_nblend;
 static DsEntry s_ds[MAX_STATE];
@@ -7579,7 +7503,7 @@ static int s_nds;
 static SampEntry s_samp[MAX_SAMP];
 static int s_nsamp;
 
-static ID3D11BlendState *get_blend(const Nv2aRenderState *rs)
+static RBlend *get_blend(const Nv2aRenderState *rs)
 {
     uint32_t key[5] = { rs->blend_enable, rs->blend_src, rs->blend_dst, rs->blend_eq,
                         rs->color_mask };
@@ -7617,9 +7541,9 @@ static ID3D11BlendState *get_blend(const Nv2aRenderState *rs)
     return s_blend[s_nblend++].bs;
 }
 
-static ID3D11BlendState *get_required_blend(const Nv2aRenderState *rs)
+static RBlend *get_required_blend(const Nv2aRenderState *rs)
 {
-    ID3D11BlendState *state = get_blend(rs);
+    RBlend *state = get_blend(rs);
     if (!state) {
         fprintf(stderr, "[GPU-D3D11] cannot create blend state; refusing to"
                         " draw with a default blend or color mask, stopping\n");
@@ -7629,7 +7553,7 @@ static ID3D11BlendState *get_required_blend(const Nv2aRenderState *rs)
     return state;
 }
 
-static ID3D11DepthStencilState *get_ds(const Nv2aRenderState *rs, int has_depth)
+static RDepth *get_ds(const Nv2aRenderState *rs, int has_depth)
 {
     uint32_t key[10] = { has_depth && rs->depth_test_enable, rs->depth_func,
                          has_depth && rs->depth_write, has_depth && rs->stencil_enable,
@@ -7666,9 +7590,9 @@ static ID3D11DepthStencilState *get_ds(const Nv2aRenderState *rs, int has_depth)
     return s_ds[s_nds++].ds;
 }
 
-static ID3D11DepthStencilState *get_required_ds(const Nv2aRenderState *rs, int has_depth)
+static RDepth *get_required_ds(const Nv2aRenderState *rs, int has_depth)
 {
-    ID3D11DepthStencilState *state = get_ds(rs, has_depth);
+    RDepth *state = get_ds(rs, has_depth);
     if (!state) {
         fprintf(stderr, "[GPU-D3D11] cannot create depth-stencil state; refusing to"
                         " draw with untracked default depth writes, stopping\n");
@@ -7678,7 +7602,7 @@ static ID3D11DepthStencilState *get_required_ds(const Nv2aRenderState *rs, int h
     return state;
 }
 
-static ID3D11SamplerState *get_sampler(uint32_t addr_u, uint32_t addr_v, uint32_t filter,
+static VkSampler get_sampler(uint32_t addr_u, uint32_t addr_v, uint32_t filter,
                                        uint32_t control0, unsigned levels,
                                        uint32_t border_src, uint32_t border)
 {
@@ -7742,12 +7666,12 @@ static ID3D11SamplerState *get_sampler(uint32_t addr_u, uint32_t addr_v, uint32_
     return s_samp[s_nsamp++].ss;
 }
 
-static ID3D11SamplerState *get_required_sampler(uint32_t addr_u, uint32_t addr_v,
+static VkSampler get_required_sampler(uint32_t addr_u, uint32_t addr_v,
                                                 uint32_t filter, uint32_t control0,
                                                 unsigned levels,
                                                 uint32_t border_src, uint32_t border)
 {
-    ID3D11SamplerState *state = get_sampler(addr_u, addr_v, filter, control0, levels,
+    VkSampler state = get_sampler(addr_u, addr_v, filter, control0, levels,
                                             border_src, border);
     if (!state) {
         fprintf(stderr, "[GPU-D3D11] cannot create sampler state; refusing to"
@@ -7880,11 +7804,11 @@ typedef struct {
     float color[4], depth[4];
 } ClearConsts;
 
-static ID3D11VertexShader *s_clear_vs;
-static ID3D11PixelShader *s_clear_ps;
+static VkrShader *s_clear_vs;
+static VkrShader *s_clear_ps;
 static ID3D11Buffer *s_clear_cb;
-static ID3D11BlendState *s_clear_blend[16];
-static ID3D11DepthStencilState *s_clear_ds[4];
+static RBlend *s_clear_blend[16];
+static RDepth *s_clear_ds[4];
 
 static void clear_error(const char *operation, HRESULT hr)
 {
@@ -7929,7 +7853,7 @@ static void clear_resources(void)
         clear_error("CreateBuffer(clear constants)", hr);
 }
 
-static ID3D11BlendState *clear_blend(unsigned mask)
+static RBlend *clear_blend(unsigned mask)
 {
     D3D11_BLEND_DESC bd;
     D3D11_RENDER_TARGET_BLEND_DESC *target;
@@ -7952,7 +7876,7 @@ static ID3D11BlendState *clear_blend(unsigned mask)
     return s_clear_blend[mask];
 }
 
-static ID3D11DepthStencilState *clear_depth_stencil(unsigned flags)
+static RDepth *clear_depth_stencil(unsigned flags)
 {
     D3D11_DEPTH_STENCIL_DESC dd;
     HRESULT hr;
@@ -7981,8 +7905,8 @@ static void clear_draw(const D3D11_RECT *rect, uint32_t flags, uint32_t argb,
 {
     D3D11_MAPPED_SUBRESOURCE mapped;
     ClearConsts c;
-    ID3D11BlendState *blend;
-    ID3D11DepthStencilState *ds;
+    RBlend *blend;
+    RDepth *ds;
     HRESULT hr;
     int counting;
 
@@ -8197,9 +8121,9 @@ static void d3d_draw_impl(const Nv2aSurface *s, const Nv2aBatch *b)
     D3D11_MAPPED_SUBRESOURCE m;
     BaseConsts c;
     UINT stride = sizeof(Nv2aVertex), offs;
-    ID3D11ShaderResourceView *srv = NULL;
-    ID3D11SamplerState *ss = NULL;
-    ID3D11DepthStencilState *ds;
+    VkImageView srv = NULL;
+    VkSampler ss = NULL;
+    RDepth *ds;
     float bf[4], tw = 1.0f, th = 1.0f;
     unsigned mip_levels = 1;
 
@@ -8303,11 +8227,11 @@ static int s_prep_vsh;          /* xdraw_prepare is for a GPU vertex-program dra
  * bias does not reach). Off unless RECOMP_GPU_POLY_OFFSET=1 (test): the shadow passes did not turn the offset on
  * after all (no [POFF] line in testing), and decals that may use it are unchecked. */
 #define POFF_CACHE 16
-static struct { int cull, units; float slope; ID3D11RasterizerState *rs; } s_poff[POFF_CACHE];
+static struct { int cull, units; float slope; RRaster *rs; } s_poff[POFF_CACHE];
 static int s_npoff;
 
 /* cull: 0 none, else 1 + (back << 1 | ccw) */
-static ID3D11RasterizerState *poff_rs(int cull, int units, float slope)
+static RRaster *poff_rs(int cull, int units, float slope)
 {
     D3D11_RASTERIZER_DESC rd;
     int i;
@@ -8338,7 +8262,7 @@ static ID3D11RasterizerState *poff_rs(int cull, int units, float slope)
 
 static void zclip_info(float out[4]);
 
-static ID3D11RasterizerState *batch_rs_poff(const Nv2aXBatch *b, ID3D11RasterizerState *plain)
+static RRaster *batch_rs_poff(const Nv2aXBatch *b, RRaster *plain)
 {
     static int on = -1;
     static unsigned poll;
@@ -8371,7 +8295,7 @@ static ID3D11RasterizerState *batch_rs_poff(const Nv2aXBatch *b, ID3D11Rasterize
     return poff_rs(cull, (int)(bias >= 0 ? bias + 0.5f : bias - 0.5f), scale * k);
 }
 
-static ID3D11RasterizerState *batch_rs(const Nv2aXBatch *b)
+static RRaster *batch_rs(const Nv2aXBatch *b)
 {
     const Nv2aRenderState *rs = b->state;
     static unsigned poll;
@@ -8415,10 +8339,10 @@ static ID3D11RasterizerState *batch_rs(const Nv2aXBatch *b)
 static GpuRcConsts s_xlast;         /* the last batch's constants, for vsh_readback */
 static int s_xlast_valid;
 
-static void bind_fragment_pipeline(ID3D11PixelShader *ps, ID3D11RasterizerState *raster,
-                                   ID3D11BlendState *blend, ID3D11DepthStencilState *depth,
+static void bind_fragment_pipeline(VkrShader *ps, RRaster *raster,
+                                   RBlend *blend, RDepth *depth,
                                    UINT stencil, const float factor[4],
-                                   ID3D11SamplerState *const samplers[4])
+                                   VkSampler const samplers[4])
 {
     if (!s_fragment.valid) {
         s_fragment.srv_valid = 0;
@@ -8476,11 +8400,11 @@ static int xdraw_prepare_impl(const Nv2aSurface *s, const Nv2aXBatch *b)
     GpuRcKey key;
     GpuRcConsts c;
     D3D11_MAPPED_SUBRESOURCE m;
-    ID3D11PixelShader *ps;
-    ID3D11RasterizerState *rst;
-    ID3D11DepthStencilState *ds;
-    ID3D11ShaderResourceView *srv[4] = { NULL, NULL, NULL, NULL };
-    ID3D11SamplerState *ss[4] = { NULL, NULL, NULL, NULL };
+    VkrShader *ps;
+    RRaster *rst;
+    RDepth *ds;
+    VkImageView srv[4] = { NULL, NULL, NULL, NULL };
+    VkSampler ss[4] = { NULL, NULL, NULL, NULL };
     float bf[4];
     int st;
 
@@ -8884,7 +8808,7 @@ static void d3d_xdraw_impl(const Nv2aSurface *s, const Nv2aXBatch *b)
 typedef struct {
     uint64_t key;
     D3D11_INPUT_ELEMENT_DESC el[16];
-    ID3D11InputLayout *il;
+    RLayout *il;
 } RawIl;
 typedef struct {
     uint64_t hash;
@@ -8897,11 +8821,11 @@ typedef struct {
     size_t len;
     ID3DBlob *blob;                     /* worker output */
     volatile LONG state;                /* 0 queued, 1 compiled, 2 ready, -1 failed */
-    ID3D11VertexShader *vs;
-    ID3D11InputLayout *il;              /* ATTR0..nin-1 as float4s in one stream */
+    VkrShader *vs;
+    RLayout *il;              /* ATTR0..nin-1 as float4s in one stream */
     void *code;                         /* bytecode, for layouts and readback */
     SIZE_T code_size;
-    ID3D11GeometryShader *so;           /* stream-output twin, for readback */
+    VkrShader *so;           /* stream-output twin, for readback */
     DWORD queued_tick;
     volatile LONG slow_reported;
     uint8_t water;                      /* Halo 2's open-water grid (water_widen) */
@@ -8924,7 +8848,7 @@ static int s_vlast_culled;
 static UINT s_vlast_voff, s_vlast_stride, s_vlast_nverts, s_vlast_ns;
 static UINT s_vlast_strides[NV2A_XVS_MAX_STREAMS], s_vlast_offs[NV2A_XVS_MAX_STREAMS];
 static int s_vlast_raw;
-static ID3D11InputLayout *s_vlast_il;
+static RLayout *s_vlast_il;
 static uint32_t s_vsh_flags;            /* GPU_VSH_* for every shader */
 static int s_vsh_sync;                  /* RECOMP_GPU_VSH_SYNC */
 static volatile LONG s_vsh_disk_hits;   /* vertex shaders loaded from data\shader-cache */
@@ -9520,14 +9444,14 @@ static const char s_blur_hlsl[] =
 "}\n";
 
 typedef struct { float inv0[4], inv1[4], inv2[4], kw[4], vp[4], p0[4], p1[4], p3[4], vpp[4], dz[4], opt[4]; } BlurConsts;
-static ID3D11VertexShader *s_blur_vs;
-static ID3D11PixelShader *s_blur_ps;
+static VkrShader *s_blur_vs;
+static VkrShader *s_blur_ps;
 static ID3D11Buffer *s_blur_cb;
-static ID3D11SamplerState *s_blur_samp;
-static ID3D11BlendState *s_blur_blend;
-static ID3D11DepthStencilState *s_blur_ds;
-static ID3D11Texture2D *s_blur_copy;
-static ID3D11ShaderResourceView *s_blur_copy_srv;
+static VkSampler s_blur_samp;
+static RBlend *s_blur_blend;
+static RDepth *s_blur_ds;
+static VkrImage *s_blur_copy;
+static VkImageView s_blur_copy_srv;
 static UINT s_blur_w, s_blur_h;
 static DXGI_FORMAT s_blur_fmt;
 static int s_blur_failed;
@@ -9633,7 +9557,7 @@ static void blur_apply(void)
     D3D11_TEXTURE2D_DESC td;
     D3D11_MAPPED_SUBRESOURCE mp;
     BlurConsts c;
-    ID3D11ShaderResourceView *srv[2], *none[2] = { NULL, NULL };
+    VkImageView srv[2], none[2] = { NULL, NULL };
     D3D11_VIEWPORT vpt;
     float a[3][3], det;
     int counting;
@@ -9938,9 +9862,9 @@ static Vsh *get_vsh(const Nv2aXVsBatch *b)
     return NULL;
 }
 
-static ID3D11GeometryShader *vsh_filter_gs(void)
+static VkrShader *vsh_filter_gs(void)
 {
-    static ID3D11GeometryShader *gs;
+    static VkrShader *gs;
     static int tried;
     ID3DBlob *blob = NULL;
 
@@ -9981,9 +9905,9 @@ static ID3D11GeometryShader *vsh_filter_gs(void)
 
 /* fetch_attr's integer conversions as a table: x/1023 at x + 1024 for x in
  * -1024..1023, z/511 at z + 2560 for z in -512..511, c/255 at c + 3072. */
-static ID3D11ShaderResourceView *vfetch_table(void)
+static VkImageView vfetch_table(void)
 {
-    static ID3D11ShaderResourceView *srv;
+    static VkImageView srv;
     static int tried;
     static float t[3328];
     D3D11_BUFFER_DESC bd;
@@ -10041,7 +9965,7 @@ static DXGI_FORMAT vfetch_format(uint8_t conv)
     }
 }
 
-static ID3D11InputLayout *vfetch_layout(Vsh *v, const Nv2aXVsBatch *b)
+static RLayout *vfetch_layout(Vsh *v, const Nv2aXVsBatch *b)
 {
     D3D11_INPUT_ELEMENT_DESC el[16];
     uint64_t key = 1469598103934665603ull;
@@ -10215,7 +10139,7 @@ static int d3d_submit_vertex_draw(const Nv2aSurface *s, const Nv2aXVsBatch *b)
     Vsh *v;
     ID3D11Buffer *cbs[2], *ib;
     UINT voff = 0, ioff, stride;
-    ID3D11InputLayout *il;
+    RLayout *il;
     int r;
 
     s_vlast = NULL;
@@ -10535,7 +10459,7 @@ static int d3d_submit_vertex_draw(const Nv2aSurface *s, const Nv2aXVsBatch *b)
         for (k = 0; k < b->nstreams; k++)
             bufs[k] = s_vring;
         if (!conv_bound) {
-            ID3D11ShaderResourceView *t = vfetch_table();
+            VkImageView t = vfetch_table();
             if (!t)
                 return 0;
             ID3D11DeviceContext_VSSetShaderResources(s_ctx, 0, 1, &t);
@@ -10566,7 +10490,7 @@ static int d3d_submit_vertex_draw(const Nv2aSurface *s, const Nv2aXVsBatch *b)
     cbs[0] = s_xcb;
     cbs[1] = s_kcb;
     {
-        ID3D11GeometryShader *gs = vsh_filter_gs();
+        VkrShader *gs = vsh_filter_gs();
         static ID3D11Buffer *ib_bound;
         if (!s_pipe.valid || ib_bound != ib) {
             ID3D11DeviceContext_IASetIndexBuffer(s_ctx, ib, DXGI_FORMAT_R32_UINT, 0);
@@ -10595,7 +10519,7 @@ static int d3d_submit_vertex_draw(const Nv2aSurface *s, const Nv2aXVsBatch *b)
         probe_srv(s_dl_seq ? s_dl_seq - 1 : 0);
     if (s_probe_armed && s_gen >= s_probe_armed && getenv("RECOMP_DEBUG_PROBE_SAMPLES")) {
         /* debug: samples each draw in the probe window writes */
-        ID3D11Query *pq = query_create(D3D11_QUERY_OCCLUSION);
+        VkrQuery *pq = query_create(D3D11_QUERY_OCCLUSION);
         UINT64 pv = 0;
         if (pq) {
             ID3D11DeviceContext_Begin(s_ctx, (ID3D11Asynchronous *)pq);
@@ -10746,15 +10670,15 @@ static int d3d_vsh_readback(Nv2aXVsOut *out, uint32_t n)
 
 #define MAX_QUERIES 64
 #define MAX_REPORTS 1024
-static ID3D11Query *s_q_pool[MAX_QUERIES];
+static VkrQuery *s_q_pool[MAX_QUERIES];
 static int s_q_free;                    /* pool entries not in use */
-static ID3D11Query *s_q_pending[MAX_QUERIES];
+static VkrQuery *s_q_pending[MAX_QUERIES];
 static double s_q_pending_divisor[MAX_QUERIES];
 static int s_q_npending;
-static ID3D11Query *s_q_active;
+static VkrQuery *s_q_active;
 static double s_q_active_divisor;
 static uint64_t s_q_total;
-static ID3D11Query *s_event_pool[MAX_REPORTS];
+static VkrQuery *s_event_pool[MAX_REPORTS];
 static int s_event_free;
 
 static void query_error(const char *operation, HRESULT hr)
@@ -10768,11 +10692,11 @@ static void query_error(const char *operation, HRESULT hr)
     abort();
 }
 
-static ID3D11Query *query_create(D3D11_QUERY type)
+static VkrQuery *query_create(D3D11_QUERY type)
 {
     HRESULT hr;
     D3D11_QUERY_DESC qd;
-    ID3D11Query *q = NULL;
+    VkrQuery *q = NULL;
     qd.Query = type;
     qd.MiscFlags = 0;
     hr = ID3D11Device_CreateQuery(s_dev, &qd, &q);
@@ -10799,15 +10723,15 @@ static int zeq_enabled(void)
     return on;
 }
 
-static ID3D11BlendState *s_zeq_blend;
+static RBlend *s_zeq_blend;
 static uint64_t s_zeq_tot[3];
 static unsigned s_zeq_draws, s_zeq_bad, s_zeq_gen;
 
 static uint64_t zeq_count(const Nv2aRenderState *rs, uint32_t func, UINT n, UINT start)
 {
     Nv2aRenderState c = *rs;
-    ID3D11DepthStencilState *ds;
-    ID3D11Query *q;
+    RDepth *ds;
+    VkrQuery *q;
     UINT64 v = 0;
     c.depth_func = func;
     c.depth_write = 0;
@@ -10870,9 +10794,9 @@ static void zeq_measure(const Nv2aRenderState *rs, UINT n, UINT start)
  * to pixel-shader slot 0 before a draw. RECOMP_DEBUG_PROBE_SRV=1. */
 static void probe_srv(uint32_t seq)
 {
-    ID3D11ShaderResourceView *srv = NULL;
+    VkImageView srv = NULL;
     ID3D11Resource *res = NULL;
-    ID3D11Texture2D *tex = NULL, *st = NULL;
+    VkrImage *tex = NULL, *st = NULL;
     D3D11_TEXTURE2D_DESC td;
     D3D11_SHADER_RESOURCE_VIEW_DESC vd;
     D3D11_MAPPED_SUBRESOURCE m;
@@ -10910,12 +10834,12 @@ static void probe_srv(uint32_t seq)
     if (res) ID3D11Resource_Release(res);
     ID3D11ShaderResourceView_Release(srv);
 }
-static ID3D11Query *query_get(void)
+static VkrQuery *query_get(void)
 {
     return s_q_free ? s_q_pool[--s_q_free] : query_create(D3D11_QUERY_OCCLUSION);
 }
 
-static void query_put(ID3D11Query *q)
+static void query_put(VkrQuery *q)
 {
     if (s_q_free < MAX_QUERIES)
         s_q_pool[s_q_free++] = q;
@@ -10923,12 +10847,12 @@ static void query_put(ID3D11Query *q)
         ID3D11Query_Release(q);
 }
 
-static ID3D11Query *event_get(void)
+static VkrQuery *event_get(void)
 {
     return s_event_free ? s_event_pool[--s_event_free] : query_create(D3D11_QUERY_EVENT);
 }
 
-static void event_put(ID3D11Query *q)
+static void event_put(VkrQuery *q)
 {
     if (s_event_free < MAX_REPORTS)
         s_event_pool[s_event_free++] = q;
@@ -10938,7 +10862,7 @@ static void event_put(ID3D11Query *q)
 
 #define MAX_GPU_WORK_BATCHES 8
 #define MAX_GPU_WORK_OPERATIONS 128
-static ID3D11Query *s_work_events[MAX_GPU_WORK_BATCHES];
+static VkrQuery *s_work_events[MAX_GPU_WORK_BATCHES];
 static struct {
     uint32_t address, value;
 } s_work_release[MAX_GPU_WORK_BATCHES];
@@ -10957,7 +10881,7 @@ static void publish_semaphore(uint32_t address, uint32_t value)
 
 static int gpu_work_retire(int wait)
 {
-    ID3D11Query *event = s_work_events[s_work_head];
+    VkrQuery *event = s_work_events[s_work_head];
     BOOL complete;
     HRESULT hr;
 
@@ -11005,7 +10929,7 @@ static int gpu_work_retire(int wait)
 
 static void gpu_work_checkpoint(void)
 {
-    ID3D11Query *event;
+    VkrQuery *event;
     unsigned slot;
 
     if (!s_work_operations)
@@ -11186,8 +11110,8 @@ typedef struct {
     uint64_t prefix;
     int reset;                          /* a clear came before these queries */
     int nq;
-    ID3D11Query *event;
-    ID3D11Query *q[MAX_QUERIES];
+    VkrQuery *event;
+    VkrQuery *q[MAX_QUERIES];
     double divisor[MAX_QUERIES];
 } Report;
 static Report *s_rep;                   /* ring of MAX_REPORTS */
@@ -11378,21 +11302,21 @@ static uint32_t d3d_zpass_count(void)
 
 /* ---- readback and flip ----------------------------------------------------- */
 
-static ID3D11Texture2D *s_staging;
+static VkrImage *s_staging;
 static uint32_t s_staging_w, s_staging_h, s_staging_bpp;
-static ID3D11Texture2D *s_readback_resolve;
-static ID3D11RenderTargetView *s_readback_resolve_rtv;
+static VkrImage *s_readback_resolve;
+static VkImageView s_readback_resolve_rtv;
 static uint32_t s_readback_resolve_w, s_readback_resolve_h, s_readback_resolve_bpp;
-static ID3D11Texture2D *s_present_shared;
-static ID3D11RenderTargetView *s_present_rtv;
+static VkrImage *s_present_shared;
+static VkImageView s_present_rtv;
 static IDXGIKeyedMutex *s_present_mutex;
 static HANDLE s_present_handle;
 static uint32_t s_present_w, s_present_h;
 static int s_present_unsubmitted, s_present_failed;
 
 typedef struct {
-    ID3D11Texture2D *texture;
-    ID3D11RenderTargetView *rtv;
+    VkrImage *texture;
+    VkImageView rtv;
     IDXGIKeyedMutex *mutex;
     HANDLE handle;
     uint32_t width, height;
@@ -11651,8 +11575,8 @@ static void publish_shared_present(Surf *sf)
 }
 
 typedef struct {
-    ID3D11Texture2D *texture;
-    ID3D11RenderTargetView *rtv;
+    VkrImage *texture;
+    VkImageView rtv;
     uint32_t width, height, bpp;
 } ReadbackResolve;
 
@@ -11709,7 +11633,7 @@ static void install_readback_resolve(ReadbackResolve *resolve)
     memset(resolve, 0, sizeof *resolve);
 }
 
-static int create_staging_texture(const Surf *sf, ID3D11Texture2D **texture)
+static int create_staging_texture(const Surf *sf, VkrImage **texture)
 {
     D3D11_TEXTURE2D_DESC td;
     HRESULT hr;
@@ -11731,7 +11655,7 @@ static int create_staging_texture(const Surf *sf, ID3D11Texture2D **texture)
     return 1;
 }
 
-static void install_staging_texture(ID3D11Texture2D *texture, const Surf *sf)
+static void install_staging_texture(VkrImage *texture, const Surf *sf)
 {
     if (s_staging) ID3D11Texture2D_Release(s_staging);
     s_staging = texture;
@@ -11740,7 +11664,7 @@ static void install_staging_texture(ID3D11Texture2D *texture, const Surf *sf)
     s_staging_bpp = sf->bpp;
 }
 
-static ID3D11Texture2D *readback_source(Surf *sf)
+static VkrImage *readback_source(Surf *sf)
 {
     surf_resolve(sf);
     if (sf->pw == sf->w && sf->ph == sf->h)
@@ -11811,7 +11735,7 @@ static void probe_dump_surf(Surf *sf, uint32_t seq)
 {
     D3D11_TEXTURE2D_DESC td;
     D3D11_MAPPED_SUBRESOURCE m;
-    ID3D11Texture2D *st = NULL, *src;
+    VkrImage *st = NULL, *src;
     src = readback_source(sf);
     if (!src) return;
     memset(&td, 0, sizeof td);
@@ -11992,7 +11916,7 @@ static int apply_native_output(uint32_t width, uint32_t height, Surf *presented,
     int replace_color[MAX_SURF] = {0}, replace_depth[MAX_SURF] = {0};
     SharedPresent shared = {0};
     ReadbackResolve resolve = {0};
-    ID3D11Texture2D *staging = NULL;
+    VkrImage *staging = NULL;
     Surf *readback = presented;
     int old_locked = 0, counting, recreated_depths = 0, i;
 
@@ -12142,7 +12066,7 @@ int bruteforce_d3d11_test_native_output(uint32_t width, uint32_t height,
 #endif
 
 static struct {
-    ID3D11Texture2D *tex[2];
+    VkrImage *tex[2];
     uint32_t w, h, bpp, va, pitch;
     int cur, slot, pending;
     GuestSpanIdentity id;
@@ -12598,7 +12522,7 @@ static uint32_t arbdbg_sum(uint32_t va, uint32_t pitch, uint32_t h)
 static int d3d_readback_ex(uint32_t color_va, int present)
 {
     Surf *sf = find_surf(color_va);
-    ID3D11Texture2D *source;
+    VkrImage *source;
     D3D11_MAPPED_SUBRESOURCE m;
     GuestSpanIdentity identity;
     uint32_t y, row;
@@ -12641,7 +12565,7 @@ static int d3d_readback_ex(uint32_t color_va, int present)
                 s_arbdbg_n, (unsigned)s_gen, color_va, sf->w, sf->h, sf->pitch, sf->bpp, sf->pw, sf->ph,
                 s_shared_ok, s_arb.pending, s_arb.va, sf->gpu_dirty, arbdbg_sum(sf->va, sf->pitch, sf->h));
     if (s_shared_ok && async_rb_enabled() && (sf->bpp == 4 || sf->bpp == 2)) {
-        ID3D11Texture2D *src;
+        VkrImage *src;
         arb_complete();
         src = readback_source(sf);
         if (src && arb_ensure(sf)) {
@@ -12684,7 +12608,7 @@ static int d3d_readback_ex(uint32_t color_va, int present)
     if (!source)
         goto done;
     if (!s_staging || s_staging_w != sf->w || s_staging_h != sf->h || s_staging_bpp != sf->bpp) {
-        ID3D11Texture2D *candidate;
+        VkrImage *candidate;
         if (!create_staging_texture(sf, &candidate))
             goto done;
         install_staging_texture(candidate, sf);
@@ -13113,14 +13037,14 @@ done:
 #undef INDEX_CHECK
     return ok;
 }
-ID3D11ShaderResourceView *bruteforce_d3d11_test_texture(const Nv2aTexture *texture,
+VkImageView bruteforce_d3d11_test_texture(const Nv2aTexture *texture,
                                                          int cube, unsigned stage,
                                                          unsigned *levels)
 {
     float width, height;
     return get_texture(texture, cube, stage, &width, &height, levels);
 }
-ID3D11SamplerState *bruteforce_d3d11_test_sampler(uint32_t addr_u, uint32_t addr_v,
+VkSampler bruteforce_d3d11_test_sampler(uint32_t addr_u, uint32_t addr_v,
                                                    uint32_t filter, uint32_t control0,
                                                    unsigned levels)
 {

@@ -203,6 +203,15 @@ int  vkr_query_result(VkrQuery *q, uint64_t *samples, int dont_flush);
 /* an event: done once everything recorded before it has finished */
 uint64_t vkr_event(void);
 
+/* ---- formats ---- */
+/* 1 when the device supports `features` (VkFormatFeatureFlags) for optimal-tiling images of f */
+int vkr_format_supported(VkFormat f, VkFormatFeatureFlags features);
+/* bytes per texel of an uncompressed format (BC: 0) */
+uint32_t vkr_format_bytes(VkFormat f);
+
+/* ---- buffer copies ---- */
+void vkr_buffer_copy(VkrBuffer *dst, VkDeviceSize doff, VkrBuffer *src, VkDeviceSize soff, VkDeviceSize n);
+
 /* ---- counters (VKR_STATS=1) ---- */
 void vkr_stats_frame(void);
 

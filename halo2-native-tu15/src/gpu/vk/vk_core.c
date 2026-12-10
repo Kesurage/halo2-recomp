@@ -1697,6 +1697,29 @@ void vkr_shutdown(void)
 }
 
 /* ======================================================================== */
+/* formats and buffer copies                                                */
+/* ======================================================================== */
+int vkr_format_supported(VkFormat f, VkFormatFeatureFlags features)
+{
+    VkFormatProperties fp;
+    vkGetPhysicalDeviceFormatProperties(vkr.phys, f, &fp);
+    return (fp.optimalTilingFeatures & features) == features;
+}
+
+uint32_t vkr_format_bytes(VkFormat f) { return bc_number(f) ? 0 : format_bytes(f); }
+
+void vkr_buffer_copy(VkrBuffer *dst, VkDeviceSize doff, VkrBuffer *src, VkDeviceSize soff, VkDeviceSize n)
+{
+    VkBufferCopy bc;
+    if (!dst || !src || !n) return;
+    bc.srcOffset = soff;
+    bc.dstOffset = doff;
+    bc.size = n;
+    vkCmdCopyBuffer(outside(), src->buf, dst->buf, 1, &bc);
+    dst->busy = dst->written = src->busy = g.serial;
+}
+
+/* ======================================================================== */
 /* counters                                                                 */
 /* ======================================================================== */
 void vkr_stats_frame(void)
