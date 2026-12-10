@@ -5,7 +5,9 @@
 #define TEX_PACK_H
 
 #define COBJMACROS
+#ifndef VKR_NO_D3D
 #include <d3d11.h>
+#endif
 #include <stdint.h>
 
 /* Nonzero when a pack folder with at least one usable DDS was found. The
@@ -31,11 +33,13 @@ int texpack_active(void);
  * still loading (nothing returned): ask again on a later use. */
 /* The back end's device; multithreaded: it may create textures from other threads, so the
  * loader threads create the replacements themselves. */
+#ifndef VKR_NO_D3D
 void texpack_set_device(ID3D11Device *dev, int multithreaded);
 
 int texpack_lookup(ID3D11Device *dev, uint64_t hash, unsigned width, unsigned height,
                    int cube, ID3D11Texture2D **tex, ID3D11ShaderResourceView **srv,
                    unsigned *levels, unsigned *lod_extra);
+#endif
 /* 1 when the pack has a file for this texture, loaded or not. */
 int texpack_known(uint64_t hash, unsigned width, unsigned height);
 

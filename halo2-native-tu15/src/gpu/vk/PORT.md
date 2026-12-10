@@ -18,6 +18,14 @@ keeping all of its logic and fixes. Android only: the PC stays on D3D11 (user, 2
 - Mali-G57: no BC sampling, no clip distances (varying + PS discard), Vulkan 1.3, push descriptors,
   dynamic rendering. glslang crashes on SV_ClipDistance as a GS input.
 
+## Method
+- vk_backend.c started as a copy of d3d11_backend.c (D3D includes swapped for vk_core.h + vk_render.h).
+- It compiles WITHOUT the D3D shim headers (VKR_NO_D3D hides the D3D prototypes in render_scale.h,
+  texture_decode.h, tex_pack.h; no-op on PC). Every compile error is a D3D use still to convert:
+  scratchpad vkbe_cc.sh (gcc -fsyntax-only) prints the count and the commonest kinds.
+- 2026-12-10 start: 1,123 errors.
+- Not in CMake yet: the D3D11-layer build (H2_VULKAN) keeps working until vk_backend.c compiles.
+
 ## Status (update as sections land)
 - [ ] vk_core
 - [ ] globals/types (Surf, Depth, Tex, Vsh hold Vulkan objects)
