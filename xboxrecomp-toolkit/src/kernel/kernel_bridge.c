@@ -248,6 +248,15 @@ static void kernel_data_init(void)
         const char *cmdline = getenv("RECOMP_CMDLINE");
         const char *handed = getenv("RECOMP_LAUNCH_DATA_FILE");
         FILE *lf = (handed && *handed) ? fopen(handed, "rb") : NULL;
+#ifndef _WIN32
+        static char s_left[1024];
+        if (!lf) {      /* a relaunch of this title left its page (launch_handoff, POSIX) */
+            const char *dir = getenv("RECOMP_LAUNCH_DIR");
+            snprintf(s_left, sizeof s_left, "%s/LaunchData.bin", (dir && *dir) ? dir : "SaveData");
+            if ((lf = fopen(s_left, "rb")) == NULL) lf = fopen(strcpy(s_left, "LaunchData.bin"), "rb");
+            if (lf) handed = s_left;
+        }
+#endif
 
         if (lf) {
             /* Handed over by another title's XLaunchNewImage (see
@@ -1909,7 +1918,27 @@ static void launch_handoff(const char *xbe_path, uint32_t page)
     fflush(NULL);
     ExitProcess(0);
 #else
-    (void)xbe_path; (void)page;
+    /* POSIX (the Linux server, the Android test): a title relaunching itself (Halo 2 skipping its boot movie:
+     * type 1, no path) restarts as a new process from the server's restart loop (Docker's restart policy,
+     * the tablet's h2run.sh). Leave the page in RECOMP_LAUNCH_DIR/LaunchData.bin for that process to read
+     * once (bridge init below): without it every start plays the movie again, and a skip relaunches again. */
+    const char *dir = getenv("RECOMP_LAUNCH_DIR"), *file = strrchr(xbe_path, ';');
+    char data[1024];
+    uint8_t buf[0x1000];
+    uint32_t i;
+    FILE *f;
+    file = file ? file + 1 : xbe_path;
+    if (*file && !strstr(file, "default.xbe") && !strstr(file, "DEFAULT.XBE")) return;
+    snprintf(data, sizeof data, "%s/LaunchData.bin", (dir && *dir) ? dir : "SaveData");
+    for (i = 0; i < sizeof buf; i++) buf[i] = BRIDGE_MEM8(page + i);
+    if (!(f = fopen(data, "wb"))) f = fopen(strcpy(data, "LaunchData.bin"), "wb");     /* no such folder: here */
+    if (!f || fwrite(buf, 1, sizeof buf, f) != sizeof buf) {
+        if (f) fclose(f);
+        fprintf(stderr, "  [KERNEL] relaunch: cannot write %s\n", data);
+        return;
+    }
+    fclose(f);
+    fprintf(stderr, "  [KERNEL] relaunch: launch data left in %s for the next start\n", data);
 #endif
 }
 

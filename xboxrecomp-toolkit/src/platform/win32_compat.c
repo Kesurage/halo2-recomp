@@ -1054,7 +1054,11 @@ static void *thread_trampoline(void *arg)
         for (i = 0; i < (int)(8 * sizeof s_process_mask) && i < CPU_SETSIZE; i++)
             if (s_process_mask & ((DWORD_PTR)1 << i))
                 CPU_SET(i, &set);
+#if defined(__ANDROID__)
+        sched_setaffinity(0, sizeof set, &set);      /* bionic has no pthread_*affinity_np: this thread */
+#else
         pthread_setaffinity_np(pthread_self(), sizeof set, &set);
+#endif
     }
 #endif
 
@@ -1171,7 +1175,9 @@ BOOL TerminateThread(HANDLE h, DWORD exitCode)
 {
     w32_object *o = obj_from_handle(h);
     if (!o || o->kind != K_THREAD) return FALSE;
+#if !defined(__ANDROID__)                           /* bionic has no pthread_cancel: the thread is only marked ended */
     pthread_cancel(o->thread);
+#endif
     pthread_mutex_lock(&o->lock);
     o->exit_code = exitCode;
     o->exited    = 1;
@@ -1207,6 +1213,10 @@ DWORD_PTR SetThreadAffinityMask(HANDLE h, DWORD_PTR mask)
         DWORD_PTR prev = 0;
         cpu_set_t set;
         int i;
+#if defined(__ANDROID__)
+#define pthread_getaffinity_np(t, n, s) sched_getaffinity(pthread_gettid_np(t), (n), (s))
+#define pthread_setaffinity_np(t, n, s) sched_setaffinity(pthread_gettid_np(t), (n), (s))
+#endif
         if (pthread_getaffinity_np(th, sizeof set, &set) == 0)
             for (i = 0; i < (int)(8 * sizeof prev) && i < CPU_SETSIZE; i++)
                 if (CPU_ISSET(i, &set))
@@ -1759,6 +1769,9 @@ VOID SecureZeroMemory(PVOID ptr, SIZE_T cnt)
 {
 #if defined(__APPLE__)
     memset_s(ptr, cnt, 0, cnt);
+#elif defined(__ANDROID__)
+    volatile unsigned char *p = (volatile unsigned char *)ptr;
+    while (cnt--) *p++ = 0;
 #else
     explicit_bzero(ptr, cnt);
 #endif

@@ -117,6 +117,11 @@ static const Nv2aBackendExt s_null_backend_ext = { null_xdraw, null_xdraw_vsh, N
                                                    NULL, NULL, NULL, NULL, 0 };
 
 /* ---- faults: trapped hardware registers (APU, AC'97, USB, the NIC) are emulated; anything else is a crash ---- */
+#if defined(__aarch64__)
+#define H2_CTX_PC(uc) ((uc)->uc_mcontext.pc)    /* the Android (ARM64) experiment */
+#else
+#define H2_CTX_PC(uc) ((uc)->uc_mcontext.gregs[REG_RIP])
+#endif
 static void on_fault(int sig, siginfo_t *si, void *ucv)
 {
     uintptr_t fault = (uintptr_t)si->si_addr;
@@ -126,12 +131,12 @@ static void on_fault(int sig, siginfo_t *si, void *ucv)
         const ucontext_t *uc = (const ucontext_t *)ucv;
         fprintf(stderr, "[CRASH] %s at RIP=0x%llX, fault addr=0x%llX (Xbox VA 0x%08X)\n",
                 sig == SIGBUS ? "bus error" : "access violation",
-                (unsigned long long)uc->uc_mcontext.gregs[REG_RIP], (unsigned long long)fault,
+                (unsigned long long)H2_CTX_PC(uc), (unsigned long long)fault,
                 (uint32_t)(fault - (uintptr_t)g_xbox_mem_offset));
         {   /* the offset in h2server, for: addr2line -fe h2server 0x<offset> */
             extern char __executable_start;
             fprintf(stderr, "  in h2server at +0x%llX\n",
-                    (unsigned long long)((uintptr_t)uc->uc_mcontext.gregs[REG_RIP] - (uintptr_t)&__executable_start));
+                    (unsigned long long)((uintptr_t)H2_CTX_PC(uc) - (uintptr_t)&__executable_start));
         }
         {   /* the host mapping around the fault: its protection says who closed it */
             FILE *m = fopen("/proc/self/maps", "r");
@@ -404,6 +409,12 @@ int main(int argc, char **argv)
     }
     xbox_WatchdogStart();
     fprintf(stderr, "[BOOT] starting the game\n");
+#if defined(__ANDROID__)
+    {   /* RECOMP_PERF_CSV=<csv>: per-frame timings (recomp_perf.c), the game thread's CPU time among them */
+        extern void rpz_init_main_thread(void);
+        rpz_init_main_thread();
+    }
+#endif
     xbe_entry_point();
     fprintf(stderr, "[BOOT] the game returned\n");
     return 0;

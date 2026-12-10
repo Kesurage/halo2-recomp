@@ -939,8 +939,8 @@ int xbox_PosixMmioFault(void *ucv, uintptr_t fault)
             && apu_hook_handle_mmio_posix(ucv, fault, va, 0);
     if (xbox_Ac97PosixFault(ucv, fault))
         return 1;
-#if defined(__x86_64__) && defined(__linux__)
-    if (xbox_NvnetOwnsAddress(va))          /* the NIC (nvnet.c): System Link on the Linux server */
+#if (defined(__x86_64__) || defined(__aarch64__)) && defined(__linux__)
+    if (xbox_NvnetOwnsAddress(va))          /* the NIC (nvnet.c): System Link on the Linux server (and Android arm64) */
         return xbox_NvnetHandleMmio(ucv, va);
 #endif
     if (xbox_OhciOwnsAddress(va))

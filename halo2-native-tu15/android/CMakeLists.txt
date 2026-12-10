@@ -1,0 +1,89 @@
+# Android (ARM64) experiment, local branch `android` only -- not for release.
+#
+# Step 1: the Linux dedicated server (linux-server/: the game with no window, no graphics, no sound, but the full
+# NV2A pushbuffer walk) built for arm64-v8a with the NDK, run from `adb shell` on the tablet, to measure what the
+# game's own CPU work costs there before any renderer or APK exists.
+#
+#   cmake -S android -B <build> -G Ninja -DCMAKE_BUILD_TYPE=Release \
+#     -DCMAKE_TOOLCHAIN_FILE=$NDK/build/cmake/android.toolchain.cmake -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-30 \
+#     -DH2_OPENSSL=<prefix of an android-arm64 static OpenSSL> -DH2_RECOMP_DIR=<halo2-native-tu15/src/recomp of a work tree>
+#
+# src/recomp (the generated code) is made from the player's own XBE and never committed, so it comes from a work tree.
+cmake_minimum_required(VERSION 3.20)
+project(h2android C)
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+if(NOT ANDROID)
+    message(FATAL_ERROR "android/ is built with the NDK toolchain file")
+endif()
+
+set(H2_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/..")
+set(H2_SERVER "${H2_ROOT}/linux-server")
+set(H2_RECOMP_DIR "/mnt/c/Recomp/Halo2-Insig/halo2-native-tu15/src/recomp" CACHE PATH "src/recomp of a work tree (generated code)")
+set(H2_OPENSSL "/root/h2a/openssl" CACHE PATH "android-arm64 static OpenSSL prefix")
+set(XBOXRECOMP_DIR "${H2_ROOT}/../xboxrecomp-toolkit" CACHE PATH "Path to the xboxrecomp toolkit root directory")
+set(XBOXRECOMP_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+# find_package(OpenSSL) in the toolkit: the android-arm64 static build (the NDK toolchain searches only its sysroot
+# and CMAKE_FIND_ROOT_PATH)
+set(OPENSSL_ROOT_DIR ${H2_OPENSSL})
+set(OPENSSL_USE_STATIC_LIBS TRUE)
+list(APPEND CMAKE_FIND_ROOT_PATH ${H2_OPENSSL})
+# SDL2 (the toolkit's audio/input/video link it; the headless server never opens it): a static android-arm64 build
+set(H2_SDL2 "/root/h2a/sdl2" CACHE PATH "android-arm64 static SDL2 prefix")
+set(SDL2_DIR ${H2_SDL2}/lib/cmake/SDL2)
+list(APPEND CMAKE_FIND_ROOT_PATH ${H2_SDL2})
+# no OpenGL D3D8 layer: the server draws nothing (and there is no libepoxy here)
+set(XBOXRECOMP_BUILD_D3D8 OFF CACHE BOOL "" FORCE)
+# xboxrecomp.h includes d3d8_xbox.h even with the D3D8 layer off
+include_directories(${XBOXRECOMP_DIR}/src/d3d)
+# bionic's FORTIFY memcpy/memset are overloadable and reject the volatile guest pointers (XBOX_PTR) the code passes
+string(APPEND CMAKE_C_FLAGS " -U_FORTIFY_SOURCE")
+add_subdirectory(${XBOXRECOMP_DIR} ${CMAKE_BINARY_DIR}/xboxrecomp)
+
+file(GLOB H2_GEN_SOURCES CONFIGURE_DEPENDS "${H2_RECOMP_DIR}/gen/*.c")
+# H2_GEN_OVERRIDE_DIR: a generated file there (same name) replaces the work tree's copy: traces in a few files
+# without touching the work tree or rebuilding the rest (the Android relaunch hunt, 2026-12-10)
+set(H2_GEN_OVERRIDE_DIR "" CACHE PATH "folder of edited generated files")
+if(H2_GEN_OVERRIDE_DIR)
+  file(GLOB _h2_over "${H2_GEN_OVERRIDE_DIR}/*.c")
+  foreach(_f ${_h2_over})
+    get_filename_component(_n ${_f} NAME)
+    list(REMOVE_ITEM H2_GEN_SOURCES "${H2_RECOMP_DIR}/gen/${_n}")
+    list(APPEND H2_GEN_SOURCES ${_f})
+  endforeach()
+endif()
+add_library(h2_gen OBJECT ${H2_GEN_SOURCES})
+target_include_directories(h2_gen PRIVATE ${H2_ROOT}/src ${H2_RECOMP_DIR} ${H2_RECOMP_DIR}/gen ${XBOXRECOMP_DIR}/include ${XBOXRECOMP_DIR}/src)
+target_compile_options(h2_gen PRIVATE -w -include stdint.h)
+
+set(H2_SERVER_SOURCES
+    ${H2_ROOT}/src/recomp_manual.c
+    ${H2_ROOT}/src/h2_switch_cases.c
+    ${H2_ROOT}/src/h2_coop.c
+    ${H2_ROOT}/src/h2_coop_net.c
+    ${H2_ROOT}/src/h2_diag.c
+    ${H2_ROOT}/src/h2_server.c
+    ${H2_ROOT}/src/h2_bot.c
+    ${H2_ROOT}/src/h2_bot_p2.c
+    ${H2_ROOT}/src/h2_bot_p3.c
+    ${H2_ROOT}/src/h2_bot_p4.c
+    ${H2_ROOT}/src/h2_interp.c
+    ${H2_ROOT}/src/h2_account.c
+    ${H2_ROOT}/src/h2_content.c
+    ${H2_ROOT}/src/h2_release.c
+    ${H2_SERVER}/compat/win_shim.c
+    ${H2_SERVER}/server_stubs.c
+    ${H2_SERVER}/server_main.c
+    ${H2_SERVER}/tray_linux.c
+    ${H2_SERVER}/disc_setup.c
+)
+find_package(OpenSSL REQUIRED)
+add_executable(h2server ${H2_SERVER_SOURCES} $<TARGET_OBJECTS:h2_gen>)
+target_include_directories(h2server BEFORE PRIVATE ${H2_SERVER}/compat)
+target_include_directories(h2server PRIVATE ${H2_ROOT}/src ${H2_RECOMP_DIR} ${XBOXRECOMP_DIR}/include ${XBOXRECOMP_DIR}/src
+    ${H2_SERVER} ${H2_OPENSSL}/include)
+target_compile_definitions(h2server PRIVATE H2_LINUX_SERVER=1 H2_ANDROID=1)
+target_compile_options(h2server PRIVATE -Wno-deprecated-declarations -Wno-int-conversion -Wno-incompatible-pointer-types -Wno-pointer-sign)
+target_link_libraries(h2server PRIVATE xboxrecomp OpenSSL::Crypto m dl log c++_static c++abi)  # c++: static SDL2s hidapi
+# the Windows sources' #pragma comment(lib, "ws2_32.lib") etc.: lld honours them on ELF unless told not to
+target_link_options(h2server PRIVATE -Wl,--no-dependent-libraries)
