@@ -40,9 +40,44 @@ static struct {
 } g;
 
 static struct {
-    uint64_t passes, draws, submits, waits, pipes, barriers, uploads, upload_bytes, readbacks;
-    double wait_ms;
+    uint64_t passes, draws, submits, waits, pipes, barriers, uploads, upload_bytes, readbacks, feedback;
+    double wait_ms, gpu_ms;
 } st;
+
+/* VKR_STATS=1: each batch's GPU time from two timestamps (read back when its slot is reused) */
+static int s_stats = -1;
+static VkQueryPool s_tpool;
+static int s_tpending[RING];
+
+static void gpu_time_begin(void)
+{
+    VkCommandBuffer c = g.cmd[g.slot];
+    if (s_stats < 0) s_stats = getenv("VKR_STATS") && !strcmp(getenv("VKR_STATS"), "1");
+    if (!s_stats || !vkr.dev) return;
+    if (!s_tpool) {
+        VkQueryPoolCreateInfo ci = { VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO };
+        ci.queryType = VK_QUERY_TYPE_TIMESTAMP;
+        ci.queryCount = 2 * RING;
+        if (vkCreateQueryPool(vkr.dev, &ci, NULL, &s_tpool) != VK_SUCCESS) { s_stats = 0; return; }
+        vkResetQueryPool(vkr.dev, s_tpool, 0, 2 * RING);
+    }
+    if (s_tpending[g.slot]) {   /* this slot's last batch is done (begin_cmd runs after its fence) */
+        uint64_t t[2];
+        if (vkGetQueryPoolResults(vkr.dev, s_tpool, 2 * g.slot, 2, sizeof t, t, 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS
+            && t[1] > t[0])
+            st.gpu_ms += (double)(t[1] - t[0]) * vkr.props.limits.timestampPeriod / 1e6;
+        s_tpending[g.slot] = 0;
+    }
+    vkCmdResetQueryPool(c, s_tpool, 2 * g.slot, 2);
+    vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, s_tpool, 2 * g.slot);
+}
+
+static void gpu_time_end(void)
+{
+    if (!s_stats || !s_tpool) return;
+    vkCmdWriteTimestamp(g.cmd[g.slot], VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s_tpool, 2 * g.slot + 1);
+    s_tpending[g.slot] = 1;
+}
 
 static double now_ms(void)
 {
@@ -92,6 +127,7 @@ static void begin_cmd(void)
     vkResetCommandBuffer(g.cmd[g.slot], 0);
     vkBeginCommandBuffer(g.cmd[g.slot], &bi);
     g.recorded = 0;
+    gpu_time_begin();
 }
 
 static void update_completed(void)
@@ -110,6 +146,7 @@ uint64_t vkr_serial(void) { return g.serial; }
 int vkr_recorded(void) { return g.recorded; }
 
 static void ring_retire(void);
+static void trace_arm(double wait_ms);
 static void query_batch_end(void);
 
 void vkr_submit(void) { vkr_submit_ex(VK_NULL_HANDLE, 0, VK_NULL_HANDLE); }
@@ -121,6 +158,7 @@ void vkr_submit_ex(VkSemaphore wait, VkPipelineStageFlags stage, VkSemaphore sig
     if (signal) { si.signalSemaphoreCount = 1; si.pSignalSemaphores = &signal; }
     vkr_end_pass();
     query_batch_end();
+    gpu_time_end();
     vkEndCommandBuffer(g.cmd[g.slot]);
     si.commandBufferCount = 1;
     si.pCommandBuffers = &g.cmd[g.slot];
@@ -136,6 +174,7 @@ void vkr_submit_ex(VkSemaphore wait, VkPipelineStageFlags stage, VkSemaphore sig
         if (g.slot_serial[g.slot] > g.completed) g.completed = g.slot_serial[g.slot];
         st.waits++;
         st.wait_ms += now_ms() - t0;
+        trace_arm(now_ms() - t0);
     }
     update_completed();
     ring_retire();
@@ -167,6 +206,7 @@ void vkr_wait(uint64_t serial)
     update_completed();
     st.waits++;
     st.wait_ms += now_ms() - t0;
+    trace_arm(now_ms() - t0);
 }
 
 void vkr_wait_idle(void)
@@ -203,6 +243,32 @@ static void barrier(void)
     mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
     vkCmdPipelineBarrier(vkr_cmd(), VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb,
                          0, NULL, 0, NULL);
+    st.barriers++;
+}
+
+/* before a pass: what earlier work wrote (attachments, copies, compute) is ready for this pass's pixel work --
+ * texture reads, depth tests, attachment loads. The vertex stages are left out: nothing the GPU writes is read
+ * there (vertex data and constants come from the CPU; vkr_buffer_update's copies go through outside(), a full
+ * barrier), so on a tiler the next pass's vertex work can run under the last pass's pixel work.
+ * VKR_FULL_BARRIERS=1: the full barrier everywhere (test). */
+static void pass_barrier(void)
+{
+    static int full = -1;
+    VkMemoryBarrier mb = { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+    if (full < 0) full = getenv("VKR_FULL_BARRIERS") && getenv("VKR_FULL_BARRIERS")[0] == '1';
+    if (full) { barrier(); return; }
+    mb.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+                       VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
+                       VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                       VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    vkCmdPipelineBarrier(vkr_cmd(),
+                         VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                         VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT |
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                         VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                         VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                         0, 1, &mb, 0, NULL, 0, NULL);
     st.barriers++;
 }
 
@@ -286,7 +352,7 @@ static int begin_pass(void)
     pass.pending_color = 0;
     pass.pending_ds = 0;
     if (!w || !h) return 0;
-    barrier();
+    pass_barrier();
     ri.renderArea.extent.width = w;
     ri.renderArea.extent.height = h;
     ri.layerCount = 1;
@@ -451,6 +517,16 @@ void vkr_buffer_release(VkrBuffer *b) { if (b) vkr_defer(buffer_free_fn, b); }
 typedef struct Chunk { struct Chunk *next; VkBuffer buf; VkDeviceMemory mem; uint8_t *ptr; VkDeviceSize size, used;
                        uint64_t serial; } Chunk;
 static Chunk *s_chunks_busy, *s_chunks_free, *s_chunk_cur;
+/* the ring chunk a buffer is (the draw trace reads indices back) */
+static Chunk *ring_chunk(VkBuffer b)
+{
+    Chunk *lists[3], *c;
+    int i;
+    lists[0] = s_chunk_cur; lists[1] = s_chunks_busy; lists[2] = s_chunks_free;
+    if (s_chunk_cur && s_chunk_cur->buf == b) return s_chunk_cur;
+    for (i = 1; i < 3; i++) for (c = lists[i]; c; c = c->next) if (c->buf == b) return c;
+    return NULL;
+}
 
 static void ring_retire(void)
 {
@@ -531,7 +607,27 @@ typedef struct {
     VkrImage im;
     SubView sub[MAX_SUBVIEWS];
     int nsub;
+    int live_ix;                /* index in s_live (the draw trace finds a view's image there) */
 } ImageX;
+static ImageX **s_live;
+static int s_nlive, s_live_cap;
+static void live_add(ImageX *x)
+{
+    if (s_nlive == s_live_cap) {
+        int cap = s_live_cap ? s_live_cap * 2 : 1024;
+        ImageX **n = (ImageX **)realloc(s_live, sizeof *n * cap);
+        if (!n) { x->live_ix = -1; return; }
+        s_live = n; s_live_cap = cap;
+    }
+    x->live_ix = s_nlive;
+    s_live[s_nlive++] = x;
+}
+static void live_remove(ImageX *x)
+{
+    if (x->live_ix < 0 || x->live_ix >= s_nlive || s_live[x->live_ix] != x) return;
+    s_live[x->live_ix] = s_live[--s_nlive];
+    s_live[x->live_ix]->live_ix = x->live_ix;
+}
 
 static VkImageView make_view(VkImage img, VkImageViewType type, VkFormat f, VkImageAspectFlags aspect, uint32_t level,
                              uint32_t nlevels, uint32_t layer, uint32_t nlayers, int alpha_one)
@@ -595,6 +691,16 @@ VkrImage *vkr_image_create(uint32_t w, uint32_t h, uint32_t levels, uint32_t lay
     if (flags & VKR_IMG_COLOR) ci.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
     if (depth) ci.usage |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
     if (flags & VKR_IMG_STORAGE) ci.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+    {   /* VKR_NO_AFBC=1 (test): storage usage on every colour image whose format allows it, which keeps Mali from
+         * compressing it */
+        static int no_afbc = -1;
+        if (no_afbc < 0) no_afbc = getenv("VKR_NO_AFBC") && getenv("VKR_NO_AFBC")[0] == '1';
+        if (no_afbc && !depth) {
+            VkFormatProperties fp;
+            vkGetPhysicalDeviceFormatProperties(vkr.phys, format, &fp);
+            if (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) ci.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+        }
+    }
     if (flags & VKR_IMG_CUBE) ci.flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
     if (!depth) ci.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
     ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
@@ -645,6 +751,7 @@ VkrImage *vkr_image_create(uint32_t w, uint32_t h, uint32_t levels, uint32_t lay
     ib.subresourceRange.layerCount = VK_REMAINING_ARRAY_LAYERS;
     vkCmdPipelineBarrier(vkr_cmd(), VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL,
                          0, NULL, 1, &ib);
+    live_add(x);
     return im;
 }
 
@@ -666,6 +773,7 @@ static void image_free_fn(void *p)
 {
     ImageX *x = (ImageX *)p;
     int i;
+    live_remove(x);
     for (i = 0; i < x->nsub; i++) vkDestroyImageView(vkr.dev, x->sub[i].view, NULL);
     if (x->im.view) vkDestroyImageView(vkr.dev, x->im.view, NULL);
     if (x->im.target) vkDestroyImageView(vkr.dev, x->im.target, NULL);
@@ -723,6 +831,39 @@ VkImageView vkr_image_subview(VkrImage *im, VkImageViewType type, VkFormat forma
 }
 void vkr_view_free_fn(void *p) { vkDestroyImageView(vkr.dev, *(VkImageView *)p, NULL); free(p); }
 
+/* is this view one of the image's own (its default views or a subview)? */
+static int image_has_view(VkrImage *im, VkImageView v)
+{
+    ImageX *x = (ImageX *)im;
+    int i;
+    if (!im || !v) return 0;
+    if (v == im->view || v == im->target || v == im->depth_view || v == im->stencil_view) return 1;
+    for (i = 0; i < x->nsub; i++) if (x->sub[i].view == v) return 1;
+    return 0;
+}
+
+/* D3D11's rule: a texture bound as the render target is unbound as a shader input, so a shader reading it reads
+ * zeros. The PC renderer relies on it; in Vulkan the read would be a feedback loop, which stalls a Mali GPU until
+ * its watchdog cancels the job (render-to-texture draws in a match). So such a slot reads the placeholder.
+ * VKR_ALLOW_FEEDBACK=1: keep the read (test). */
+static VkImageView no_feedback(VkImageView v)
+{
+    static int allow = -1;
+    static unsigned logged;
+    uint32_t i;
+    if (!v || !pass.active) return v;
+    if (allow < 0) allow = getenv("VKR_ALLOW_FEEDBACK") && getenv("VKR_ALLOW_FEEDBACK")[0] == '1';
+    if (allow) return v;
+    for (i = 0; i < pass.ncolor; i++)
+        if (pass.color[i] && image_has_view(pass.color[i], v)) goto hazard;
+    if (pass.depth && image_has_view(pass.depth, v)) goto hazard;
+    return v;
+hazard:
+    st.feedback++;
+    if (logged < 5) { logged++; VKR_LOG("a draw samples its own render target (%ux%u): it reads zeros, as in D3D11\n", pass.w, pass.h); }
+    return VK_NULL_HANDLE;
+}
+
 static uint32_t bc_number(VkFormat f)
 {
     switch (f) {
@@ -763,6 +904,7 @@ void vkr_image_upload(VkrImage *im, uint32_t level, uint32_t layer, uint32_t x, 
     if (!lw) lw = 1;
     if (!lh) lh = 1;
     if (!w || !h) return;
+    if (x >= lw || y >= lh || level >= im->levels || layer >= im->layers) return;
     memset(&bc, 0, sizeof bc);
     if (im->bc_format) {                    /* decoded here */
         uint32_t bw = (w + 3) & ~3u, bh = (h + 3) & ~3u;
@@ -771,6 +913,14 @@ void vkr_image_upload(VkrImage *im, uint32_t level, uint32_t layer, uint32_t x, 
         vkd_bc_decode((int)bc_n, (const uint8_t *)data, pitch, w, h, dst, bw * 4);
         bc.bufferRowLength = bw;
         st.upload_bytes += (uint64_t)bw * bh * 4;
+        /* the copy stays inside the level, as the native BC path's does: a copy past the edge is out of bounds,
+         * and on Mali it can wreck the image's compression headers so that sampling it hangs the GPU */
+        if (x + w > lw || y + h > lh) {
+            static unsigned logged;
+            if (logged < 10) { logged++; VKR_LOG("decoded upload %ux%u at %u,%u past level %u (%ux%u): clamped\n", w, h, x, y, level, lw, lh); }
+            if (x + w > lw) w = lw - x;
+            if (y + h > lh) h = lh - y;
+        }
     } else if (bc_n) {                      /* native BC: whole blocks */
         uint32_t bsize = (bc_n == 1 || bc_n == 4) ? 8 : 16, row = ((w + 3) / 4) * bsize, rows = (h + 3) / 4;
         dst = (uint8_t *)vkr_ring_alloc((VkDeviceSize)row * rows, 16, &src, &off);
@@ -1062,6 +1212,13 @@ VkrShader *vkr_shader_spirv(const VkdShaderBlob *b)
     s->id = ++g.next_id;
     if (vkCreateShaderModule(vkr.dev, &ci, NULL, &s->mod) != VK_SUCCESS) { pthread_mutex_unlock(&g.lock); free(s); return NULL; }
     pthread_mutex_unlock(&g.lock);
+    if (getenv("VKR_SHADER_DUMP")) {    /* debug: which source (vk_hlsl.cpp names it by this hash) has this id */
+        uint64_t h = 1469598103934665603ull;
+        uint32_t i;
+        for (i = 0; i < b->nwords; i++) h = (h ^ b->words[i]) * 1099511628211ull;
+        VKR_LOG("shader %016llx = spirv %016llx (stage %u)\n", (unsigned long long)s->id, (unsigned long long)h,
+                (unsigned)b->info.stage);
+    }
     return s;
 }
 
@@ -1300,7 +1457,8 @@ static void push_descriptors(VkPipelineBindPoint point, Layout *l, const VkrDraw
         case VKD_DESC_IMAGE: {
             uint32_t s = reg - VKD_BIND_T;
             ii[n].sampler = VK_NULL_HANDLE;
-            ii[n].imageView = s < 16 && d->srv[stage][s] ? d->srv[stage][s] : g.dummy_img->view;
+            ii[n].imageView = s < 16 ? no_feedback(d->srv[stage][s]) : VK_NULL_HANDLE;
+            if (!ii[n].imageView) ii[n].imageView = g.dummy_img->view;
             ii[n].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
             w[n].pImageInfo = &ii[n];
             break;
@@ -1344,6 +1502,67 @@ static void push_descriptors(VkPipelineBindPoint point, Layout *l, const VkrDraw
     if (n) g.push_desc(vkr_cmd(), point, l->layout, 0, n, w);
 }
 
+/* VKR_HANG_TEST=1 (bisecting the Mali hang): draws of vertex shader 6 into a target up to 128x128 take turns,
+ * 30 each: 0 unchanged, 1 a solid-colour pixel shader, 2 that and no geometry shader, 3 trivial vertex and pixel
+ * shaders and no geometry shader.
+ * trace_draw counts the slow ones. */
+typedef struct Samp { struct Samp *next; VkSamplerCreateInfo ci; VkSampler s; } Samp;
+static Samp *s_samps[256];
+static void log_sampler(uint32_t slot, VkSampler v)
+{
+    int h;
+    Samp *sp;
+    for (h = 0; h < 256; h++)
+        for (sp = s_samps[h]; sp; sp = sp->next)
+            if (sp->s == v) {
+                const VkSamplerCreateInfo *c = &sp->ci;
+                VKR_LOG("  ps s%u: mag %d min %d mip %d addr %d/%d/%d bias %.2f aniso %d/%.0f compare %d/%d lod %.2f..%.2f "
+                        "border %d unnorm %d flags %x\n", slot, c->magFilter, c->minFilter, c->mipmapMode, c->addressModeU,
+                        c->addressModeV, c->addressModeW, c->mipLodBias, c->anisotropyEnable, c->maxAnisotropy,
+                        c->compareEnable, c->compareOp, c->minLod, c->maxLod, c->borderColor, c->unnormalizedCoordinates,
+                        c->flags);
+                return;
+            }
+    VKR_LOG("  ps s%u: %s\n", slot, v == g.dummy_sampler ? "placeholder" : v ? "not in the cache" : "none");
+}
+
+static int s_hang_mode = -1;
+static unsigned s_hang_n[4], s_hang_slow[4];
+static int hang_test(VkrDraw *d)
+{
+    static int on = -1;
+    static unsigned count;
+    if (on < 0) on = getenv("VKR_HANG_TEST") && getenv("VKR_HANG_TEST")[0] == '1';
+    s_hang_mode = -1;
+    if (!on || !d->vs || d->vs->id != 6 || pass.w > 128 || pass.h > 128) return 1;
+    s_hang_mode = (int)((count++ / 30) % 4);
+    s_hang_n[s_hang_mode]++;
+    if (count % 120 == 0)
+        VKR_LOG("hang test: mode draws/slow 0 unchanged %u/%u, 1 flat ps %u/%u, 2 flat ps no gs %u/%u, 3 all trivial %u/%u\n",
+                s_hang_n[0], s_hang_slow[0], s_hang_n[1], s_hang_slow[1], s_hang_n[2], s_hang_slow[2], s_hang_n[3],
+                s_hang_slow[3]);
+    {
+        static VkrShader *flat_ps, *flat_vs;
+        static int made;
+        if (!made) {
+            static const char ps[] = "float4 main(float4 p : SV_Position) : SV_Target { return float4(1, 0, 1, 1); }\n";
+            static const char vs[] = "float4 main(float4 a : ATTR0) : SV_Position {\n"
+                                     "  return float4(a.x / 32.0 - 1.0, a.y / 32.0 - 1.0, 0.5, 1.0); }\n";
+            char *log = NULL;
+            made = 1;
+            flat_ps = vkr_shader_hlsl(ps, sizeof ps - 1, "hang_ps", "main", 2, &log);
+            if (log) { VKR_LOG("hang test ps: %s\n", log); free(log); log = NULL; }
+            flat_vs = vkr_shader_hlsl(vs, sizeof vs - 1, "hang_vs", "main", 0, &log);
+            if (log) { VKR_LOG("hang test vs: %s\n", log); free(log); }
+            VKR_LOG("hang test shaders: ps %p vs %p\n", (void *)flat_ps, (void *)flat_vs);
+        }
+        if (s_hang_mode >= 1 && flat_ps) d->ps = flat_ps;
+        if (s_hang_mode >= 2) d->gs = NULL;
+        if (s_hang_mode == 3 && flat_vs) d->vs = flat_vs;
+    }
+    return 1;
+}
+
 static int prepare(VkrDraw *d)
 {
     VkrShader *sh[3] = { d->vs, d->gs, d->ps };
@@ -1354,6 +1573,7 @@ static int prepare(VkrDraw *d)
     VkRect2D sc;
     uint32_t i;
     if (!d->vs || (!pass.ncolor && !pass.depth)) return 0;
+    if (!hang_test(d)) return 0;
     d->key.shader[0] = d->vs->id;
     d->key.shader[1] = d->gs ? d->gs->id : 0;
     d->key.shader[2] = d->ps ? d->ps->id : 0;
@@ -1393,18 +1613,165 @@ static int prepare(VkrDraw *d)
     return 1;
 }
 
+/* VKR_DRAW_TRACE=1 (debug): every draw is its own batch, waited on; a draw the GPU spends over 300 ms on is
+ * logged with its shaders and counts (finds a draw that hangs the GPU, e.g. one the Mali watchdog cancels).
+ * VKR_DRAW_TRACE=auto: off until a GPU wait passes a second, then on for the next 3000 draws. */
+static int s_trace = -1;
+static int s_trace_auto, s_trace_left;
+static void trace_arm(double wait_ms)
+{
+    if (s_trace_auto && wait_ms > 1000.0 && !s_trace_left) {
+        s_trace_left = 3000;
+        VKR_LOG("a GPU wait took %.0f ms: timing the next %d draws one by one\n", wait_ms, s_trace_left);
+    }
+}
+static void trace_draw(const VkrDraw *d, const char *kind, uint32_t n, uint32_t first, int32_t base)
+{
+    static unsigned logged;
+    double t0, ms;
+    if (s_trace < 0) {
+        const char *e = getenv("VKR_DRAW_TRACE");
+        s_trace = e && e[0] == '1';
+        s_trace_auto = e && !strcmp(e, "auto");
+    }
+    if (!s_trace && !s_trace_left && s_hang_mode < 0) return;
+    if (s_trace_left) s_trace_left--;
+    vkr_submit();
+    t0 = now_ms();
+    vkQueueWaitIdle(vkr.queue);
+    ms = now_ms() - t0;
+    update_completed();
+    if (ms > 300.0 && s_hang_mode >= 0) s_hang_slow[s_hang_mode]++;
+    if (ms > 300.0 && logged < 200) {
+        logged++;
+        VKR_LOG("SLOW DRAW %.0f ms: %s n=%u first=%u base=%d vs=%016llx gs=%016llx ps=%016llx topo=%u ib_off=%llu "
+                "vb0=%p+%llu pass %ux%u test mode %d\n", ms, kind, n, first, base,
+                (unsigned long long)(d->vs ? d->vs->id : 0), (unsigned long long)(d->gs ? d->gs->id : 0),
+                (unsigned long long)(d->ps ? d->ps->id : 0), (unsigned)d->key.topology,
+                (unsigned long long)d->ib_off, (void *)d->vb[0], (unsigned long long)d->vb_off[0], pass.w, pass.h, s_hang_mode);
+        {   /* the vertex input: each attribute's binding, and whether that binding has a buffer */
+            uint32_t i, bound = 0;
+            char line[512];
+            int n = 0;
+            for (i = 0; i < 16; i++) if (d->vb[i]) bound |= 1u << i;
+            for (i = 0; i < d->key.nattr && i < 16 && n < 480; i++)
+                n += snprintf(line + n, sizeof line - n, " a%u:b%u fmt%u off%u", d->key.attr[i].location,
+                              d->key.attr[i].binding, d->key.attr[i].format, d->key.attr[i].offset);
+            for (i = 0; i < d->key.nbind && i < 16 && n < 480; i++)
+                n += snprintf(line + n, sizeof line - n, " | bind%u stride%u", d->key.binding[i], d->key.stride[i]);
+            VKR_LOG("  vertex input:%s | bound mask %04x\n", line, bound);
+            if (!strcmp(kind, "indexed") && d->ib_type == VK_INDEX_TYPE_UINT32) {
+                Chunk *ic = ring_chunk(d->ib), *vc = ring_chunk(d->vb[0]);
+                if (ic && d->ib_off + (VkDeviceSize)(first + n) * 4 <= ic->size) {
+                    const uint32_t *ix = (const uint32_t *)(ic->ptr + d->ib_off) + first;
+                    uint32_t j, mx = 0;
+                    char il[256];
+                    int m = 0;
+                    for (j = 0; j < 6; j++) {
+                        if (ix[j] > mx) mx = ix[j];
+                        if (m < 240) m += snprintf(il + m, sizeof il - m, " %u", ix[j]);
+                    }
+                    VKR_LOG("  indices:%s | max %u -> vertex bytes to %llu, vb chunk %llu bytes (%s)\n", il, mx,
+                            (unsigned long long)(d->vb_off[0] + (VkDeviceSize)(mx + base) * d->key.stride[0] + 112),
+                            (unsigned long long)(vc ? vc->size : 0), vc ? "ring" : "not the ring");
+                    if (vc && mx < 64 && d->vb_off[0] + (VkDeviceSize)(mx + 1) * d->key.stride[0] <= vc->size) {
+                        for (j = 0; j <= mx; j++) {
+                            const float *f = (const float *)(vc->ptr + d->vb_off[0] + (VkDeviceSize)j * d->key.stride[0]);
+                            VKR_LOG("  vertex %u: pos %g %g %g %g | a1 %g %g %g %g\n", j, f[0], f[1], f[2], f[3], f[4], f[5],
+                                    f[6], f[7]);
+                        }
+                    }
+                } else VKR_LOG("  indices: not in the ring\n");
+            }
+            VKR_LOG("  raster cull %u ccw %u clamp %u bias %u (%.3f %.3f %.3f) depth test %u write %u op %u stencil %u "
+                    "fmt %u/%u samples %u\n", d->key.cull, d->key.front_ccw, d->key.depth_clamp, d->key.bias,
+                    d->key.bias_const, d->key.bias_slope, d->key.bias_clamp, d->key.depth_test, d->key.depth_write,
+                    d->key.depth_op, d->key.stencil_test, d->key.color_format[0], d->key.depth_format, d->key.samples);
+            VKR_LOG("  blend on %u src %u/%u dst %u/%u op %u/%u mask %x\n", d->key.blend[0].blendEnable,
+                    d->key.blend[0].srcColorBlendFactor, d->key.blend[0].srcAlphaBlendFactor, d->key.blend[0].dstColorBlendFactor,
+                    d->key.blend[0].dstAlphaBlendFactor, d->key.blend[0].colorBlendOp, d->key.blend[0].alphaBlendOp,
+                    d->key.blend[0].colorWriteMask);
+            for (i = 0; i < pass.ncolor; i++)
+                if (pass.color[i])
+                    VKR_LOG("  colour %u: %ux%u fmt%u samples %u levels %u layers %u view %s\n", i, pass.color[i]->w,
+                            pass.color[i]->h, pass.color[i]->format, pass.color[i]->samples, pass.color[i]->levels,
+                            pass.color[i]->layers, pass.color_view[i] == pass.color[i]->target ? "target" : "subview");
+            if (pass.depth)
+                VKR_LOG("  depth: %ux%u fmt%u samples %u view %s\n", pass.depth->w, pass.depth->h, pass.depth->format,
+                        pass.depth->samples, pass.depth_view == pass.depth->target ? "target" : "subview");
+            VKR_LOG("  viewport %.1f,%.1f %.1fx%.1f depth %.3f..%.3f scissor %d,%d %ux%u\n", d->viewport.x, d->viewport.y,
+                    d->viewport.width, d->viewport.height, d->viewport.minDepth, d->viewport.maxDepth, d->scissor.offset.x,
+                    d->scissor.offset.y, d->scissor.extent.width, d->scissor.extent.height);
+            for (i = 0; i < 16; i++) {
+                if (i < 8 && d->srv[2][i]) log_sampler(i, d->smp[2][i]);
+                if (d->srv[2][i]) {
+                    int k, found = -1, sub = -1;
+                    for (k = 0; k < s_nlive && found < 0; k++)
+                        if (image_has_view(&s_live[k]->im, d->srv[2][i])) {
+                            int j;
+                            found = k;
+                            for (j = 0; j < s_live[k]->nsub; j++) if (s_live[k]->sub[j].view == d->srv[2][i]) sub = j;
+                        }
+                    if (found < 0) VKR_LOG("  ps t%u: a view of no live image (freed?)\n", i);
+                    else {
+                        ImageX *x = s_live[found];
+                        VKR_LOG("  ps t%u: %ux%u fmt%u bc%u levels %u layers %u flags %x samples %u refs %d written %llu busy %llu "
+                                "now %llu done %llu view %s", i, x->im.w, x->im.h, x->im.format, x->im.bc_format, x->im.levels,
+                                x->im.layers, x->im.flags, x->im.samples, x->im.refs, (unsigned long long)x->im.written,
+                                (unsigned long long)x->im.busy, (unsigned long long)g.serial, (unsigned long long)g.completed,
+                                sub < 0 ? (d->srv[2][i] == x->im.view ? "main" : "other") : "subview");
+                        if (sub >= 0)
+                            VKR_LOG(" (type %u fmt %u levels %u+%u layers %u+%u alpha1 %d)", x->sub[sub].type, x->sub[sub].format,
+                                    x->sub[sub].level, x->sub[sub].nlevels, x->sub[sub].layer, x->sub[sub].nlayers,
+                                    x->sub[sub].alpha_one);
+                        VKR_LOG("\n");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/* with the trace on, the work recorded since the last draw (uploads, copies, clears, readbacks) runs and is timed
+ * on its own first, so a slow draw is the draw itself */
+static void trace_before(void)
+{
+    static uint64_t up, rb, ps, bar;
+    static unsigned logged;
+    double t0, ms;
+    if (s_trace < 0 || (!s_trace && !s_trace_left)) { up = st.uploads; rb = st.readbacks; ps = st.passes; bar = st.barriers; return; }
+    vkr_submit();
+    t0 = now_ms();
+    vkQueueWaitIdle(vkr.queue);
+    ms = now_ms() - t0;
+    update_completed();
+    if (ms > 300.0 && logged < 100) {
+        logged++;
+        VKR_LOG("SLOW BEFORE A DRAW %.0f ms: since the last draw uploads %llu readbacks %llu passes %llu barriers %llu\n", ms,
+                (unsigned long long)(st.uploads - up), (unsigned long long)(st.readbacks - rb),
+                (unsigned long long)(st.passes - ps), (unsigned long long)(st.barriers - bar));
+    }
+    up = st.uploads; rb = st.readbacks; ps = st.passes; bar = st.barriers;
+}
+
 int vkr_draw(VkrDraw *d, uint32_t n, uint32_t first)
 {
+    trace_before();
     if (!n || !prepare(d)) return 0;
     vkCmdDraw(vkr_cmd(), n, 1, first, 0);
+    trace_draw(d, "draw", n, first, 0);
     return 1;
 }
 
 int vkr_draw_indexed(VkrDraw *d, uint32_t n, uint32_t first, int32_t base)
 {
+    static VkrDraw tmp;     /* the hang test changes a copy, never the caller's state */
+    if (d->vs && d->vs->id == 6 && getenv("VKR_HANG_TEST")) { tmp = *d; d = &tmp; }
+    trace_before();
     if (!n || !d->ib || !prepare(d)) return 0;
     vkCmdBindIndexBuffer(vkr_cmd(), d->ib, d->ib_off, d->ib_type);
     vkCmdDrawIndexed(vkr_cmd(), n, 1, first, base, 0);
+    trace_draw(d, "indexed", n, first, base);
     return 1;
 }
 
@@ -1446,9 +1813,6 @@ int vkr_dispatch(VkrShader *cs, VkrDraw *res, VkImageView storage[8], VkBuffer s
 /* ======================================================================== */
 /* samplers                                                                 */
 /* ======================================================================== */
-typedef struct Samp { struct Samp *next; VkSamplerCreateInfo ci; VkSampler s; } Samp;
-static Samp *s_samps[256];
-
 VkSampler vkr_sampler(const VkSamplerCreateInfo *in)
 {
     VkSamplerCreateInfo ci = *in;
@@ -1605,6 +1969,10 @@ static int create_dummies(void)
     g.dummy_img->view = make_view(g.dummy_img->img, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM,
                                   VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1, 0);
     for (i = 0; i < 6; i++) vkr_image_upload(g.dummy_img, 0, i, 0, 0, 1, 1, zero, 4);
+    /* zeros: a slot the draw leaves empty reads 0, as D3D11's unbound constant buffers do (device memory comes
+     * uninitialised on Mali: an empty window-clip buffer gave the pixel shader a rectangle count in the millions,
+     * a loop the driver's watchdog cancelled after 2.3 s) */
+    vkCmdFillBuffer(outside(), g.dummy_buf->buf, 0, VK_WHOLE_SIZE, 0);
     bvi.buffer = g.dummy_buf->buf;
     bvi.format = VK_FORMAT_R32_UINT;
     bvi.range = VK_WHOLE_SIZE;
@@ -1688,7 +2056,7 @@ int vkr_init(void)
     vkr.has_clip = 0;
     vkr.has_aniso = have.samplerAnisotropy;
     vkr.has_depth_clamp = have.depthClamp;
-    vkr.has_geom = have.geometryShader;
+    vkr.has_geom = have.geometryShader && !(getenv("VKR_NO_GEOM") && getenv("VKR_NO_GEOM")[0] == '1');
     vkr.has_dual_src = have.dualSrcBlend;
     vkr.has_independent_blend = have.independentBlend;
     want.textureCompressionBC = vkr.has_bc;
@@ -1811,9 +2179,9 @@ void vkr_stats_frame(void)
     {
         double f = frames, dt = now_ms() - t0;
         fprintf(stderr, "[VKR-STATS] %.1f ms/frame | per frame: draws %.0f passes %.1f submits %.1f waits %.1f (%.1f ms) "
-                        "barriers %.1f uploads %.1f (%.0f KB) readbacks %.1f new pipelines %.1f\n",
+                        "barriers %.1f uploads %.1f (%.0f KB) readbacks %.1f new pipelines %.1f feedback %.1f | GPU %.1f ms\n",
                 dt / f, st.draws / f, st.passes / f, st.submits / f, st.waits / f, st.wait_ms / f, st.barriers / f,
-                st.uploads / f, st.upload_bytes / f / 1024.0, st.readbacks / f, st.pipes / f);
+                st.uploads / f, st.upload_bytes / f / 1024.0, st.readbacks / f, st.pipes / f, st.feedback / f, st.gpu_ms / f);
     }
     memset(&st, 0, sizeof st);
     frames = 0;

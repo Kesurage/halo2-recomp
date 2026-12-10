@@ -34,13 +34,20 @@ typedef struct {
 /* Fails to compile (array of size -1) when GpuRcKey no longer matches GPU_RC_KEY_SIZE. */
 typedef char gpu_rc_key_size_check[(sizeof(GpuRcKey) == GPU_RC_KEY_SIZE) ? 1 : -1];
 
+/* Vulkan (Android): the loop is capped at the 8 rectangles there are, so a bad count cannot run the GPU into its
+ * watchdog (it did, reading an uninitialised placeholder buffer on Mali). */
+#ifdef VKR_NO_D3D
+#define GPU_WINDOW_CLIP_COUNT "min(clip_info.x, 8u)"
+#else
+#define GPU_WINDOW_CLIP_COUNT "clip_info.x"
+#endif
 #define GPU_WINDOW_CLIP_HLSL \
     "cbuffer WindowClip : register(b1) { uint4 clip_rect[8]; uint4 clip_info; };\n" \
     "bool window_allows(float2 pos) {\n" \
     "  if (clip_info.x == 0) return true;\n" \
     "  uint2 p = (uint2)pos; p.x >>= clip_info.z; p.y >>= clip_info.w;\n" \
     "  bool inside = false;\n" \
-    "  [loop] for (uint j = 0; j < clip_info.x; ++j) {\n" \
+    "  [loop] for (uint j = 0; j < " GPU_WINDOW_CLIP_COUNT "; ++j) {\n" \
     "    uint4 r = clip_rect[j];\n" \
     "    inside = inside || (p.x >= r.x && p.x <= r.y && p.y >= r.z && p.y <= r.w);\n" \
     "  }\n" \

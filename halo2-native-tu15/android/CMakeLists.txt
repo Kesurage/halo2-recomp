@@ -38,6 +38,13 @@ set(XBOXRECOMP_BUILD_D3D8 OFF CACHE BOOL "" FORCE)
 include_directories(${XBOXRECOMP_DIR}/src/d3d)
 # bionic's FORTIFY memcpy/memset are overloadable and reject the volatile guest pointers (XBOX_PTR) the code passes
 string(APPEND CMAKE_C_FLAGS " -U_FORTIFY_SOURCE")
+# H2_TLS_IE: the guest registers (__thread) with initial-exec access. In libmain.so (loaded by the app at run time)
+# the default is TLS descriptors through the loader's dynamic resolver: a call on every register access.
+option(H2_TLS_IE "initial-exec TLS for the guest registers" OFF)
+if(H2_TLS_IE)
+    string(APPEND CMAKE_C_FLAGS " -ftls-model=initial-exec")
+    string(APPEND CMAKE_CXX_FLAGS " -ftls-model=initial-exec")
+endif()
 add_subdirectory(${XBOXRECOMP_DIR} ${CMAKE_BINARY_DIR}/xboxrecomp)
 
 file(GLOB H2_GEN_SOURCES CONFIGURE_DEPENDS "${H2_RECOMP_DIR}/gen/*.c")
@@ -109,6 +116,8 @@ if(H2_SHADERC)
         ${XBOXRECOMP_DIR}/src/video)
     target_compile_definitions(h2_vk PRIVATE H2_LINUX_SERVER=1 H2_ANDROID=1 H2_VULKAN=1 VKR_NO_D3D=1 VKD_BACKEND_TU=1)
     target_compile_options(h2_vk PRIVATE -w -include ${VK_DIR}/include/vk_prelude.h)
+    # the shader generators' Vulkan-only guards (window-clip loop cap, vertex position guard)
+    set_source_files_properties(${H2_ROOT}/src/gpu/vsh_hlsl.c ${H2_ROOT}/src/gpu/rc_hlsl.c PROPERTIES COMPILE_DEFINITIONS VKR_NO_D3D=1)
     add_library(h2_vk_hlsl OBJECT ${VK_DIR}/vk_hlsl.cpp)
     target_compile_definitions(h2_vk_hlsl PRIVATE ENABLE_HLSL=1 ENABLE_OPT=1 VKD_SHADERC=1)
     target_include_directories(h2_vk_hlsl PRIVATE ${VK_DIR} ${H2_SHADERC}/third_party/glslang

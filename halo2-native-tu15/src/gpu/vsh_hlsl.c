@@ -474,6 +474,13 @@ size_t gpu_vsh_hlsl(const uint32_t (*prog)[4], uint32_t n, uint32_t input_mask,
         "  PRECISE float z = depth.z > 0.5 ? saturate(zr) : zr;\n"
         "  PRECISE float4 pos = float4(x * w, y * w, z * w, w);\n"
         "  o.p = pos;\n"
+#ifdef VKR_NO_D3D
+        /* Vulkan on Mali: a corner at NaN, infinity or far out of range stalls the tiler until the driver's
+         * watchdog cancels the job (2.3 s a frame in a match; the geometry shader's isfinite filter is compiled
+         * away). Such a corner goes outside the view, where clipping drops it. Tested by bits: no fast-math fold. */
+        "  if (any((asuint(pos) & 0x7f800000u) == 0x7f800000u) || any(abs(pos) > 1e15))\n"
+        "    o.p = float4(2.0, 2.0, 2.0, 1.0);\n"
+#endif
         "  o.clip.x = w - 1e-3;\n"
         "  o.clip.y = vsinfo.z > 0.5 ? (P.z - vsinfo.w) * w : 1.0;\n"
         /* SET_CLIP_MIN/MAX with ZCLAMP_EN = CULL: drop what lies outside the
@@ -484,6 +491,10 @@ size_t gpu_vsh_hlsl(const uint32_t (*prog)[4], uint32_t n, uint32_t input_mask,
         "  PRECISE float zs = zinfo.w > 0.5 ? 1.0 : w;\n"
         "  o.clip.z = zinfo.z > 0.5 ? (zc - zinfo.x) * zs : 1.0;\n"
         "  o.clip.w = zinfo.z > 0.5 ? (zinfo.y - zc) * zs : 1.0;\n"
+#ifdef VKR_NO_D3D
+        /* Vulkan on Mali: a clip distance at NaN or infinity drops the corner instead of reaching the clipper */
+        "  if (any((asuint(o.clip) & 0x7f800000u) == 0x7f800000u)) o.clip = float4(-1.0, -1.0, -1.0, -1.0);\n"
+#endif
         "  o.d0 = saturate(O3); o.d1 = saturate(O4); o.b0 = saturate(O7); o.b1 = saturate(O8);\n"
         "  o.fog = fogf(O5.x); o.fogp = o.fog;\n"
         "  o.tc0 = O9; o.tc1 = O10; o.tc2 = O11; o.tc3 = O12;\n"

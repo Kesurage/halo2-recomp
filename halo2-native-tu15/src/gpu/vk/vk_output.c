@@ -249,7 +249,8 @@ static int present_window(VkrImage *img, uint32_t w, uint32_t h)
     pi.pSwapchains = &s_sc;
     pi.pImageIndices = &idx;
     r = vkQueuePresentKHR(vkr.queue, &pi);
-    if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_ERROR_SURFACE_LOST_KHR || r == VK_SUBOPTIMAL_KHR) s_sc_broken = 1;
+    /* SUBOPTIMAL: on Android an unrotated swapchain on a rotated display; the compositor rotates it, so keep it */
+    if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_ERROR_SURFACE_LOST_KHR) s_sc_broken = 1;
     s_sem_i = (s_sem_i + 1) % MAX_SC;
     return 1;
 }

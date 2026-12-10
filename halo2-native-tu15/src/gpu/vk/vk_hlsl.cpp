@@ -266,7 +266,8 @@ extern "C" VkdShaderBlob *vkd_hlsl_compile(const char *src, size_t len, const ch
     sh.setEnvInput(glslang::EShSourceHlsl, lang, glslang::EShClientVulkan, 100);
     sh.setEnvClient(glslang::EShClientVulkan, glslang::EShTargetVulkan_1_1);
     sh.setEnvTarget(glslang::EShTargetSpv, glslang::EShTargetSpv_1_3);
-    sh.setEnvTargetHlslFunctionality1();
+    /* (no setEnvTargetHlslFunctionality1: its semantic-name decorations need VK_GOOGLE_hlsl_functionality1, which
+     * the device does not enable -- invalid SPIR-V for it; stages match by location) */
     sh.setHlslIoMapping(true);
     sh.setAutoMapBindings(true);
     sh.setAutoMapLocations(true);
@@ -306,6 +307,13 @@ extern "C" VkdShaderBlob *vkd_hlsl_compile(const char *src, size_t len, const ch
                 b->info = info;
                 b->nwords = (uint32_t)spirv.size();
                 memcpy(b->words, spirv.data(), spirv.size() * 4);
+                if (const char *dd = getenv("VKR_SHADER_DUMP")) {   /* debug: the source, named by its SPIR-V's hash */
+                    uint64_t h = 1469598103934665603ull;
+                    for (uint32_t w : spirv) h = (h ^ w) * 1099511628211ull;
+                    char p[600];
+                    snprintf(p, sizeof p, "%s/%016llx_%s.hlsl", dd, (unsigned long long)h, name ? name : "shader");
+                    if (FILE *f = fopen(p, "wb")) { fwrite(src, 1, len, f); fclose(f); }
+                }
                 return b;
             }
         }

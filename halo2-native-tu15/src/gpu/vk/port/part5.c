@@ -955,6 +955,7 @@ static Vsh *get_vsh(const Nv2aXVsBatch *b)
     return NULL;
 }
 
+static int s_need_gs = 1;       /* this draw needs the geometry shader (submit_vertex_draw) */
 static VkrShader *vsh_filter_gs(void)
 {
     static VkrShader *gs;
@@ -1316,6 +1317,17 @@ static int d3d_submit_vertex_draw(const Nv2aSurface *s, const Nv2aXVsBatch *b)
         foginfo[1] = (float)b->fog_mode;
         foginfo[2] = b->fog_param[0]; foginfo[3] = b->fog_param[1];
         zclip_info(zinfo);
+        /* The geometry shader only for the draws that need it (Mali runs geometry shaders slowly: the menus' GPU
+         * time halved without it): the 2D layer's widescreen squeeze, the w-buffer's triangle setup, two-sided
+         * lighting. Other draws skip it, and with it its filter of triangles with a non-finite corner.
+         * VKR_GS_ALWAYS=1: every draw through it, as the PC does. */
+        {
+            static int always = -1;
+            if (always < 0) always = getenv("VKR_GS_ALWAYS") && getenv("VKR_GS_ALWAYS")[0] == '1';
+            s_need_gs = always ||
+                        (wideinfo[0] < 0.999f && (wideinfo[1] > 0.5f || (wideinfo[2] > 1.5f && wideinfo[2] < 2.5f))) ||
+                        (zinfo[3] > 0.5f && viewinfo[3] > 0.5f) || (((unsigned)viewinfo[3]) & 2u);
+        }
 #ifdef H2_BUGCAPTURE
         if (s_capstats) {
             const Nv2aRenderState *fr = b->xb.state;
@@ -1545,7 +1557,7 @@ static int d3d_submit_vertex_draw(const Nv2aSurface *s, const Nv2aXVsBatch *b)
     if (ioff == ~0u)
         return 0;
     {
-        VkrShader *gs = vsh_filter_gs();
+        VkrShader *gs = s_need_gs ? vsh_filter_gs() : NULL;
         static VkBuffer ib_bound;
         /* the index buffer is bound at 0 and the draw starts at ioff / 4, as in D3D11 (zeq_measure draws the
          * same range again) */

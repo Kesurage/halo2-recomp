@@ -5,7 +5,8 @@
  * which also delivers controllers and audio, and follows the window when the app goes to the background
  * and comes back (Android destroys and recreates it).
  *
- * The install folder is the app's external files folder (adb push the game files there):
+ * The install folder is the app's internal files folder when game_files/ is there (copied in with run-as:
+ *   tar -C <dir> -cf - game_files | adb shell run-as <package> tar -C files -xf -), else its external one:
  *   /sdcard/Android/data/<package>/files/   game_files/ (default.xbe, maps/...), data/ (saves, logs)
  */
 #include <pthread.h>
@@ -17,6 +18,26 @@
 #include <SDL_syswm.h>
 
 int h2_game_main(int argc, char **argv);
+extern float g_h2_wide_fov;                     /* the 3D camera's widening (gen patch 7; settings.c on the PC) */
+void halo2_gpu_set_ui_squeeze(float squeeze);   /* the 2D layer back into the middle 4:3 (the geometry shader) */
+void gpu_scale_set_widescreen(float picture_aspect);
+
+/* The PC's widescreen (settings.c widescreen_boot) at the screen's own shape: 4:3 up to 16:9 (wider screens get
+ * 16:9 with bars), rendered at 1x (the Xbox resolution, made wider; render_scale.c). */
+static void widescreen_boot(int w, int h)
+{
+    float aspect = w > 0 && h > 0 ? (float)(w > h ? w : h) / (float)(w > h ? h : w) : 4.0f / 3.0f;
+    if (aspect < 4.0f / 3.0f) aspect = 4.0f / 3.0f;
+    if (aspect > 16.0f / 9.0f) aspect = 16.0f / 9.0f;
+    if (getenv("RECOMP_VIDEO_WIDESCREEN") && getenv("RECOMP_VIDEO_WIDESCREEN")[0] == '0') aspect = 4.0f / 3.0f;
+    if (aspect > 1.34f) {
+        g_h2_wide_fov = aspect * 0.75f;
+        halo2_gpu_set_ui_squeeze(4.0f / 3.0f / aspect);
+    }
+    gpu_scale_set_widescreen(aspect);
+    setenv("RECOMP_GPU_SCALE", "1", 0);           /* 1x: the Xbox resolution, widened to the shape (user, 2026-12-10) */
+    fprintf(stderr, "[APP] screen %dx%d: picture %.3f, rendered at 1x\n", w, h, aspect);
+}
 void vkr_output_set_window(void *native_window);
 void vkr_want_window(void);
 
@@ -52,11 +73,17 @@ int SDL_main(int argc, char **argv)
 
     ext = SDL_AndroidGetExternalStoragePath();
     internal = SDL_AndroidGetInternalStoragePath();
+    if (internal) {     /* game files copied in with run-as (adb's files on shared storage are not the app's) */
+        struct stat sb;
+        snprintf(tmp, sizeof tmp, "%s/game_files/default.xbe", internal);
+        if (stat(tmp, &sb) == 0) ext = internal;
+    }
     if (!ext) {
         SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Halo 2", "No storage folder for the game files.", NULL);
         return 1;
     }
-    setenv("H2_DIR", ext, 1);                   /* GetModuleFileNameA follows it (win_shim.c) */
+    setenv("H2_DIR", ext, 1);
+    setenv("RECOMP_EXT_VMA", "1", 0);           /* guest memory above the RAM mirrors (the tablet tests' setting) */                   /* GetModuleFileNameA follows it (win_shim.c) */
     snprintf(tmp, sizeof tmp, "%s/tmp", internal ? internal : ext);
     mkdir(tmp, 0700);
     setenv("TMPDIR", tmp, 1);                   /* cache maps; Android's /tmp is a small RAM disk */
@@ -67,6 +94,22 @@ int SDL_main(int argc, char **argv)
         setvbuf(stderr, NULL, _IONBF, 0);
     }
     fprintf(stderr, "[APP] install folder %s\n", ext);
+    {   /* test settings: <install>/env.txt, one NAME=value a line (the app has no command line) */
+        char path[1024], line[512];
+        FILE *f;
+        snprintf(path, sizeof path, "%s/env.txt", ext);
+        if ((f = fopen(path, "r")) != NULL) {
+            while (fgets(line, sizeof line, f)) {
+                char *eq = strchr(line, '='), *end = line + strcspn(line, "\r\n");
+                *end = 0;
+                if (!eq || line[0] == '#') continue;
+                *eq = 0;
+                setenv(line, eq + 1, 1);
+                fprintf(stderr, "[APP] env.txt: %s=%s\n", line, eq + 1);
+            }
+            fclose(f);
+        }
+    }
 
     SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
     SDL_SetHint(SDL_HINT_ANDROID_TRAP_BACK_BUTTON, "1");
@@ -76,12 +119,17 @@ int SDL_main(int argc, char **argv)
         return 1;
     }
     s_window = SDL_CreateWindow("Halo 2", SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED, 0, 0,
-                                SDL_WINDOW_FULLSCREEN | SDL_WINDOW_SHOWN);
+                                SDL_WINDOW_FULLSCREEN | SDL_WINDOW_SHOWN | SDL_WINDOW_VULKAN);  /* no EGL surface on it: Vulkan presents */
     if (!s_window) {
         fprintf(stderr, "[APP] SDL_CreateWindow: %s\n", SDL_GetError());
         return 1;
     }
     vkr_want_window();
+    {
+        int w = 0, h = 0;
+        SDL_GetWindowSizeInPixels(s_window, &w, &h);
+        widescreen_boot(w, h);
+    }
     give_window();
 
     pthread_attr_init(&attr);
