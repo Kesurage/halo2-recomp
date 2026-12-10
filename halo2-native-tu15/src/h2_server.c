@@ -346,7 +346,9 @@ int h2_server_on(void)
         GetModuleFileNameA(NULL, s_dir, sizeof s_dir);
         if ((sl = strrchr(s_dir, '\\')) != NULL) *sl = 0;
         snprintf(s_ini, sizeof s_ini, "%s\\%s\\server.ini", s_dir, h2_data_name());
-#ifdef H2_LINUX_SERVER
+#if defined(H2_APP)
+        s_on = 0;           /* the Android app is the game, never the server */
+#elif defined(H2_LINUX_SERVER)
         s_on = GetPrivateProfileIntA("server", "enabled", 0, s_ini) ? 1 : 0;
 #else
         /* Windows: only with -server (h2server.exe, the server shortcut), never from a setting, so the game

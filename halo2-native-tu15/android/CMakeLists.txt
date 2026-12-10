@@ -91,20 +91,24 @@ target_link_libraries(h2server PRIVATE xboxrecomp OpenSSL::Crypto m dl log c++_s
 # with ndk-build (libshaderc_combined: glslang with HLSL, SPIRV-Tools), e.g. a copy of $NDK/sources/third_party/shaderc.
 set(H2_SHADERC "" CACHE PATH "shaderc source tree built with ndk-build (obj/local/arm64-v8a/libshaderc_combined.a)")
 if(H2_SHADERC)
+    # The direct Vulkan renderer (src/gpu/vk/vk_backend.c on vk_core; no D3D anywhere: VKR_NO_D3D)
     enable_language(CXX)
     set(VK_DIR ${H2_ROOT}/src/gpu/vk)
+    add_custom_command(OUTPUT ${CMAKE_BINARY_DIR}/vk_backend.c
+        COMMAND python3 ${VK_DIR}/port/assemble.py ${CMAKE_BINARY_DIR}/vk_backend.c
+        DEPENDS ${VK_DIR}/port/part1.c ${VK_DIR}/port/part2.c ${VK_DIR}/port/part3.c ${VK_DIR}/port/part4.c
+                ${VK_DIR}/port/part5.c ${VK_DIR}/port/part6.c ${VK_DIR}/port/assemble.py)
     add_library(h2_vk OBJECT
-        ${H2_ROOT}/src/gpu/d3d11_backend.c ${H2_ROOT}/src/gpu/render_scale.c ${H2_ROOT}/src/gpu/fxaa.c
-        ${H2_ROOT}/src/gpu/smaa.c ${H2_ROOT}/src/gpu/texture_decode.c ${H2_ROOT}/src/gpu/texture_sampler.c
-        ${H2_ROOT}/src/gpu/tex_pack.c ${H2_ROOT}/src/gpu/shader_cache.c ${H2_ROOT}/src/perf_counters.c
-        ${VK_DIR}/d3d11_vk.c ${VK_DIR}/vk_bc.c ${VK_DIR}/vk_win.c ${VK_DIR}/vk_present.c)
-    target_include_directories(h2_vk BEFORE PRIVATE ${VK_DIR}/include ${H2_SERVER}/compat)
+        ${CMAKE_BINARY_DIR}/vk_backend.c ${VK_DIR}/vk_core.c ${VK_DIR}/vk_output.c ${VK_DIR}/vk_helpers.c ${VK_DIR}/vk_bc.c
+        ${VK_DIR}/vk_win.c ${VK_DIR}/vk_stubs.c
+        ${H2_ROOT}/src/gpu/render_scale.c ${H2_ROOT}/src/gpu/texture_decode.c ${H2_ROOT}/src/gpu/shader_cache.c
+        ${H2_ROOT}/src/perf_counters.c)
+    target_include_directories(h2_vk BEFORE PRIVATE ${H2_SERVER}/compat)
     target_include_directories(h2_vk PRIVATE ${VK_DIR} ${H2_ROOT}/src ${H2_ROOT}/src/gpu ${H2_RECOMP_DIR}
         ${XBOXRECOMP_DIR}/include ${XBOXRECOMP_DIR}/src ${XBOXRECOMP_DIR}/src/kernel ${XBOXRECOMP_DIR}/src/d3d
         ${XBOXRECOMP_DIR}/src/video)
-    target_compile_definitions(h2_vk PRIVATE H2_LINUX_SERVER=1 H2_ANDROID=1 H2_VULKAN=1)
+    target_compile_definitions(h2_vk PRIVATE H2_LINUX_SERVER=1 H2_ANDROID=1 H2_VULKAN=1 VKR_NO_D3D=1 VKD_BACKEND_TU=1)
     target_compile_options(h2_vk PRIVATE -w -include ${VK_DIR}/include/vk_prelude.h)
-    set_source_files_properties(${H2_ROOT}/src/gpu/d3d11_backend.c PROPERTIES COMPILE_DEFINITIONS VKD_BACKEND_TU=1)
     add_library(h2_vk_hlsl OBJECT ${VK_DIR}/vk_hlsl.cpp)
     target_compile_definitions(h2_vk_hlsl PRIVATE ENABLE_HLSL=1 ENABLE_OPT=1 VKD_SHADERC=1)
     target_include_directories(h2_vk_hlsl PRIVATE ${VK_DIR} ${H2_SHADERC}/third_party/glslang
@@ -112,6 +116,22 @@ if(H2_SHADERC)
     target_sources(h2server PRIVATE $<TARGET_OBJECTS:h2_vk> $<TARGET_OBJECTS:h2_vk_hlsl>)
     target_compile_definitions(h2server PRIVATE H2_VULKAN=1)
     target_link_libraries(h2server PRIVATE ${H2_SHADERC}/obj/local/arm64-v8a/libshaderc_combined.a vulkan)
+endif()
+
+# H2_APP: the playable app -- libmain.so for SDL2's SDLActivity (android/app: the APK): the game itself (server_main.c
+# with H2_APP: not the server), the Vulkan renderer presenting to the window, SDL2 controllers and sound.
+option(H2_APP "build libmain.so for the Android app" OFF)
+if(H2_APP AND H2_SHADERC)
+    add_library(main SHARED ${H2_SERVER_SOURCES} ${CMAKE_CURRENT_SOURCE_DIR}/app_android.c
+        $<TARGET_OBJECTS:h2_gen> $<TARGET_OBJECTS:h2_vk> $<TARGET_OBJECTS:h2_vk_hlsl>)
+    target_include_directories(main BEFORE PRIVATE ${H2_SERVER}/compat)
+    target_include_directories(main PRIVATE ${H2_ROOT}/src ${H2_RECOMP_DIR} ${XBOXRECOMP_DIR}/include ${XBOXRECOMP_DIR}/src
+        ${XBOXRECOMP_DIR}/src/kernel ${H2_SERVER} ${H2_OPENSSL}/include ${H2_SDL2}/include/SDL2)
+    target_compile_definitions(main PRIVATE H2_LINUX_SERVER=1 H2_ANDROID=1 H2_VULKAN=1 H2_APP=1)
+    target_compile_options(main PRIVATE -Wno-deprecated-declarations -Wno-int-conversion -Wno-incompatible-pointer-types -Wno-pointer-sign)
+    target_link_libraries(main PRIVATE xboxrecomp OpenSSL::Crypto ${H2_SDL2}/lib/libSDL2.a
+        ${H2_SHADERC}/obj/local/arm64-v8a/libshaderc_combined.a vulkan android log m dl GLESv2 EGL OpenSLES c++_static c++abi)
+    target_link_options(main PRIVATE -Wl,--no-dependent-libraries -Wl,--no-undefined)
 endif()
 # the Windows sources' #pragma comment(lib, "ws2_32.lib") etc.: lld honours them on ELF unless told not to
 target_link_options(h2server PRIVATE -Wl,--no-dependent-libraries)

@@ -4,8 +4,10 @@
  */
 #define COBJMACROS
 #include <windows.h>
+#ifndef VKR_NO_D3D  /* the Vulkan build has its GPU half in vk/vk_helpers.c */
 #include <d3d11.h>
 #include <d3dcompiler.h>
+#endif
 #include <errno.h>
 #include <limits.h>
 #include <math.h>
@@ -14,7 +16,9 @@
 #include <string.h>
 
 #include "render_scale.h"
+#ifndef VKR_NO_D3D
 #include "d3d11_device_status.h"
+#endif
 
 static int s_configured;
 static int s_requested;
@@ -342,6 +346,7 @@ int gpu_scale_surface_size(uint32_t width, uint32_t height,
                                       physical_width, physical_height);
 }
 
+#ifndef VKR_NO_D3D  /* GPU half (D3D11); the Vulkan build: vk/vk_helpers.c */
 static ID3D11Device *s_device;
 static ID3D11DeviceContext *s_context;
 static ID3D11VertexShader *s_vs;
@@ -703,6 +708,7 @@ int gpu_relayout_blit(ID3D11ShaderResourceView *source, ID3D11RenderTargetView *
     ID3D11DeviceContext_PSSetShaderResources(s_context, 0, 8, none);
     return 1;
 }
+#endif /* VKR_NO_D3D */
 
 int gpu_scale_integer(void)
 {

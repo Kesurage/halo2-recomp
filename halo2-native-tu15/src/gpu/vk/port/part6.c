@@ -1,24 +1,27 @@
-static void query_error(const char *operation, HRESULT hr)
+#include <sched.h>
+#include <unistd.h>
+#include "vk_output.h"
+
+/* SwitchToThread: give the CPU away while the GPU works */
+static void cpu_yield(void) { sched_yield(); }
+
+static void query_error(const char *operation)
 {
-    gpu_d3d11_check_device(s_dev, hr, operation);
-    fprintf(stderr, "[GPU-D3D11] %s failed 0x%08lX (device removed reason 0x%08lX);"
-                    " cannot safely complete outstanding GPU work\n",
-            operation, (unsigned long)hr,
-            (unsigned long)ID3D11Device_GetDeviceRemovedReason(s_dev));
+    /* a lost device is reported by vk_core itself (VK_ERROR_DEVICE_LOST) */
+    fprintf(stderr, "[GPU-VK] %s failed; cannot safely complete outstanding GPU work\n", operation);
     fflush(stderr);
     abort();
 }
 
-static VkrQuery *query_create(D3D11_QUERY type)
+/* An occlusion query. type is unused (part2 declares it as int, the D3D11_QUERY it was): D3D11
+ * also made EVENT queries here, which are now serials from vkr_event(). */
+static VkrQuery *query_create(int type)
 {
-    HRESULT hr;
-    D3D11_QUERY_DESC qd;
-    VkrQuery *q = NULL;
-    qd.Query = type;
-    qd.MiscFlags = 0;
-    hr = ID3D11Device_CreateQuery(s_dev, &qd, &q);
-    if (FAILED(hr))
-        query_error("CreateQuery", hr);
+    VkrQuery *q;
+    (void)type;
+    q = vkr_query_create();
+    if (!q)
+        query_error("vkr_query_create");
     return q;
 }
 
@@ -40,6 +43,7 @@ static int zeq_enabled(void)
     return on;
 }
 
+static RBlend s_zeq_blend_obj;            /* colour writes off */
 static RBlend *s_zeq_blend;
 static uint64_t s_zeq_tot[3];
 static unsigned s_zeq_draws, s_zeq_bad, s_zeq_gen;
@@ -49,21 +53,21 @@ static uint64_t zeq_count(const Nv2aRenderState *rs, uint32_t func, UINT n, UINT
     Nv2aRenderState c = *rs;
     RDepth *ds;
     VkrQuery *q;
-    UINT64 v = 0;
+    uint64_t v = 0;
     c.depth_func = func;
     c.depth_write = 0;
     c.stencil_write_mask = 0;
     ds = get_ds(&c, 1);
     if (!ds) return 0;
-    q = query_create(D3D11_QUERY_OCCLUSION);
+    q = query_create(0);
     if (!q) return 0;
-    ID3D11DeviceContext_OMSetDepthStencilState(s_ctx, ds, s_fragment.stencil);
-    ID3D11DeviceContext_Begin(s_ctx, (ID3D11Asynchronous *)q);
-    ID3D11DeviceContext_DrawIndexed(s_ctx, n, start, 0);
-    ID3D11DeviceContext_End(s_ctx, (ID3D11Asynchronous *)q);
-    while (ID3D11DeviceContext_GetData(s_ctx, (ID3D11Asynchronous *)q, &v, sizeof v, 0) == S_FALSE)
-        ;
-    ID3D11Query_Release(q);
+    rs_depth(ds, s_fragment.stencil);
+    vkr_query_begin(q);
+    rs_draw_indexed(n, start, 0);
+    vkr_query_end(q);
+    while (!vkr_query_result(q, &v, 0))
+        cpu_yield();
+    vkr_query_release(q);
     return v;
 }
 
@@ -71,11 +75,9 @@ static void zeq_measure(const Nv2aRenderState *rs, UINT n, UINT start)
 {
     uint64_t eq, le, ge;
     if (!s_zeq_blend) {
-        D3D11_BLEND_DESC bd;
-        memset(&bd, 0, sizeof bd);
-        bd.RenderTarget[0].RenderTargetWriteMask = 0;
-        if (FAILED(ID3D11Device_CreateBlendState(s_dev, &bd, &s_zeq_blend)))
-            return;
+        memset(&s_zeq_blend_obj, 0, sizeof s_zeq_blend_obj);
+        s_zeq_blend_obj.a.colorWriteMask = 0;
+        s_zeq_blend = &s_zeq_blend_obj;
     }
     if (s_zeq_gen != s_gen) {
         if (s_zeq_draws)
@@ -87,12 +89,12 @@ static void zeq_measure(const Nv2aRenderState *rs, UINT n, UINT start)
         s_zeq_draws = s_zeq_bad = 0;
         memset(s_zeq_tot, 0, sizeof s_zeq_tot);
     }
-    ID3D11DeviceContext_OMSetBlendState(s_ctx, s_zeq_blend, s_fragment.factor, UINT_MAX);
+    rs_blend(s_zeq_blend, s_fragment.factor);
     eq = zeq_count(rs, 0x202, n, start);
     le = zeq_count(rs, 0x203, n, start);
     ge = zeq_count(rs, 0x206, n, start);
-    ID3D11DeviceContext_OMSetBlendState(s_ctx, s_fragment.blend, s_fragment.factor, UINT_MAX);
-    ID3D11DeviceContext_OMSetDepthStencilState(s_ctx, s_fragment.depth, s_fragment.stencil);
+    rs_blend(s_fragment.blend, s_fragment.factor);
+    rs_depth(s_fragment.depth, s_fragment.stencil);
     s_zeq_draws++;
     s_zeq_tot[0] += eq;
     s_zeq_tot[1] += le > eq ? le - eq : 0;
@@ -111,49 +113,16 @@ static void zeq_measure(const Nv2aRenderState *rs, UINT n, UINT start)
  * to pixel-shader slot 0 before a draw. RECOMP_DEBUG_PROBE_SRV=1. */
 static void probe_srv(uint32_t seq)
 {
-    VkImageView srv = NULL;
-    ID3D11Resource *res = NULL;
-    VkrImage *tex = NULL, *st = NULL;
-    D3D11_TEXTURE2D_DESC td;
-    D3D11_SHADER_RESOURCE_VIEW_DESC vd;
-    D3D11_MAPPED_SUBRESOURCE m;
-    ID3D11DeviceContext_PSGetShaderResources(s_ctx, 0, 1, &srv);
+    VkImageView srv = R.d.srv[VKD_STAGE_PS][0];
     if (!srv) { fprintf(stderr, "[PROBE] draw %u srv0 none\n", seq); return; }
-    ID3D11ShaderResourceView_GetDesc(srv, &vd);
-    ID3D11ShaderResourceView_GetResource(srv, &res);
-    if (res && SUCCEEDED(ID3D11Resource_QueryInterface(res, &IID_ID3D11Texture2D, (void **)&tex))) {
-        ID3D11Texture2D_GetDesc(tex, &td);
-        fprintf(stderr, "[PROBE] draw %u srv0 %ux%u fmt %u view fmt %u mips %u/%u most_detailed %u\n",
-                seq, td.Width, td.Height, td.Format, vd.Format, td.MipLevels,
-                vd.Texture2D.MipLevels, vd.Texture2D.MostDetailedMip);
-        td.MipLevels = 1; td.ArraySize = 1; td.SampleDesc.Count = 1; td.SampleDesc.Quality = 0;
-        td.Usage = D3D11_USAGE_STAGING; td.BindFlags = 0;
-        td.CPUAccessFlags = D3D11_CPU_ACCESS_READ; td.MiscFlags = 0;
-        if (SUCCEEDED(ID3D11Device_CreateTexture2D(s_dev, &td, NULL, &st))) {
-            ID3D11DeviceContext_CopySubresourceRegion(s_ctx, (ID3D11Resource *)st, 0, 0, 0, 0,
-                                                      res, vd.Texture2D.MostDetailedMip, NULL);
-            if (SUCCEEDED(ID3D11DeviceContext_Map(s_ctx, (ID3D11Resource *)st, 0,
-                                                  D3D11_MAP_READ, 0, &m))) {
-                const char *dir = getenv("RECOMP_DEBUG_PROBE_DIR");
-                char p[512];
-                FILE *f;
-                UINT rows = td.Format >= 70 && td.Format <= 84 ? (td.Height + 3) / 4 : td.Height;
-                snprintf(p, sizeof p, "%s\\srv_%u_%05u_f%u_%ux%u_p%u.bin", dir ? dir : ".",
-                         s_gen, seq, td.Format, td.Width, td.Height, m.RowPitch);
-                f = fopen(p, "wb");
-                if (f) { fwrite(m.pData, 1, (size_t)m.RowPitch * rows, f); fclose(f); }
-                ID3D11DeviceContext_Unmap(s_ctx, (ID3D11Resource *)st, 0);
-            }
-            ID3D11Texture2D_Release(st);
-        }
-        ID3D11Texture2D_Release(tex);
-    }
-    if (res) ID3D11Resource_Release(res);
-    ID3D11ShaderResourceView_Release(srv);
+    /* VK-TODO: the PC build described the texture behind the view and dumped its level 0
+     * (srv_<gen>_<seq>_f<fmt>_<w>x<h>_p<pitch>.bin); a VkImageView does not lead back to its
+     * VkrImage, so only the view is named here. */
+    fprintf(stderr, "[PROBE] draw %u srv0 view %p\n", seq, (void *)(uintptr_t)srv);
 }
 static VkrQuery *query_get(void)
 {
-    return s_q_free ? s_q_pool[--s_q_free] : query_create(D3D11_QUERY_OCCLUSION);
+    return s_q_free ? s_q_pool[--s_q_free] : query_create(0);
 }
 
 static void query_put(VkrQuery *q)
@@ -161,33 +130,19 @@ static void query_put(VkrQuery *q)
     if (s_q_free < MAX_QUERIES)
         s_q_pool[s_q_free++] = q;
     else
-        ID3D11Query_Release(q);
+        vkr_query_release(q);
 }
 
-static VkrQuery *event_get(void)
-{
-    return s_event_free ? s_event_pool[--s_event_free] : query_create(D3D11_QUERY_EVENT);
-}
-
-static void event_put(VkrQuery *q)
-{
-    if (s_event_free < MAX_REPORTS)
-        s_event_pool[s_event_free++] = q;
-    else
-        ID3D11Query_Release(q);
-}
-
+/* GPU work batches: each ends with an event, a vk_core serial (vkr_event) that is done once
+ * everything recorded before it has finished on the GPU. */
 #define MAX_GPU_WORK_BATCHES 8
 #define MAX_GPU_WORK_OPERATIONS 128
-static VkrQuery *s_work_events[MAX_GPU_WORK_BATCHES];
+static uint64_t s_work_events[MAX_GPU_WORK_BATCHES];
 static struct {
     uint32_t address, value;
 } s_work_release[MAX_GPU_WORK_BATCHES];
 static unsigned s_work_head, s_work_count, s_work_operations;
 static unsigned s_work_submitted, s_work_wait_count, s_work_peak;
-#ifdef BRUTEFORCE_D3D11_TESTING
-static unsigned s_work_test_pending, s_work_test_pending_seen;
-#endif
 
 static void d3d_poll_reports(void);
 
@@ -198,47 +153,31 @@ static void publish_semaphore(uint32_t address, uint32_t value)
 
 static int gpu_work_retire(int wait)
 {
-    VkrQuery *event = s_work_events[s_work_head];
-    BOOL complete;
-    HRESULT hr;
+    uint64_t event = s_work_events[s_work_head];
 
     RPZ_BEGIN(rpz_wait);
     if (wait) {
         s_st.work_waits++;
         s_work_wait_count++;
     }
-    do {
-        complete = FALSE;
-        if (scale_test_failure("queue-wait"))
-            query_error("GetData(GPU work)", E_FAIL);
-        if (scale_test_failure("queue-device"))
-            gpu_d3d11_check_device(s_dev, DXGI_ERROR_DEVICE_REMOVED, "waiting for GPU work");
-        hr = gpu_d3d11_get_data(s_dev, s_ctx, (ID3D11Asynchronous *)event,
-                                &complete, sizeof complete, 0, "waiting for GPU work");
-#ifdef BRUTEFORCE_D3D11_TESTING
-        if (hr == S_OK && complete && s_work_test_pending) {
-            --s_work_test_pending;
-            ++s_work_test_pending_seen;
-            hr = S_FALSE;
-        }
-#endif
-        if (hr == S_FALSE || (hr == S_OK && !complete)) {
-            if (!wait)
-                return 0;
-            d3d_poll_reports();
-            SwitchToThread();
-        } else if (hr != S_OK) {
-            query_error("GetData(GPU work)", hr);
-        }
-    } while (hr == S_FALSE || !complete);
+    while (!vkr_done(event)) {
+        /* D3D's GetData without DONOTFLUSH sent the work. Here a poll sends the batch only when a
+         * guest semaphore waits on it (the title may spin on it with nothing more to draw); a
+         * wait always does. */
+        if (event >= vkr_serial() && (wait || s_work_release[s_work_head].address))
+            vkr_submit();
+        if (!wait)
+            return 0;
+        d3d_poll_reports();
+        cpu_yield();
+    }
     if (wait)
         RPZ_END(RPZ_GPU_WAIT, rpz_wait);
     if (s_work_release[s_work_head].address) {
         publish_semaphore(s_work_release[s_work_head].address, s_work_release[s_work_head].value);
         s_work_release[s_work_head].address = 0;
     }
-    event_put(event);
-    s_work_events[s_work_head] = NULL;
+    s_work_events[s_work_head] = 0;
     s_work_head = (s_work_head + 1) % MAX_GPU_WORK_BATCHES;
     --s_work_count;
     return 1;
@@ -246,19 +185,14 @@ static int gpu_work_retire(int wait)
 
 static void gpu_work_checkpoint(void)
 {
-    VkrQuery *event;
     unsigned slot;
 
     if (!s_work_operations)
         return;
     while (s_work_count == MAX_GPU_WORK_BATCHES)
         gpu_work_retire(1);
-    if (scale_test_failure("queue-query"))
-        query_error("CreateQuery(GPU work)", E_OUTOFMEMORY);
-    event = event_get();
-    ID3D11DeviceContext_End(s_ctx, (ID3D11Asynchronous *)event);
     slot = (s_work_head + s_work_count) % MAX_GPU_WORK_BATCHES;
-    s_work_events[slot] = event;
+    s_work_events[slot] = vkr_event();
     ++s_work_count;
     ++s_work_submitted;
     ++s_st.work_batches;
@@ -272,15 +206,17 @@ static unsigned s_flush_count;
 
 static void gpu_work_begin(void)
 {
-    gpu_d3d11_check_device(s_dev, S_OK, "submitting GPU work");
     if (s_flush_draws < 0) {
         const char *e = getenv("RECOMP_GPU_FLUSH_DRAWS");
         s_flush_draws = e && *e ? atoi(e) : 128;
     }
+    /* Every N draws the batch goes to the GPU so it starts early (D3D11 Flush). In Vulkan this
+     * also ends the render pass in progress (a tile store and reload on tiled GPUs):
+     * RECOMP_GPU_FLUSH_DRAWS=0 turns it off. */
     if (s_flush_draws > 0 && ++s_flush_count >= (unsigned)s_flush_draws) {
         s_flush_count = 0;
-        if (!rpz_ab_off(32))
-            ID3D11DeviceContext_Flush(s_ctx);
+        if (!rpz_ab_off(32) && vkr_recorded())
+            vkr_submit();
     }
     if (s_work_operations >= MAX_GPU_WORK_OPERATIONS)
         gpu_work_checkpoint();
@@ -344,7 +280,7 @@ static double query_divisor(void)
     return physical > 0.0 ? physical / logical : 1.0;
 }
 
-static uint64_t normalize_query_count(UINT64 count, double divisor)
+static uint64_t normalize_query_count(uint64_t count, double divisor)
 {
     return divisor < 0.999999 || divisor > 1.000001
                ? (uint64_t)((double)count / divisor + 0.5)
@@ -355,7 +291,7 @@ static void query_begin(void)
 {
     s_q_active = query_get();
     s_q_active_divisor = query_divisor();
-    ID3D11DeviceContext_Begin(s_ctx, (ID3D11Asynchronous *)s_q_active);
+    vkr_query_begin(s_q_active);
 }
 
 /* Wait for every ended query and add its count. */
@@ -365,16 +301,9 @@ static void query_drain(void)
     double t0 = qpc_ms();
     RPZ_BEGIN(rpz_q);
     for (i = 0; i < s_q_npending; i++) {
-        UINT64 n = 0;
-        HRESULT hr;
-        do {
-            hr = gpu_d3d11_get_data(s_dev, s_ctx, (ID3D11Asynchronous *)s_q_pending[i],
-                                    &n, sizeof n, 0, "waiting for visibility query");
-            if (hr == S_FALSE)
-                SwitchToThread();
-        } while (hr == S_FALSE);
-        if (hr != S_OK)
-            query_error("GetData(occlusion)", hr);
+        uint64_t n = 0;
+        while (!vkr_query_result(s_q_pending[i], &n, 0))   /* sends the batch when needed */
+            cpu_yield();
         s_q_total += normalize_query_count(n, s_q_pending_divisor[i]);
 #ifdef H2_BUGCAPTURE
         if (s_capstats && s_capz_lines++ < 6000)
@@ -392,7 +321,7 @@ static void query_end(void)
 {
     if (!s_q_active)
         return;
-    ID3D11DeviceContext_End(s_ctx, (ID3D11Asynchronous *)s_q_active);
+    vkr_query_end(s_q_active);
     if (s_q_npending == MAX_QUERIES)
         query_drain();
     s_q_pending[s_q_npending] = s_q_active;
@@ -427,7 +356,7 @@ typedef struct {
     uint64_t prefix;
     int reset;                          /* a clear came before these queries */
     int nq;
-    VkrQuery *event;
+    uint64_t event;                     /* vkr_event() after the queries */
     VkrQuery *q[MAX_QUERIES];
     double divisor[MAX_QUERIES];
 } Report;
@@ -453,11 +382,14 @@ static void report_write(const Report *r, uint64_t count)
 #endif
 }
 
-static void report_pending(void)
+/* A report still waits for the GPU: make sure its batch has been sent (at most every 0.25 ms,
+ * as the D3D11 Flush was; a batch already sent needs nothing). */
+static void report_pending(uint64_t serial)
 {
     double now = qpc_ms();
     if (now - s_rep_last_flush > 0.25) {
-        ID3D11DeviceContext_Flush(s_ctx);
+        if (serial >= vkr_serial())
+            vkr_submit();
         s_rep_last_flush = now;
     }
     s_rep_flushes++;
@@ -472,29 +404,17 @@ static void d3d_poll_reports(void)
     while (s_rep_head != s_rep_tail) {
         Report *r = &s_rep[s_rep_head % MAX_REPORTS];
         uint64_t sum = r->prefix;
-        BOOL done = FALSE;
-        HRESULT hr;
         int i;
-        hr = gpu_d3d11_get_data(s_dev, s_ctx, (ID3D11Asynchronous *)r->event, &done,
-                                sizeof done, D3D11_ASYNC_GETDATA_DONOTFLUSH,
-                                "polling visibility report event");
-        if (hr == S_FALSE || (hr == S_OK && !done)) {
-            report_pending();
+        if (!vkr_done(r->event)) {
+            report_pending(r->event);
             return;
         }
-        if (hr != S_OK)
-            query_error("GetData(report event)", hr);
         for (i = 0; i < r->nq; i++) {
-            UINT64 n = 0;
-            hr = gpu_d3d11_get_data(s_dev, s_ctx, (ID3D11Asynchronous *)r->q[i], &n,
-                                    sizeof n, D3D11_ASYNC_GETDATA_DONOTFLUSH,
-                                    "polling visibility query");
-            if (hr == S_FALSE) {
-                report_pending();
+            uint64_t n = 0;
+            if (!vkr_query_result(r->q[i], &n, 1)) {
+                report_pending(r->event);
                 return;
             }
-            if (hr != S_OK)
-                query_error("GetData(occlusion)", hr);
             sum += normalize_query_count(n, r->divisor[i]);
         }
         if (r->reset)
@@ -503,7 +423,7 @@ static void d3d_poll_reports(void)
         report_write(r, s_rep_running);
         for (i = 0; i < r->nq; i++)
             query_put(r->q[i]);
-        event_put(r->event);
+        r->event = 0;
         s_rep_head++;
     }
 }
@@ -525,7 +445,6 @@ static int d3d_zpass_report(uint32_t report_va, uint64_t stamp)
 
     if (!s_zpass_async || !s_dev)
         return 0;
-    gpu_d3d11_check_device(s_dev, S_OK, "starting visibility report");
     gpu_work_begin();
     if (!s_rep && !(s_rep = (Report *)calloc(MAX_REPORTS, sizeof *s_rep))) {
         fprintf(stderr, "[GPU-D3D11] cannot allocate asynchronous reports; using synchronous queries\n");
@@ -535,7 +454,7 @@ static int d3d_zpass_report(uint32_t report_va, uint64_t stamp)
     if (s_rep_tail - s_rep_head == MAX_REPORTS)
         while (s_rep_tail - s_rep_head == MAX_REPORTS) {
             d3d_poll();
-            SwitchToThread();
+            cpu_yield();
         }
     query_end();
     r = &s_rep[s_rep_tail % MAX_REPORTS];
@@ -544,8 +463,7 @@ static int d3d_zpass_report(uint32_t report_va, uint64_t stamp)
     r->prefix = s_q_total;
     r->reset = s_rep_reset_next;
     r->nq = s_q_npending;
-    r->event = event_get();
-    ID3D11DeviceContext_End(s_ctx, (ID3D11Asynchronous *)r->event);
+    r->event = vkr_event();
     for (i = 0; i < s_q_npending; i++) {
         r->q[i] = s_q_pending[i];
         r->divisor[i] = s_q_pending_divisor[i];
@@ -566,11 +484,12 @@ static void d3d_zpass(int op)
         return;
     gpu_work_begin();
     if (s_zpass_async && op == NV2A_ZPASS_CLEAR) {
-        /* Discarded queries may still be in flight, so never reuse them. */
+        /* Discarded queries may still be in flight, so never reuse them.
+         * (vkr_query_release waits for a query the GPU still has.) */
         int counting = s_q_active != NULL, i;
         query_end();
         for (i = 0; i < s_q_npending; i++)
-            ID3D11Query_Release(s_q_pending[i]);
+            vkr_query_release(s_q_pending[i]);
         s_q_npending = 0;
         s_q_total = 0;
         s_rep_reset_next = 1;
@@ -603,7 +522,6 @@ static uint32_t d3d_zpass_count(void)
     int counting = s_q_active != NULL;
     if (!s_dev)
         return 0;
-    gpu_d3d11_check_device(s_dev, S_OK, "reading visibility count");
     gpu_work_begin();
     query_end();
     query_drain();
@@ -619,86 +537,57 @@ static uint32_t d3d_zpass_count(void)
 
 /* ---- readback and flip ----------------------------------------------------- */
 
-static VkrImage *s_staging;
+/* Host copies of a guest-sized surface (the PC build's staging textures). */
+static VkrReadback s_staging;
 static uint32_t s_staging_w, s_staging_h, s_staging_bpp;
 static VkrImage *s_readback_resolve;
-static VkImageView s_readback_resolve_rtv;
 static uint32_t s_readback_resolve_w, s_readback_resolve_h, s_readback_resolve_bpp;
-static VkrImage *s_present_shared;
-static VkImageView s_present_rtv;
-static IDXGIKeyedMutex *s_present_mutex;
-static HANDLE s_present_handle;
+/* The frame for the screen (vk_output.h) when it must be resized from the surface first. The PC
+ * build copied every frame into a texture shared with its presenter behind a keyed mutex; here
+ * vkr_output_frame takes the image itself, so this image exists only for the scaled case. */
+static VkrImage *s_present;
 static uint32_t s_present_w, s_present_h;
-static int s_present_unsubmitted, s_present_failed;
+static int s_present_failed;
+
+/* host bytes per pixel of a surface's image */
+static uint32_t surf_host_bpp(uint32_t bpp)
+{
+    uint32_t n = vkr_format_bytes(surf_format(bpp));
+    return n ? n : 4;
+}
+
+static int readback_alloc_for(VkrReadback *rb, const Surf *sf)
+{
+    return vkr_readback_alloc(rb, (VkDeviceSize)sf->w * sf->h * surf_host_bpp(sf->bpp));
+}
 
 typedef struct {
     VkrImage *texture;
-    VkImageView rtv;
-    IDXGIKeyedMutex *mutex;
-    HANDLE handle;
     uint32_t width, height;
 } SharedPresent;
 
 static void release_shared_candidate(SharedPresent *present)
 {
-    if (present->mutex) IDXGIKeyedMutex_Release(present->mutex);
-    if (present->rtv) ID3D11RenderTargetView_Release(present->rtv);
-    if (present->texture) ID3D11Texture2D_Release(present->texture);
+    if (present->texture) vkr_image_release(present->texture);
     memset(present, 0, sizeof *present);
 }
 
 static void release_shared_present(void)
 {
-    if (s_present_mutex) IDXGIKeyedMutex_Release(s_present_mutex);
-    if (s_present_rtv) ID3D11RenderTargetView_Release(s_present_rtv);
-    if (s_present_shared) ID3D11Texture2D_Release(s_present_shared);
-    s_present_mutex = NULL;
-    s_present_rtv = NULL;
-    s_present_shared = NULL;
-    s_present_handle = NULL;
+    if (s_present) vkr_image_release(s_present);
+    s_present = NULL;
     s_present_w = s_present_h = 0;
 }
 
 static int create_shared_present(uint32_t width, uint32_t height, SharedPresent *present)
 {
-    D3D11_TEXTURE2D_DESC td;
-    IDXGIResource *resource = NULL;
-    HRESULT hr;
-
     memset(present, 0, sizeof *present);
-    memset(&td, 0, sizeof td);
-    td.Width = width;
-    td.Height = height;
-    td.MipLevels = 1;
-    td.ArraySize = 1;
-    td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-    td.SampleDesc.Count = 1;
-    td.Usage = D3D11_USAGE_DEFAULT;
-    td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
-    td.MiscFlags = D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
-    hr = scale_test_failure("shared-texture") ? E_OUTOFMEMORY :
-         ID3D11Device_CreateTexture2D(s_dev, &td, NULL, &present->texture);
-    if (SUCCEEDED(hr))
-        hr = scale_test_failure("shared-rtv") ? E_OUTOFMEMORY :
-             ID3D11Device_CreateRenderTargetView(s_dev, (ID3D11Resource *)present->texture,
-                                                 NULL, &present->rtv);
-    if (SUCCEEDED(hr))
-        hr = ID3D11Texture2D_QueryInterface(present->texture, &IID_IDXGIResource,
-                                            (void **)&resource);
-    if (SUCCEEDED(hr))
-        hr = scale_test_failure("shared-handle") ? E_OUTOFMEMORY :
-             IDXGIResource_GetSharedHandle(resource, &present->handle);
-    if (SUCCEEDED(hr))
-        hr = scale_test_failure("shared-mutex") ? E_OUTOFMEMORY :
-             ID3D11Texture2D_QueryInterface(present->texture, &IID_IDXGIKeyedMutex,
-                                            (void **)&present->mutex);
-    if (resource)
-        IDXGIResource_Release(resource);
-    if (FAILED(hr) || !present->handle) {
-        gpu_d3d11_check_device(s_dev, hr, "creating shared presentation texture");
-        fprintf(stderr, "[GPU-D3D11] shared presentation texture failed 0x%08lX;"
-                        " retaining prior shared resources and CPU presentation\n",
-                (unsigned long)hr);
+    present->texture = scale_test_failure("shared-texture") ? NULL :
+        vkr_image_create(width, height, 1, 1, VK_FORMAT_B8G8R8A8_UNORM,
+                         VKR_IMG_SAMPLED | VKR_IMG_COLOR, 1);
+    if (!present->texture) {
+        fprintf(stderr, "[GPU-VK] presentation image %ux%u failed;"
+                        " retaining prior presentation resources\n", width, height);
         release_shared_candidate(present);
         return 0;
     }
@@ -710,152 +599,87 @@ static int create_shared_present(uint32_t width, uint32_t height, SharedPresent 
 static void install_shared_present(SharedPresent *present)
 {
     release_shared_present();
-    s_present_shared = present->texture;
-    s_present_rtv = present->rtv;
-    s_present_mutex = present->mutex;
-    s_present_handle = present->handle;
+    s_present = present->texture;
     s_present_w = present->width;
     s_present_h = present->height;
     memset(present, 0, sizeof *present);
 }
 
-static void shared_mutex_error(HRESULT hr, const char *operation)
+/* (No keyed mutex to take any more: nothing can be busy, only the image may need a new size.) */
+static int prepare_shared_present(uint32_t width, uint32_t height, SharedPresent *candidate)
 {
-    gpu_d3d11_check_device(s_dev, hr, operation);
-    fprintf(stderr, "[GPU-D3D11] %s failed 0x%08lX; shared-frame ownership"
-                    " cannot be recovered, stopping\n", operation, (unsigned long)hr);
-    fflush(stderr);
-    abort();
-}
-
-static int reclaim_unsubmitted_present(void)
-{
-    HRESULT hr;
-    if (!s_present_unsubmitted)
-        return 1;
-    hr = IDXGIKeyedMutex_AcquireSync(s_present_mutex, 1, 0);
-    gpu_d3d11_check_device(s_dev, hr, "reclaiming shared frame");
-    if (hr == WAIT_TIMEOUT) {
-        return 0;
-    }
-    if (hr != S_OK)
-        shared_mutex_error(hr, "reclaiming shared frame");
-    hr = IDXGIKeyedMutex_ReleaseSync(s_present_mutex, 0);
-    gpu_d3d11_check_device(s_dev, hr, "releasing reclaimed shared frame");
-    if (hr != S_OK)
-        shared_mutex_error(hr, "releasing reclaimed shared frame");
-    s_present_unsubmitted = 0;
-    return 1;
-}
-
-static int prepare_shared_present(uint32_t width, uint32_t height,
-                                  SharedPresent *candidate, int *old_locked)
-{
-    HRESULT hr;
     memset(candidate, 0, sizeof *candidate);
-    *old_locked = 0;
     if (s_present_failed)
         return 0;
-    if (s_present_shared && s_present_w == width && s_present_h == height)
+    if (s_present && s_present_w == width && s_present_h == height)
         return 1;
-    if (!reclaim_unsubmitted_present())
-        return 0;
-    if (s_present_shared) {
-        hr = IDXGIKeyedMutex_AcquireSync(s_present_mutex, 0, 0);
-        gpu_d3d11_check_device(s_dev, hr, "resizing shared frame");
-        if (hr == WAIT_TIMEOUT) {
-            s_st.present_busy++;
-            fprintf(stderr, "[GPU-D3D11] shared frame resize deferred: prior frame"
-                            " is pending or busy\n");
-            return 0;
-        }
-        if (hr != S_OK)
-            shared_mutex_error(hr, "shared frame resize acquire");
-        *old_locked = 1;
-    }
     return create_shared_present(width, height, candidate);
 }
 
-static int release_shared_resize_lock(int *old_locked)
+/* vk_output takes a frame now without waiting: wait up to about a refresh for it */
+static int output_ready_wait(void)
 {
-    HRESULT hr;
-    if (!*old_locked)
+    double t0;
+    if (vkr_output_ready())
         return 1;
-    *old_locked = 0;
-    hr = IDXGIKeyedMutex_ReleaseSync(s_present_mutex, 0);
-    gpu_d3d11_check_device(s_dev, hr, "releasing shared frame resize lock");
-    if (hr == S_OK)
-        return 1;
-    shared_mutex_error(hr, "shared frame resize release");
+    t0 = qpc_ms();
+    while (qpc_ms() - t0 < 20.0) {
+        usleep(500);
+        if (vkr_output_ready())
+            return 1;
+    }
     return 0;
 }
 
+/* The flipped frame to the screen on the GPU (vk_output.h), without a trip through guest memory. */
 static void publish_shared_present(Surf *sf)
 {
     uint32_t width = sf->pw, height = sf->ph;
-    SharedPresent candidate;
-    int old_locked = 0;
-    HRESULT hr;
+    VkrImage *frame;
 
     s_shared_ok = 0;
     if (!s_direct_present || s_present_failed)
-        return;
-    if (!reclaim_unsubmitted_present())
         return;
     if (sf->bpp != 4 || sf->pitch != sf->w * 4)
         return;
     if (gpu_scale_requested()) {
         if (gpu_scale_native() && !gpu_scale_fixed_output(NULL, NULL))
             gpu_scale_output_size(&width, &height);
-        else
-            gpu_present_output_size(&width, &height);
+        else {
+            uint32_t ow = 0, oh = 0;
+            if (vkr_output_size(&ow, &oh) && ow && oh) {
+                width = ow;
+                height = oh;
+            }
+        }
     }
-    if (!gpu_present_shared_ready(width, height))
-        return;
-    if (!prepare_shared_present(width, height, &candidate, &old_locked)) {
-        release_shared_resize_lock(&old_locked);
-        return;
-    }
-    if (!release_shared_resize_lock(&old_locked)) {
-        release_shared_candidate(&candidate);
-        return;
-    }
-    if (candidate.texture)
-        install_shared_present(&candidate);
-    /* Wait (up to a refresh) for the presenter to take the previous frame
-     * rather than give up at once: a frame that gives up goes out as the
-     * 640x480 CPU copy, and at 3x+ those blurry frames between sharp ones
-     * read as menu flicker (a test laptop, 2026-11-25). */
-    hr = IDXGIKeyedMutex_AcquireSync(s_present_mutex, 0, 20);
-    if (scale_test_failure("shared-producer-acquire"))
-        hr = E_FAIL;
-    if (scale_test_failure("shared-producer-loss"))
-        hr = DXGI_ERROR_DEVICE_REMOVED;
-    gpu_d3d11_check_device(s_dev, hr, "acquiring producer shared frame");
-    if (hr == WAIT_TIMEOUT) {
+    /* Wait (up to a refresh) for the output to take the frame rather than give
+     * up at once: on the PC a frame that gave up went out as the 640x480 CPU
+     * copy, and at 3x+ those blurry frames between sharp ones read as menu
+     * flicker (a test laptop, 2026-11-25). */
+    if (!output_ready_wait()) {
         s_st.present_busy++;
         return;
     }
-    if (hr != S_OK)
-        shared_mutex_error(hr, "producer shared frame acquire");
     surf_resolve_raw(sf);
     if (sf->pw == width && sf->ph == height) {
-        ID3D11DeviceContext_CopyResource(s_ctx, (ID3D11Resource *)s_present_shared,
-                                         (ID3D11Resource *)sf->tex);
+        frame = sf->tex;            /* vk_output reads it in this batch: no copy needed */
     } else {
+        SharedPresent candidate;
         enum GpuScaleBlitMode mode =
             sf->pw > width || sf->ph > height ? GPU_SCALE_BLIT_BOX
                                               : GPU_SCALE_BLIT_CATMULL_ROM;
-        if (!d3d_scale_blit(sf->srv, sf->pw, sf->ph, s_present_rtv, width, height, mode)) {
-            fprintf(stderr, "[GPU-D3D11] final scaled presentation resolve failed;"
-                            " retaining CPU presentation\n");
-            hr = IDXGIKeyedMutex_ReleaseSync(s_present_mutex, 0);
-            gpu_d3d11_check_device(s_dev, hr, "releasing failed shared resolve");
-            if (hr != S_OK)
-                shared_mutex_error(hr, "failed shared resolve release");
+        if (!prepare_shared_present(width, height, &candidate))
+            return;
+        if (candidate.texture)
+            install_shared_present(&candidate);
+        if (!d3d_scale_blit(sf->srv, sf->pw, sf->ph, s_present, width, height, mode)) {
+            fprintf(stderr, "[GPU-VK] final scaled presentation resolve failed;"
+                            " presentation stopped\n");
             s_present_failed = 1;
             return;
         }
+        frame = s_present;
     }
 #ifdef RECOMP_DEBUG_TOOLS
     aa_test_trigger();
@@ -865,70 +689,39 @@ static void publish_shared_present(Surf *sf)
          * output state and do not put them back. */
         s_pipe.valid = 0;
         s_fragment.valid = 0;
+        /* VK-TODO: FXAA/SMAA on the frame (the PC build ran them in place on the shared texture;
+         * vk_render.h has no apply yet, and frame may be the surface itself: they need a copy). */
     }
-    if (halo2_smaa_enabled())
-        halo2_smaa_apply(s_dev, s_ctx, s_present_shared, s_present_rtv, width, height);
-    else
-        halo2_fxaa_apply(s_dev, s_ctx, s_present_shared, s_present_rtv, width, height);
-    ID3D11DeviceContext_Flush(s_ctx);
 #ifdef RECOMP_DEBUG_TOOLS
-    if (halo2_screenshot_enabled())
-        halo2_screenshot_try_copy(s_dev, s_ctx, s_present_shared, width, height,
-                                  DXGI_FORMAT_B8G8R8A8_UNORM);
+    /* VK-TODO: screenshot copy of frame (screenshot.c takes D3D11 objects) */
 #endif
-    hr = IDXGIKeyedMutex_ReleaseSync(s_present_mutex, 1);
-    if (scale_test_failure("shared-producer-release"))
-        hr = E_FAIL;
-    gpu_d3d11_check_device(s_dev, hr, "releasing producer shared frame");
-    if (hr != S_OK)
-        shared_mutex_error(hr, "producer shared frame release");
-    if (gpu_present_submit_shared(s_present_handle, width, height,
-                                  xbox_FramebufferWindowNextFrameId())) {
+    if (vkr_output_frame(frame, width, height, xbox_FramebufferWindowNextFrameId())) {
         s_st.present_shared++;
         s_shared_ok = 1;
     }
-    else
-        s_present_unsubmitted = 1;
+    if (vkr_recorded())
+        vkr_submit();               /* the PC build flushed here before handing the frame over */
 }
 
 typedef struct {
     VkrImage *texture;
-    VkImageView rtv;
     uint32_t width, height, bpp;
 } ReadbackResolve;
 
 static void release_readback_candidate(ReadbackResolve *resolve)
 {
-    if (resolve->rtv) ID3D11RenderTargetView_Release(resolve->rtv);
-    if (resolve->texture) ID3D11Texture2D_Release(resolve->texture);
+    if (resolve->texture) vkr_image_release(resolve->texture);
     memset(resolve, 0, sizeof *resolve);
 }
 
 static int create_readback_resolve(const Surf *sf, ReadbackResolve *resolve)
 {
-    D3D11_TEXTURE2D_DESC td;
-    HRESULT hr;
-
     memset(resolve, 0, sizeof *resolve);
-    memset(&td, 0, sizeof td);
-    td.Width = sf->w;
-    td.Height = sf->h;
-    td.MipLevels = 1;
-    td.ArraySize = 1;
-    td.Format = surf_format(sf->bpp);
-    td.SampleDesc.Count = 1;
-    td.Usage = D3D11_USAGE_DEFAULT;
-    td.BindFlags = D3D11_BIND_RENDER_TARGET;
-    hr = scale_test_failure("readback-texture") ? E_OUTOFMEMORY :
-         ID3D11Device_CreateTexture2D(s_dev, &td, NULL, &resolve->texture);
-    if (SUCCEEDED(hr))
-        hr = scale_test_failure("readback-rtv") ? E_OUTOFMEMORY :
-             ID3D11Device_CreateRenderTargetView(
-                 s_dev, (ID3D11Resource *)resolve->texture, NULL, &resolve->rtv);
-    if (FAILED(hr)) {
-        gpu_d3d11_check_device(s_dev, hr, "creating scaled readback resolve");
-        fprintf(stderr, "[GPU-SCALE] readback resolve creation failed 0x%08lX;"
-                        " retaining prior readback resources\n", (unsigned long)hr);
+    resolve->texture = scale_test_failure("readback-texture") ? NULL :
+        vkr_image_create(sf->w, sf->h, 1, 1, surf_format(sf->bpp), VKR_IMG_COLOR | VKR_IMG_SAMPLED, 1);
+    if (!resolve->texture) {
+        fprintf(stderr, "[GPU-SCALE] readback resolve creation failed;"
+                        " retaining prior readback resources\n");
         release_readback_candidate(resolve);
         return 0;
     }
@@ -940,42 +733,30 @@ static int create_readback_resolve(const Surf *sf, ReadbackResolve *resolve)
 
 static void install_readback_resolve(ReadbackResolve *resolve)
 {
-    if (s_readback_resolve_rtv) ID3D11RenderTargetView_Release(s_readback_resolve_rtv);
-    if (s_readback_resolve) ID3D11Texture2D_Release(s_readback_resolve);
+    if (s_readback_resolve) vkr_image_release(s_readback_resolve);
     s_readback_resolve = resolve->texture;
-    s_readback_resolve_rtv = resolve->rtv;
     s_readback_resolve_w = resolve->width;
     s_readback_resolve_h = resolve->height;
     s_readback_resolve_bpp = resolve->bpp;
     memset(resolve, 0, sizeof *resolve);
 }
 
-static int create_staging_texture(const Surf *sf, VkrImage **texture)
+static int create_staging_texture(const Surf *sf, VkrReadback *texture)
 {
-    D3D11_TEXTURE2D_DESC td;
-    HRESULT hr;
-    *texture = NULL;
-    memset(&td, 0, sizeof td);
-    td.Width = sf->w; td.Height = sf->h; td.MipLevels = 1; td.ArraySize = 1;
-    td.Format = surf_format(sf->bpp);
-    td.SampleDesc.Count = 1;
-    td.Usage = D3D11_USAGE_STAGING;
-    td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-    hr = scale_test_failure("staging-texture") ? E_OUTOFMEMORY :
-         ID3D11Device_CreateTexture2D(s_dev, &td, NULL, texture);
-    if (FAILED(hr)) {
-        gpu_d3d11_check_device(s_dev, hr, "creating readback texture");
-        fprintf(stderr, "[GPU-D3D11] readback texture creation failed 0x%08lX;"
-                        " retaining prior readback resources\n", (unsigned long)hr);
+    memset(texture, 0, sizeof *texture);
+    if (scale_test_failure("staging-texture") || !readback_alloc_for(texture, sf)) {
+        fprintf(stderr, "[GPU-VK] readback buffer creation failed;"
+                        " retaining prior readback resources\n");
         return 0;
     }
     return 1;
 }
 
-static void install_staging_texture(VkrImage *texture, const Surf *sf)
+static void install_staging_texture(VkrReadback *texture, const Surf *sf)
 {
-    if (s_staging) ID3D11Texture2D_Release(s_staging);
-    s_staging = texture;
+    vkr_readback_free(&s_staging);
+    s_staging = *texture;
+    memset(texture, 0, sizeof *texture);
     s_staging_w = sf->w;
     s_staging_h = sf->h;
     s_staging_bpp = sf->bpp;
@@ -993,7 +774,7 @@ static VkrImage *readback_source(Surf *sf)
             return NULL;
         install_readback_resolve(&candidate);
     }
-    if (!d3d_scale_blit(sf->srv, sf->pw, sf->ph, s_readback_resolve_rtv,
+    if (!d3d_scale_blit(sf->srv, sf->pw, sf->ph, s_readback_resolve,
                         sf->w, sf->h,
                         sf->pw > sf->w || sf->ph > sf->h ? GPU_SCALE_BLIT_BOX
                                                          : GPU_SCALE_BLIT_BILINEAR)) {
@@ -1002,7 +783,6 @@ static VkrImage *readback_source(Surf *sf)
     }
     return s_readback_resolve;
 }
-
 /* ---- debug surface probe (perf12) ----------------------------------------
  * RECOMP_DEBUG_PROBE=va[,va...] (hex) and RECOMP_DEBUG_PROBE_TRIGGER=<file>:
  * when the trigger file appears it is deleted and, for the next two frames,
@@ -1050,29 +830,19 @@ static void probe_write(const char *kind, uint32_t va, uint32_t seq, uint32_t w,
 
 static void probe_dump_surf(Surf *sf, uint32_t seq)
 {
-    D3D11_TEXTURE2D_DESC td;
-    D3D11_MAPPED_SUBRESOURCE m;
-    VkrImage *st = NULL, *src;
+    VkrReadback st;
+    const uint8_t *p;
+    VkrImage *src;
     src = readback_source(sf);
     if (!src) return;
-    memset(&td, 0, sizeof td);
-    td.Width = sf->w;
-    td.Height = sf->h;
-    td.MipLevels = 1;
-    td.ArraySize = 1;
-    td.Format = surf_format(sf->bpp);
-    td.SampleDesc.Count = 1;
-    td.Usage = D3D11_USAGE_STAGING;
-    td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-    if (FAILED(ID3D11Device_CreateTexture2D(s_dev, &td, NULL, &st))) return;
-    ID3D11DeviceContext_CopyResource(s_ctx, (ID3D11Resource *)st, (ID3D11Resource *)src);
-    if (SUCCEEDED(ID3D11DeviceContext_Map(s_ctx, (ID3D11Resource *)st, 0,
-                                          D3D11_MAP_READ, 0, &m))) {
-        probe_write("S", sf->va, seq, sf->w, sf->h, sf->bpp == 2 ? 2 : 4, m.pData,
-                    m.RowPitch);
-        ID3D11DeviceContext_Unmap(s_ctx, (ID3D11Resource *)st, 0);
-    }
-    ID3D11Texture2D_Release(st);
+    if (!readback_alloc_for(&st, sf)) return;
+    vkr_readback_image(&st, src, 0, 0, 0, 0, sf->w, sf->h);
+    p = vkr_readback_map(&st, 0);          /* debug: waits for the GPU */
+    if (p)
+        probe_write("S", sf->va, seq, sf->w, sf->h, sf->bpp == 2 ? 2 : 4, p, st.pitch);
+    vkr_readback_free(&st);
+    if (s_cur)
+        bind_targets(s_cur, s_cur_depth);
 }
 
 static void probe_check(uint32_t seq, const Nv2aXBatch *xb)
@@ -1083,8 +853,8 @@ static void probe_check(uint32_t seq, const Nv2aXBatch *xb)
     if (!s_probe_n) return;
     trig = getenv("RECOMP_DEBUG_PROBE_TRIGGER");
     if (!s_probe_armed && s_probe_polled != s_gen && trig && *trig &&
-        GetFileAttributesA(trig) != INVALID_FILE_ATTRIBUTES) {
-        DeleteFileA(trig);
+        access(trig, F_OK) == 0) {
+        remove(trig);
         s_probe_armed = s_gen + 1;
         s_probe_count = 0;
         memset(s_probe_ws, 0, sizeof s_probe_ws);
@@ -1233,16 +1003,16 @@ static int apply_native_output(uint32_t width, uint32_t height, Surf *presented,
     int replace_color[MAX_SURF] = {0}, replace_depth[MAX_SURF] = {0};
     SharedPresent shared = {0};
     ReadbackResolve resolve = {0};
-    VkrImage *staging = NULL;
+    VkrReadback staging = {0};
     Surf *readback = presented;
-    int old_locked = 0, counting, recreated_depths = 0, i;
+    int counting, recreated_depths = 0, i;
 
     if (!gpu_scale_prepare_output(width, height, &update))
         return 0;
     if (!update.changed)
         return 1;
     if (!s_dev) {
-        fprintf(stderr, "[GPU-SCALE] output change requires an initialized D3D11 device;"
+        fprintf(stderr, "[GPU-SCALE] output change requires an initialized Vulkan device;"
                         " retaining prior configuration\n");
         return 0;
     }
@@ -1250,7 +1020,7 @@ static int apply_native_output(uint32_t width, uint32_t height, Surf *presented,
     memset(depths, 0, sizeof depths);
     counting = query_suspend_clear();
     if (require_shared &&
-        !prepare_shared_present(width, height, &shared, &old_locked))
+        !prepare_shared_present(width, height, &shared))
         goto failed;
     if (update.scale_changed) {
         for (i = 0; i < s_nsurf; ++i) {
@@ -1302,11 +1072,11 @@ static int apply_native_output(uint32_t width, uint32_t height, Surf *presented,
              s_readback_resolve_h != readback->h || s_readback_resolve_bpp != readback->bpp) &&
             !create_readback_resolve(readback, &resolve))
             goto failed;
-        if ((!s_staging || s_staging_w != readback->w || s_staging_h != readback->h ||
+        if ((!s_staging.buf || s_staging_w != readback->w || s_staging_h != readback->h ||
              s_staging_bpp != readback->bpp) && !create_staging_texture(readback, &staging))
             goto failed;
     }
-    if (!release_shared_resize_lock(&old_locked) || !gpu_scale_commit_output(&update))
+    if (!gpu_scale_commit_output(&update))
         goto failed;
     for (i = 0; i < s_nsurf; ++i) {
         if (replace_color[i]) {
@@ -1327,8 +1097,8 @@ static int apply_native_output(uint32_t width, uint32_t height, Surf *presented,
         install_shared_present(&shared);
     if (resolve.texture)
         install_readback_resolve(&resolve);
-    if (staging)
-        install_staging_texture(staging, presented);
+    if (staging.buf)
+        install_staging_texture(&staging, presented);
     if (recreated_depths)
         fprintf(stderr, "[GPU-SCALE] %d resized depth/stencil surface(s) require guest"
                         " reinitialization; depth/stencil migration is not implemented\n",
@@ -1336,7 +1106,7 @@ static int apply_native_output(uint32_t width, uint32_t height, Surf *presented,
     if (s_cur)
         bind_targets(s_cur, s_cur_depth);
     else
-        ID3D11DeviceContext_OMSetRenderTargets(s_ctx, 0, NULL, NULL);
+        rs_targets(NULL, VK_NULL_HANDLE, NULL, VK_NULL_HANDLE);
     query_resume_clear(counting);
     return 1;
 
@@ -1347,14 +1117,13 @@ failed:
     for (i = 0; i < s_ndepth; ++i)
         if (replace_depth[i])
             release_depth(&depths[i]);
-    if (staging) ID3D11Texture2D_Release(staging);
+    vkr_readback_free(&staging);
     release_readback_candidate(&resolve);
     release_shared_candidate(&shared);
-    release_shared_resize_lock(&old_locked);
     if (s_cur)
         bind_targets(s_cur, s_cur_depth);
     else
-        ID3D11DeviceContext_OMSetRenderTargets(s_ctx, 0, NULL, NULL);
+        rs_targets(NULL, VK_NULL_HANDLE, NULL, VK_NULL_HANDLE);
     query_resume_clear(counting);
     fprintf(stderr, "[GPU-SCALE] output picture %ux%u not committed;"
                     " retaining scale %.3f, epoch %u and prior resources\n",
@@ -1364,34 +1133,29 @@ failed:
 
 static void update_native_output(Surf *presented)
 {
-    uint32_t width, height;
+    uint32_t width = 0, height = 0;
     if (gpu_scale_native() && !gpu_scale_fixed_output(NULL, NULL) &&
-        gpu_present_output_size(&width, &height))
+        vkr_output_size(&width, &height) && width && height)
         apply_native_output(width, height, presented,
-                            s_direct_present && gpu_present_shared_ready(width, height));
+                            s_direct_present && vkr_output_ready());
 }
 
-#ifdef BRUTEFORCE_D3D11_TESTING
-int bruteforce_d3d11_test_native_output(uint32_t width, uint32_t height,
-                                        uint32_t color_va, int require_shared)
-{
-    Surf *presented = color_va ? find_surf(color_va) : NULL;
-    if (color_va && !presented)
-        return 0;
-    return apply_native_output(width, height, presented, require_shared);
-}
-#endif
-
+/* Delayed flip readbacks: the copy is recorded at one flip and read at a later one, when the GPU
+ * has finished it (vkr_readback_map without waiting). A ring of slots, oldest first: a GPU running
+ * more than a frame behind keeps several copies in flight instead of making the flip wait. */
+#define ARB_SLOTS 3
 static struct {
-    VkrImage *tex[2];
-    uint32_t w, h, bpp, va, pitch;
-    int cur, slot, pending;
-    GuestSpanIdentity id;
-    uint64_t wserial;
+    VkrReadback rb[ARB_SLOTS];
+    uint32_t w, h, bpp;
+    int head, count;                    /* pending slots: head .. head+count-1 */
+    struct {
+        uint32_t va, pitch;
+        GuestSpanIdentity id;
+        uint64_t wserial;
+    } slot[ARB_SLOTS];
 } s_arb;
 static unsigned s_arb_async, s_arb_done, s_arb_dropped;
 unsigned arb_stat(int i) { return i == 0 ? s_arb_async : i == 1 ? s_arb_done : s_arb_dropped; }
-
 #ifdef RECOMP_DEBUG_TOOLS
 /* Per-category tallies for one frame of the draw list. */
 typedef struct { char key[64]; unsigned n; } DlTally;
@@ -1612,58 +1376,29 @@ void halo2_debug_sidecar_gpu(FILE *f)
     fprintf(f, "frame_gen: %u\n", s_gen);
     fprintf(f, "flips_lifetime: %u\n", s_flip_life);
     fprintf(f, "flips_in_stats_window: %u\n", s_st.flips);
-    fprintf(f, "present: %ux%u (shared handle %s)\n",
-            s_present_w, s_present_h, s_present_shared ? "yes" : "no");
+    fprintf(f, "present: %ux%u (scaled output image %s)\n",
+            s_present_w, s_present_h, s_present ? "yes" : "no");
     if (presented)
         fprintf(f, "guest_surface: va=0x%08X %ux%u physical %ux%u bpp=%u pitch=%u dirty=%d\n",
                 presented->va, presented->w, presented->h, presented->pw, presented->ph,
                 presented->bpp, presented->pitch, presented->gpu_dirty);
     else
         fprintf(f, "guest_surface: (none)\n");
-    {
-        IDXGIDevice *dxgi_device = NULL;
-        IDXGIAdapter *adapter = NULL;
-        DXGI_ADAPTER_DESC desc;
-        LARGE_INTEGER driver_version;
-        char adapter_name[512];
-        char driver[64];
-        HRESULT hr;
-        unsigned feature = 0;
-        adapter_name[0] = 0;
-        driver[0] = 0;
-        if (s_dev && SUCCEEDED(ID3D11Device_QueryInterface(s_dev, &IID_IDXGIDevice, (void **)&dxgi_device))
-            && dxgi_device) {
-            if (SUCCEEDED(IDXGIDevice_GetAdapter(dxgi_device, &adapter)) && adapter) {
-                if (SUCCEEDED(IDXGIAdapter_GetDesc(adapter, &desc))) {
-                    if (!WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1,
-                                             adapter_name, sizeof adapter_name, NULL, NULL))
-                        snprintf(adapter_name, sizeof adapter_name, "(unreadable)");
-                    /* Same query report_device_identity uses; may return
-                     * DXGI_ERROR_UNSUPPORTED (0x887A0004) on some drivers. */
-                    hr = IDXGIAdapter_CheckInterfaceSupport(adapter, &IID_ID3D11Device, &driver_version);
-                    if (SUCCEEDED(hr))
-                        snprintf(driver, sizeof driver, "%u.%u.%u.%u",
-                                 HIWORD(driver_version.HighPart), LOWORD(driver_version.HighPart),
-                                 HIWORD(driver_version.LowPart), LOWORD(driver_version.LowPart));
-                    else
-                        snprintf(driver, sizeof driver, "unavailable:0x%08lX", (unsigned long)hr);
-                    fprintf(f, "adapter: %s\n", adapter_name);
-                    fprintf(f, "adapter_id: vendor=0x%04X device=0x%04X\n",
-                            desc.VendorId, desc.DeviceId);
-                    fprintf(f, "adapter_driver: %s\n", driver);
-                    fprintf(f, "adapter_vram_bytes: %llu\n",
-                            (unsigned long long)desc.DedicatedVideoMemory);
-                }
-                IDXGIAdapter_Release(adapter);
-            } else {
-                fprintf(f, "adapter: (GetAdapter failed)\n");
-            }
-            IDXGIDevice_Release(dxgi_device);
-        } else {
-            fprintf(f, "adapter: (no device)\n");
-        }
-        feature = (unsigned)ID3D11Device_GetFeatureLevel(s_dev);
-        fprintf(f, "feature_level: 0x%04X\n", feature);
+    if (s_dev) {
+        const VkPhysicalDeviceProperties *p = &vkr.props;
+        VkDeviceSize vram = 0;
+        uint32_t h;
+        for (h = 0; h < vkr.mem.memoryHeapCount; h++)
+            if (vkr.mem.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
+                vram += vkr.mem.memoryHeaps[h].size;
+        fprintf(f, "adapter: %s\n", p->deviceName);
+        fprintf(f, "adapter_id: vendor=0x%04X device=0x%04X\n", p->vendorID, p->deviceID);
+        fprintf(f, "adapter_driver: 0x%08X\n", p->driverVersion);
+        fprintf(f, "adapter_vram_bytes: %llu\n", (unsigned long long)vram);
+        fprintf(f, "vulkan_api: %u.%u.%u\n", VK_API_VERSION_MAJOR(p->apiVersion),
+                VK_API_VERSION_MINOR(p->apiVersion), VK_API_VERSION_PATCH(p->apiVersion));
+    } else {
+        fprintf(f, "adapter: (no device)\n");
     }
 
     fprintf(f, "stats_window:\n");
@@ -1728,10 +1463,13 @@ static int async_rb_enabled(void)
     static int on = -1;
     if (on < 0) {
         const char *e = getenv("RECOMP_GPU_ASYNC_READBACK");
-        on = e && e[0] == '1';   /* opt-in: guest memory lags the presented frame by one flip */
+        /* Guest memory lags the presented frame (by a flip or more). Opt-in on the PC; on by
+         * default in the Vulkan build, where the synchronous copy was the measured bottleneck
+         * (~27 ms a frame waiting for the GPU): RECOMP_GPU_ASYNC_READBACK=0 turns it off. */
+        on = !(e && e[0] == '0');
         if (on && s_direct_present)
-            fprintf(stderr, "[GPU-D3D11] delayed flip readback enabled (shared-present flips;"
-                            " guest framebuffer lags one flip)\n");
+            fprintf(stderr, "[GPU-VK] delayed flip readback enabled (GPU-presented flips;"
+                            " guest framebuffer lags the screen)\n");
     }
     return on && !rpz_ab_off(256);
 }
@@ -1739,81 +1477,70 @@ static int async_rb_enabled(void)
 static int arb_ensure(const Surf *sf)
 {
     int i;
-    if (s_arb.tex[0] && s_arb.w == sf->w && s_arb.h == sf->h && s_arb.bpp == sf->bpp)
+    if (s_arb.rb[0].buf && s_arb.w == sf->w && s_arb.h == sf->h && s_arb.bpp == sf->bpp)
         return 1;
-    if (s_arb.pending)
+    if (s_arb.count)
         return 0;
-    for (i = 0; i < 2; ++i) {
-        if (s_arb.tex[i]) ID3D11Texture2D_Release(s_arb.tex[i]);
-        s_arb.tex[i] = NULL;
-    }
-    for (i = 0; i < 2; ++i) {
-        D3D11_TEXTURE2D_DESC td;
-        memset(&td, 0, sizeof td);
-        td.Width = sf->w;
-        td.Height = sf->h;
-        td.MipLevels = 1;
-        td.ArraySize = 1;
-        td.Format = surf_format(sf->bpp);
-        td.SampleDesc.Count = 1;
-        td.Usage = D3D11_USAGE_STAGING;
-        td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-        if (FAILED(ID3D11Device_CreateTexture2D(s_dev, &td, NULL, &s_arb.tex[i]))) {
-            s_arb.tex[i] = NULL;
+    for (i = 0; i < ARB_SLOTS; ++i)
+        vkr_readback_free(&s_arb.rb[i]);
+    for (i = 0; i < ARB_SLOTS; ++i) {
+        if (!readback_alloc_for(&s_arb.rb[i], sf)) {
+            int j;
+            for (j = 0; j < ARB_SLOTS; ++j)
+                vkr_readback_free(&s_arb.rb[j]);
             return 0;
         }
     }
+    s_arb.head = 0;
     s_arb.w = sf->w;
     s_arb.h = sf->h;
     s_arb.bpp = sf->bpp;
     return 1;
 }
 
-/* Write the pending frame into guest memory (it finished on the GPU a frame ago). */
-static void arb_complete(void)
+/* Write pending frames into guest memory, oldest first: those the GPU has finished, waiting
+ * only for the oldest `wait` of them (0: never wait; ARB_SLOTS: all). */
+static void arb_complete(int wait)
 {
-    D3D11_MAPPED_SUBRESOURCE m;
-    Surf *sf;
-    HRESULT hr;
-    size_t row;
-    uint32_t y;
+    while (s_arb.count) {
+        int slot = s_arb.head;
+        VkrReadback *rb = &s_arb.rb[slot];
+        const uint8_t *data = vkr_readback_map(rb, wait <= 0);
+        Surf *sf;
+        size_t row;
+        uint32_t y;
 
-    if (!s_arb.pending)
-        return;
-    s_arb.pending = 0;
-    sf = find_surf(s_arb.va);
-    if (!sf || sf->w != s_arb.w || sf->h != s_arb.h || sf->bpp != s_arb.bpp ||
-        sf->pitch != s_arb.pitch || !same_guest_identity(&sf->identity, &s_arb.id) ||
-        !ensure_guest_shadow(sf)) {
-        s_arb_dropped++;
-        return;
-    }
-    hr = ID3D11DeviceContext_Map(s_ctx, (ID3D11Resource *)s_arb.tex[s_arb.slot], 0,
-                                D3D11_MAP_READ, 0, &m);
-    gpu_d3d11_check_device(s_dev, hr, "mapping delayed readback");
-    if (FAILED(hr)) {
-        s_arb_dropped++;
-        return;
-    }
-    row = surf_guest_row(sf);
-    if (checked_write_guest_surface(sf, m.pData, m.RowPitch)) {
-        for (y = 0; y < sf->h; ++y)
-            memcpy(sf->guest_shadow + (size_t)y * row,
-                   (const uint8_t *)m.pData + (size_t)y * m.RowPitch, row);
-        sf->guest_check_gen = s_gen;
-        sf->guest_exact = 0;
-        if (sf->wserial == s_arb.wserial) {   /* not drawn since the copy */
-            sf->gpu_dirty = 0;
-            sf->alias_uncertain = 0;
+        if (!data)
+            return;                         /* still drawing: a later flip takes it */
+        s_arb.head = (s_arb.head + 1) % ARB_SLOTS;
+        s_arb.count--;
+        wait--;
+        sf = find_surf(s_arb.slot[slot].va);
+        if (!sf || sf->w != s_arb.w || sf->h != s_arb.h || sf->bpp != s_arb.bpp ||
+            sf->pitch != s_arb.slot[slot].pitch ||
+            !same_guest_identity(&sf->identity, &s_arb.slot[slot].id) ||
+            !ensure_guest_shadow(sf)) {
+            s_arb_dropped++;
+            continue;
         }
-        s_arb_done++;
-        if (arbdbg())
-            fprintf(stderr, "[ARBDBG]   wrote %08X guest now %08X\n", sf->va, arbdbg_sum(sf->va, sf->pitch, sf->h));
-    } else {
-        sf->guest_check_gen = 0;
-        s_arb_dropped++;
+        row = surf_guest_row(sf);
+        if (checked_write_guest_surface(sf, data, rb->pitch)) {
+            for (y = 0; y < sf->h; ++y)
+                memcpy(sf->guest_shadow + (size_t)y * row, data + (size_t)y * rb->pitch, row);
+            sf->guest_check_gen = s_gen;
+            sf->guest_exact = 0;
+            if (sf->wserial == s_arb.slot[slot].wserial) {   /* not drawn since the copy */
+                sf->gpu_dirty = 0;
+                sf->alias_uncertain = 0;
+            }
+            s_arb_done++;
+            if (arbdbg())
+                fprintf(stderr, "[ARBDBG]   wrote %08X guest now %08X\n", sf->va, arbdbg_sum(sf->va, sf->pitch, sf->h));
+        } else {
+            sf->guest_check_gen = 0;
+            s_arb_dropped++;
+        }
     }
-    ID3D11DeviceContext_Unmap(s_ctx, (ID3D11Resource *)s_arb.tex[s_arb.slot], 0);
 }
 
 static unsigned s_arbdbg_n;
@@ -1831,7 +1558,7 @@ static uint32_t arbdbg_sum(uint32_t va, uint32_t pitch, uint32_t h)
     return x;
 }
 /* Put a colour surface's pixels in guest memory. present: it is the frame the
- * title flipped, so it also goes to the screen (the shared GPU frame), is the
+ * title flipped, so it also goes to the screen (vk_output, on the GPU), is the
  * last presented surface, and may be read back asynchronously. Every other
  * readback (a small render target the title samples as a texture) only copies:
  * presenting it showed a cutscene's 320x240 blur target on every other frame,
@@ -1840,15 +1567,13 @@ static int d3d_readback_ex(uint32_t color_va, int present)
 {
     Surf *sf = find_surf(color_va);
     VkrImage *source;
-    D3D11_MAPPED_SUBRESOURCE m;
+    const uint8_t *data;
+    size_t data_pitch;
     GuestSpanIdentity identity;
     uint32_t y, row;
     double t0 = qpc_ms();
-    HRESULT hr;
     int ok = 0, counting, exact, matches = 1, fast = 0;
 
-    if (s_dev)
-        gpu_d3d11_check_device(s_dev, S_OK, "starting surface readback");
     if (!sf || !s_dev)
         return 0;
     gpu_work_begin();
@@ -1870,32 +1595,30 @@ static int d3d_readback_ex(uint32_t color_va, int present)
         h2cap_frame();                              /* Delete: the player bug capture's steps, once a flip */
 #endif
 #ifdef RECOMP_DEBUG_TOOLS
-    if (present && halo2_screenshot_enabled()) {
-        if (!s_shared_ok)
-            halo2_screenshot_try_copy(s_dev, s_ctx, sf->tex, sf->pw, sf->ph, surf_format(sf->bpp));
-        halo2_screenshot_finalize(s_ctx);
-    }
+    /* VK-TODO: screenshots (halo2_screenshot_try_copy / _finalize take D3D11 objects) */
 #endif
     s_arbdbg_n++;
     if (arbdbg())
         fprintf(stderr, "[ARBDBG] #%u gen %u rb va %08X %ux%u p%u bpp%u pw%u ph%u shared %d pend %d pva %08X dirty %d guest %08X\n",
                 s_arbdbg_n, (unsigned)s_gen, color_va, sf->w, sf->h, sf->pitch, sf->bpp, sf->pw, sf->ph,
-                s_shared_ok, s_arb.pending, s_arb.va, sf->gpu_dirty, arbdbg_sum(sf->va, sf->pitch, sf->h));
+                s_shared_ok, s_arb.count,
+                s_arb.count ? s_arb.slot[(s_arb.head + s_arb.count - 1) % ARB_SLOTS].va : 0,
+                sf->gpu_dirty, arbdbg_sum(sf->va, sf->pitch, sf->h));
     if (s_shared_ok && async_rb_enabled() && (sf->bpp == 4 || sf->bpp == 2)) {
         VkrImage *src;
-        arb_complete();
+        arb_complete(0);
+        if (s_arb.count == ARB_SLOTS)
+            arb_complete(1);    /* no free slot: the oldest copy is flips old by now; take it */
         src = readback_source(sf);
         if (src && arb_ensure(sf)) {
-            int slot = s_arb.cur;
-            s_arb.cur ^= 1;
-            ID3D11DeviceContext_CopyResource(s_ctx, (ID3D11Resource *)s_arb.tex[slot],
-                                             (ID3D11Resource *)src);
-            s_arb.slot = slot;
-            s_arb.pending = 1;
-            s_arb.va = sf->va;
-            s_arb.pitch = sf->pitch;
-            s_arb.id = sf->identity;
-            s_arb.wserial = sf->wserial;
+            int slot = (s_arb.head + s_arb.count) % ARB_SLOTS;
+            vkr_readback_image(&s_arb.rb[slot], src, 0, 0, 0, 0, sf->w, sf->h);
+            s_arb.slot[slot].va = sf->va;
+            s_arb.slot[slot].pitch = sf->pitch;
+            s_arb.slot[slot].id = sf->identity;
+            s_arb.slot[slot].wserial = sf->wserial;
+            s_arb.count++;
+            vkr_submit();       /* start the copy now; a later flip reads it */
             sf->guest_exact = 0;
             s_arb_async++;
             s_st.readbacks++;
@@ -1904,15 +1627,11 @@ static int d3d_readback_ex(uint32_t color_va, int present)
             goto done;
         }
     }
-    arb_complete();
+    arb_complete(ARB_SLOTS);    /* a synchronous readback comes after every delayed one */
     if (s_skip_clean_readback && !gpu_scale_requested() && sf->guest_exact && !sf->gpu_dirty &&
         !getenv("RECOMP_FRAME_STATS") && !getenv("RECOMP_FB_DUMP") &&
         !getenv("RECOMP_FB_DUMP_FLIPS") && !getenv("RECOMP_PRESENTER_CAPTURE")) {
         gpu_work_finish();
-#ifdef BRUTEFORCE_D3D11_TESTING
-        if (scale_test_failure("guest-change-wait"))
-            *(uint32_t *)GUEST(sf->va) ^= 1u;
-#endif
         if (!guest_surface_changed(sf)) {
             s_st.readback_coherent++;
             s_st.readback_ms += qpc_ms() - t0;
@@ -1924,50 +1643,36 @@ static int d3d_readback_ex(uint32_t color_va, int present)
     source = readback_source(sf);
     if (!source)
         goto done;
-    if (!s_staging || s_staging_w != sf->w || s_staging_h != sf->h || s_staging_bpp != sf->bpp) {
-        VkrImage *candidate;
+    if (!s_staging.buf || s_staging_w != sf->w || s_staging_h != sf->h || s_staging_bpp != sf->bpp) {
+        VkrReadback candidate;
         if (!create_staging_texture(sf, &candidate))
             goto done;
-        install_staging_texture(candidate, sf);
+        install_staging_texture(&candidate, sf);
     }
-    ID3D11DeviceContext_CopyResource(s_ctx, (ID3D11Resource *)s_staging,
-                                     (ID3D11Resource *)source);
+    vkr_readback_image(&s_staging, source, 0, 0, 0, 0, sf->w, sf->h);
     {
         RPZ_BEGIN(rpz_map);
-        hr = ID3D11DeviceContext_Map(s_ctx, (ID3D11Resource *)s_staging, 0,
-                                    D3D11_MAP_READ, 0, &m);
+        data = vkr_readback_map(&s_staging, 0);     /* the title reads it now: wait for the GPU */
         RPZ_END(RPZ_GPU_WAIT, rpz_map);
     }
-    if (scale_test_failure("readback-loss"))
-        hr = DXGI_ERROR_DEVICE_REMOVED;
-    gpu_d3d11_check_device(s_dev, hr, "mapping surface readback");
-    if (FAILED(hr)) {
-        fprintf(stderr, "[GPU-D3D11] readback map failed 0x%08lX\n", (unsigned long)hr);
+    if (!data) {
+        fprintf(stderr, "[GPU-VK] readback map failed\n");
         goto done;
     }
+    data_pitch = s_staging.pitch;
     row = sf->w * sf->bpp;
     if (row > sf->pitch)
         row = sf->pitch;
-    if (!checked_write_guest_surface(sf, m.pData, m.RowPitch)) {
-        ID3D11DeviceContext_Unmap(s_ctx, (ID3D11Resource *)s_staging, 0);
+    if (!checked_write_guest_surface(sf, data, data_pitch)) {
         sf->guest_check_gen = 0;
         sf->gpu_dirty = 1;
         sf->guest_exact = 0;
         sf->alias_uncertain = 1;
         goto done;
     }
-#ifdef BRUTEFORCE_D3D11_TESTING
-    if (scale_test_failure("guest-change-readback"))
-        *(uint32_t *)GUEST(sf->va) ^= 1u;
-    if (scale_test_failure("guest-guard-readback")) {
-        DWORD old_protection;
-        VirtualProtect(GUEST(sf->va), 1, PAGE_READWRITE | PAGE_GUARD, &old_protection);
-    }
-#endif
     fast = surf_fast_enabled();
     if (fast ? !surf_identity_current(sf)
              : (!copy_guest_surface(sf, &identity) || !same_guest_identity(&sf->identity, &identity))) {
-        ID3D11DeviceContext_Unmap(s_ctx, (ID3D11Resource *)s_staging, 0);
         sf->guest_check_gen = 0;
         sf->gpu_dirty = 1;
         sf->guest_exact = 0;
@@ -1975,26 +1680,24 @@ static int d3d_readback_ex(uint32_t color_va, int present)
         goto done;
     }
     for (y = 0; y < sf->h; y++) {
-        const uint8_t *gpu_row = (const uint8_t *)m.pData + (size_t)y * m.RowPitch;
+        const uint8_t *gpu_row = data + (size_t)y * data_pitch;
         if (!fast && memcmp(s_surface_probe + (size_t)y * sf->pitch, gpu_row, row))
             matches = 0;
         memcpy(sf->guest_shadow + (size_t)y * row, gpu_row, row);
     }
     exact = matches && s_skip_clean_readback && sf->bpp == 4 && sf->pitch >= sf->w * 4 &&
             sf->pw == sf->w && sf->ph == sf->h;
-    ID3D11DeviceContext_Unmap(s_ctx, (ID3D11Resource *)s_staging, 0);
     sf->guest_check_gen = matches ? s_gen : 0;
     sf->gpu_dirty = !matches;
     sf->guest_exact = exact;
     sf->alias_uncertain = !matches;
     s_st.readbacks++;
     s_st.readback_ms += qpc_ms() - t0;
-    gpu_d3d11_check_device(s_dev, S_OK, "completing surface readback");
     if (!matches) {
         static unsigned rejected;
         if (rejected < 16) {
             ++rejected;
-            fprintf(stderr, "[GPU-D3D11] guest color surface %08X changed during readback%s\n",
+            fprintf(stderr, "[GPU-VK] guest color surface %08X changed during readback%s\n",
                     sf->va, rejected == 16 ? " (further reports suppressed)" : "");
         }
         goto done;
@@ -2017,7 +1720,7 @@ static int d3d_flip_readback(uint32_t color_va)
     int ok = d3d_readback_ex(color_va, 1);
     rla_complete();         /* queued relayout bytes: the GPU is past them by now */
     if (tracked && !ok) {
-        fprintf(stderr, "[GPU-D3D11] cannot make tracked color surface %08X guest-visible;"
+        fprintf(stderr, "[GPU-VK] cannot make tracked color surface %08X guest-visible;"
                         " stopping before presentation, dumps or frame statistics\n", color_va);
         fflush(stderr);
         abort();
@@ -2025,160 +1728,12 @@ static int d3d_flip_readback(uint32_t color_va)
     return ok;
 }
 
-#ifdef BRUTEFORCE_D3D11_TESTING
-int bruteforce_d3d11_test_snapshot(uint32_t color_va, uint32_t depth_va,
-                                   BruteforceD3D11TestSnapshot *snapshot)
-{
-    Surf *color = find_surf(color_va);
-    Depth *depth = NULL;
-    int i;
-    if (!snapshot || !color)
-        return 0;
-    for (i = 0; i < s_ndepth; ++i)
-        if (s_depth[i].va == depth_va) { depth = &s_depth[i]; break; }
-    if (depth_va && !depth)
-        return 0;
-    memset(snapshot, 0, sizeof *snapshot);
-    snapshot->color = (uintptr_t)color->tex;
-    snapshot->color_rtv = (uintptr_t)color->rtv;
-    snapshot->color_srv = (uintptr_t)color->srv;
-    snapshot->color_width = color->pw;
-    snapshot->color_height = color->ph;
-    if (depth) {
-        snapshot->depth = (uintptr_t)depth->tex;
-        snapshot->depth_dsv = (uintptr_t)depth->dsv;
-        snapshot->depth_width = depth->w;
-        snapshot->depth_height = depth->h;
-    }
-    snapshot->shared = (uintptr_t)s_present_shared;
-    snapshot->shared_rtv = (uintptr_t)s_present_rtv;
-    snapshot->shared_mutex = (uintptr_t)s_present_mutex;
-    snapshot->shared_width = s_present_w;
-    snapshot->shared_height = s_present_h;
-    snapshot->resolve = (uintptr_t)s_readback_resolve;
-    snapshot->resolve_rtv = (uintptr_t)s_readback_resolve_rtv;
-    snapshot->resolve_width = s_readback_resolve_w;
-    snapshot->resolve_height = s_readback_resolve_h;
-    snapshot->staging = (uintptr_t)s_staging;
-    snapshot->bound_color = (uintptr_t)(s_cur ? s_cur->tex : NULL);
-    snapshot->bound_depth = (uintptr_t)(s_cur_depth ? s_cur_depth->tex : NULL);
-    snapshot->scale = gpu_scale_value();
-    snapshot->epoch = gpu_scale_epoch();
-    return 1;
-}
-
-int bruteforce_d3d11_test_shared_busy(int busy)
-{
-    HRESULT hr;
-    if (!s_present_mutex)
-        return 0;
-    hr = IDXGIKeyedMutex_AcquireSync(s_present_mutex, busy ? 0 : 1, 0);
-    if (hr == S_OK)
-        hr = IDXGIKeyedMutex_ReleaseSync(s_present_mutex, busy ? 1 : 0);
-    return hr == S_OK;
-}
-
-int bruteforce_d3d11_test_readback(uint32_t color_va)
-{
-    return d3d_readback_ex(color_va, 1);
-}
-
-int bruteforce_d3d11_test_pipeline(uint32_t color_va, uint32_t depth_va,
-                                    BruteforceD3D11PipelineStats *stats)
-{
-    Surf *color = color_va ? find_surf(color_va) : NULL;
-    Depth *depth = NULL;
-    int i;
-    if (!stats || (color_va && !color))
-        return 0;
-    for (i = 0; i < s_ndepth; ++i)
-        if (s_depth[i].va == depth_va) { depth = &s_depth[i]; break; }
-    if (depth_va && !depth)
-        return 0;
-    memset(stats, 0, sizeof *stats);
-    stats->readbacks = s_st.readbacks;
-    stats->coherent = s_st.readback_coherent;
-    stats->work_submitted = s_work_submitted;
-    stats->work_waits = s_work_wait_count;
-    stats->work_queued = s_work_count;
-    stats->work_peak = s_work_peak;
-    stats->work_operations = s_work_operations;
-    stats->injected_pending = s_work_test_pending_seen;
-    if (color) {
-        stats->gpu_dirty = color->gpu_dirty;
-        stats->guest_exact = color->guest_exact;
-    }
-    if (depth) {
-        stats->depth_revision = depth->revision;
-        stats->packed_revision = depth->packed_revision;
-        stats->packed_valid = depth->packed_valid;
-        stats->depth_gpu_dirty = depth->gpu_dirty;
-        stats->depth_conflict = depth->guest_conflict;
-        stats->depth_initialized = depth->initialized;
-        stats->stencil_conversions = s_st.stencil_conversions;
-    }
-    return 1;
-}
-
-void bruteforce_d3d11_test_pending_work(unsigned polls)
-{
-    s_work_test_pending = polls;
-}
-
-void bruteforce_d3d11_test_finish_work(void)
-{
-    gpu_work_finish();
-}
-#endif
-
-/* Debug: a RenderDoc capture of one guest frame. The rendering process never presents, so RenderDoc's own capture
- * key has no frame to take there; when RenderDoc is injected (renderdoccmd --opt-hook-children) and
- * data\rdoc.trigger appears, the frame between two flips is captured through RenderDoc's in-app API. */
-#ifndef H2_RELEASE   /* never in a player build */
-#include "renderdoc_app.h"
-static void rdoc_frame_hook(void)
-{
-    static RENDERDOC_API_1_1_2 *api;
-    static int tried, capturing;
-    static unsigned poll;
-    if (!capturing && (poll++ % 30u) != 0)
-        return;
-    if (!tried) {
-        HMODULE m = GetModuleHandleA("renderdoc.dll");
-        tried = 1;
-        if (m) {
-            pRENDERDOC_GetAPI get = (pRENDERDOC_GetAPI)(void *)GetProcAddress(m, "RENDERDOC_GetAPI");
-            if (!get || !get(eRENDERDOC_API_Version_1_1_2, (void **)&api))
-                api = NULL;
-        }
-        fprintf(stderr, "[RDOC] in-app API %s\n", api ? "ready (data\\rdoc.trigger captures a frame)" : "absent");
-    }
-    if (!api || !s_dev)
-        return;
-    if (capturing) {
-        capturing = 0;
-        fprintf(stderr, "[RDOC] frame g%u captured: %u\n", s_gen, (unsigned)api->EndFrameCapture(s_dev, NULL));
-        return;
-    }
-    if (GetFileAttributesA("data\\rdoc.trigger") != INVALID_FILE_ATTRIBUTES) {
-        DeleteFileA("data\\rdoc.trigger");
-        api->StartFrameCapture(s_dev, NULL);
-        capturing = 1;
-    }
-}
-
-#else
-#define rdoc_frame_hook() ((void)0)
-#endif
 static void d3d_flip(void)
 {
-    rdoc_frame_hook();
     s_pipe.valid = 0;
     pump_live_settings();
-    if (s_dev) {
-        gpu_d3d11_check_device(s_dev, S_OK, "completing flip");
+    if (s_dev)
         gpu_work_begin();
-    }
     update_native_output(s_last_presented ? s_last_presented : s_cur);
     if (s_dev)
         gpu_work_checkpoint();
@@ -2187,190 +1742,12 @@ static void d3d_flip(void)
 #endif
     s_gen++;
     stats_flip();
+    if (s_dev)
+        vkr_stats_frame();
 }
-
-#ifdef BRUTEFORCE_D3D11_TESTING
-void bruteforce_d3d11_test_flip(void) { d3d_flip(); }
-ID3D11Device *bruteforce_d3d11_test_device(void) { return s_dev; }
-ID3D11DeviceContext *bruteforce_d3d11_test_context(void) { return s_ctx; }
-int bruteforce_d3d11_test_texture_index(void)
-{
-    Nv2aTexture first = {0}, second, candidate, cube, replacement;
-    uint32_t *seen = NULL;
-    uint32_t first_offset = 0, second_offset = 0;
-    unsigned bucket, i, probes;
-    int saved_mips = s_tex_mips;
-    int saved_index_enabled = s_tex_index_enabled;
-    int ok = 0;
-    Tex *entry;
-
-#define INDEX_CHECK(condition, message) do { \
-    if (!(condition)) { fprintf(stderr, "FAIL: %s\n", message); goto done; } \
-} while (0)
-
-    INDEX_CHECK(s_tex && s_ntex == 0, "texture index starts empty");
-    s_tex_index_enabled = 1;
-    seen = (uint32_t *)malloc(sizeof *seen * TEX_INDEX_BUCKETS);
-    INDEX_CHECK(seen != NULL, "allocate texture index collision table");
-    for (i = 0; i < TEX_INDEX_BUCKETS; ++i)
-        seen[i] = UINT32_MAX;
-
-    first.width = first.height = 4;
-    first.pitch = 16;
-    first.color = 0x12;
-    first.levels = 1;
-    for (i = 0; i <= TEX_INDEX_BUCKETS; ++i) {
-        candidate = first;
-        candidate.offset = 0x01000000u + i * 0x80u;
-        bucket = tex_key_bucket(&candidate, 0, 0, 1);
-        if (seen[bucket] != UINT32_MAX) {
-            first_offset = seen[bucket];
-            second_offset = candidate.offset;
-            break;
-        }
-        seen[bucket] = candidate.offset;
-    }
-    INDEX_CHECK(first_offset && second_offset, "find texture descriptor collision");
-    first.offset = first_offset;
-    second = first;
-    second.offset = second_offset;
-
-    entry = tex_slot(NULL);
-    memset(entry, 0, sizeof *entry);
-    set_tex_key(entry, &first, 0, 0, 1);
-    entry->last_use = 1;
-    entry = tex_slot(NULL);
-    memset(entry, 0, sizeof *entry);
-    set_tex_key(entry, &second, 0, 0, 1);
-    entry->last_use = 2;
-
-    probes = 0;
-    INDEX_CHECK(tex_index_find(&first, 0, 0, 1, &probes) == &s_tex[0] && probes == 2,
-                "collision chain finds first descriptor");
-    probes = 0;
-    INDEX_CHECK(tex_index_find(&second, 0, 0, 1, &probes) == &s_tex[1] && probes == 1,
-                "collision chain finds second descriptor");
-    candidate = first; candidate.width++;
-    INDEX_CHECK(!tex_index_find(&candidate, 0, 0, 1, NULL), "width is indexed");
-    candidate = first; candidate.height++;
-    INDEX_CHECK(!tex_index_find(&candidate, 0, 0, 1, NULL), "height is indexed");
-    candidate = first; candidate.pitch += 4;
-    INDEX_CHECK(!tex_index_find(&candidate, 0, 0, 1, NULL), "pitch is indexed");
-    candidate = first; candidate.color++;
-    INDEX_CHECK(!tex_index_find(&candidate, 0, 0, 1, NULL), "format is indexed");
-    candidate = first; candidate.palette = 0x02000000u;
-    INDEX_CHECK(!tex_index_find(&candidate, 0, 0, 1, NULL), "palette address is indexed");
-    INDEX_CHECK(!tex_index_find(&first, 0, 32, 1, NULL), "palette length is indexed");
-    INDEX_CHECK(!tex_index_find(&first, 1, 0, 1, NULL), "cube state is indexed");
-    candidate = first; candidate.levels = 2;
-    INDEX_CHECK(tex_index_find(&candidate, 0, 0, 2, NULL) == &s_tex[0],
-                "level fields remain ignored for level-zero 2D mode");
-
-    entry = tex_index_find(&first, 0, 0, 1, NULL);
-    entry = tex_slot(entry);
-    memset(entry, 0, sizeof *entry);
-    set_tex_key(entry, &first, 0, 0, 1);
-    entry->last_use = 3;
-    probes = 0;
-    INDEX_CHECK(tex_index_find(&first, 0, 0, 1, &probes) == entry && probes == 1,
-                "rewritten descriptor is reindexed");
-    probes = 0;
-    INDEX_CHECK(tex_index_find(&second, 0, 0, 1, &probes) == &s_tex[1] && probes == 2,
-                "collision chain survives rewrite");
-
-    cube = first;
-    cube.offset = 0x03000000u;
-    cube.levels = 3;
-    entry = tex_slot(NULL);
-    memset(entry, 0, sizeof *entry);
-    set_tex_key(entry, &cube, 1, 0, 1);
-    entry->last_use = 4;
-    candidate = cube; candidate.levels = 2;
-    INDEX_CHECK(!tex_index_find(&candidate, 1, 0, 1, NULL),
-                "cube level count is indexed");
-    discard_tex(tex_index_find(&second, 0, 0, 1, NULL));
-    INDEX_CHECK(!tex_index_find(&second, 0, 0, 1, NULL),
-                "discard removes descriptor");
-    INDEX_CHECK(tex_index_find(&cube, 1, 0, 1, NULL) == &s_tex[1],
-                "discard reindexes relocated entry");
-
-    s_tex[0].last_use = 0;
-    s_tex[1].last_use = 1;
-    while (s_ntex < MAX_TEX) {
-        candidate = first;
-        candidate.offset = 0x10000000u + (uint32_t)s_ntex * 0x100u;
-        INDEX_CHECK(!tex_index_find(&candidate, 0, 0, 1, NULL),
-                    "full-cache fixture keys are unique");
-        entry = tex_slot(NULL);
-        memset(entry, 0, sizeof *entry);
-        set_tex_key(entry, &candidate, 0, 0, 1);
-        entry->last_use = (uint32_t)s_ntex + 1;
-    }
-    replacement = first;
-    replacement.offset = 0x70000000u;
-    entry = tex_slot(NULL);
-    memset(entry, 0, sizeof *entry);
-    set_tex_key(entry, &replacement, 0, 0, 1);
-    INDEX_CHECK(!tex_index_find(&first, 0, 0, 1, NULL),
-                "LRU eviction removes old descriptor");
-    INDEX_CHECK(tex_index_find(&replacement, 0, 0, 1, NULL) == entry,
-                "LRU replacement is indexed");
-    INDEX_CHECK(tex_index_find(&cube, 1, 0, 1, NULL) != NULL,
-                "LRU replacement preserves other descriptors");
-
-    memset(s_tex_index, 0, sizeof s_tex_index);
-    memset(s_tex, 0, MAX_TEX * sizeof *s_tex);
-    s_ntex = 0;
-    s_tex_mips = 1;
-    candidate = first;
-    candidate.offset = 0x71000000u;
-    candidate.levels = 3;
-    entry = tex_slot(NULL);
-    memset(entry, 0, sizeof *entry);
-    set_tex_key(entry, &candidate, 0, 0, 3);
-    INDEX_CHECK(tex_index_find(&candidate, 0, 0, 3, NULL) == entry,
-                "mip descriptor is indexed");
-    candidate.levels = 2;
-    INDEX_CHECK(!tex_index_find(&candidate, 0, 0, 3, NULL),
-                "mip declared level count is indexed");
-    candidate.levels = 3;
-    INDEX_CHECK(!tex_index_find(&candidate, 0, 0, 2, NULL),
-                "mip uploaded level count is indexed");
-
-    puts("texture descriptor index passed");
-    ok = 1;
-done:
-    free(seen);
-    if (s_tex) {
-        for (i = 0; i < (unsigned)s_ntex; ++i)
-            release_tex(&s_tex[i]);
-        memset(s_tex, 0, MAX_TEX * sizeof *s_tex);
-    }
-    memset(s_tex_index, 0, sizeof s_tex_index);
-    s_ntex = 0;
-    s_tex_snapshot_bytes = 0;
-    s_tex_mips = saved_mips;
-    s_tex_index_enabled = saved_index_enabled;
-#undef INDEX_CHECK
-    return ok;
-}
-VkImageView bruteforce_d3d11_test_texture(const Nv2aTexture *texture,
-                                                         int cube, unsigned stage,
-                                                         unsigned *levels)
-{
-    float width, height;
-    return get_texture(texture, cube, stage, &width, &height, levels);
-}
-VkSampler bruteforce_d3d11_test_sampler(uint32_t addr_u, uint32_t addr_v,
-                                                   uint32_t filter, uint32_t control0,
-                                                   unsigned levels)
-{
-    return get_sampler(addr_u, addr_v, filter, control0, levels, 0, 0);
-}
-#endif
-
 static const Nv2aBackend s_backend = { d3d_clear, d3d_draw, d3d_flip };
-static const Nv2aBackendExt s_backend_ext = { d3d_xdraw, d3d_xdraw_vsh, d3d_vsh_readback,
+/* vsh_readback (stream output, a debug check) is not in the Vulkan build */
+static const Nv2aBackendExt s_backend_ext = { d3d_xdraw, d3d_xdraw_vsh, NULL,
                                               d3d_vsh_raw_ok, d3d_flip_readback, d3d_zpass,
                                               d3d_zpass_count, d3d_zpass_report, d3d_poll,
                                               NV2A_BACKEND_CAP_WINDOW_CLIP };
@@ -2469,7 +1846,7 @@ int bruteforce_d3d11_install(void)
     if (!gpu_scale_prepare_config(&scale))
         return 0;
     if (scale.requested && direct_present && strcmp(direct_present, "0") == 0) {
-        fprintf(stderr, "[GPU-SCALE] scaled rendering requires shared GPU presentation;"
+        fprintf(stderr, "[GPU-SCALE] scaled rendering requires GPU presentation;"
                         " RECOMP_GPU_DIRECT_PRESENT cannot be 0\n");
         return 0;
     }
@@ -2491,12 +1868,12 @@ int bruteforce_d3d11_install(void)
     }
     tex = (Tex *)calloc(MAX_TEX, sizeof *tex);
     if (!tex) {
-        fprintf(stderr, "[GPU-D3D11] cannot allocate the D3D11 texture cache;"
+        fprintf(stderr, "[GPU-VK] cannot allocate the texture cache;"
                         " configuration not committed\n");
         return 0;
     }
     if (!scale.requested && !gpu_scale_commit_config(&scale)) {
-        fprintf(stderr, "[GPU-SCALE] cannot commit D3D11 configuration\n");
+        fprintf(stderr, "[GPU-SCALE] cannot commit the Vulkan configuration\n");
         free(tex);
         return 0;
     }
@@ -2512,8 +1889,10 @@ int bruteforce_d3d11_install(void)
     s_depth_texture = depth_texture && strcmp(depth_texture, "1") == 0;
     s_stencil_alias = stencil_alias && strcmp(stencil_alias, "1") == 0;
     s_skip_clean_readback = skip_clean_readback && strcmp(skip_clean_readback, "1") == 0;
-    s_direct_present = (direct_present && strcmp(direct_present, "1") == 0) ||
-                       (scale.requested && (!direct_present || !*direct_present));
+    /* The Vulkan build has no CPU presenter (frames reach the screen only through vk_output):
+     * GPU presentation is on unless RECOMP_GPU_DIRECT_PRESENT=0 (then frames only go to guest
+     * memory). The PC build defaulted it on only for scaled rendering. */
+    s_direct_present = !(direct_present && strcmp(direct_present, "0") == 0);
     s_tex_gpu = !tex_gpu || strcmp(tex_gpu, "0") != 0;
     s_tex_log = tex_log && strcmp(tex_log, "1") == 0;
     s_tex_approx = tex_approx && strcmp(tex_approx, "1") == 0;
@@ -2575,72 +1954,17 @@ int bruteforce_d3d11_install(void)
     nv2a_backend_ext_register(&s_backend_ext);
     nv2a_backend_register(&s_backend);
     installed = 1;
-    fprintf(stderr, "[GPU] Direct3D 11 back end registered (RECOMP_GPU=d3d11%s)\n",
-            s_warp ? ", WARP" : "");
+    fprintf(stderr, "[GPU] Vulkan back end registered (the PC renderer's RECOMP_GPU=d3d11 path%s)\n",
+            s_warp ? ", RECOMP_D3D11_WARP ignored" : "");
     if (s_depth_texture)
         fprintf(stderr, "[GPU-D3D11] experimental D24 depth texture aliases enabled\n");
     if (s_stencil_alias)
         fprintf(stderr, "[GPU-D3D11] experimental packed D24S8 texture aliases enabled\n");
     if (s_direct_present)
-        fprintf(stderr, "[GPU-D3D11] shared GPU presentation enabled;"
+        fprintf(stderr, "[GPU-VK] GPU presentation (vk_output) enabled;"
                         " guest visibility retained\n");
     if (s_skip_clean_readback)
         fprintf(stderr, "[GPU-D3D11] exact guest-coherent 32-bit readback elision enabled;"
                         " dirty, scaled and diagnostic frames retain readback\n");
     return 1;
 }
-
-#ifdef H2_BUGCAPTURE
-/* The bug capture's GPU summary (bugcapture.c writes it into info.txt): the adapter and its driver, video
- * memory budget and use right now, and the texture cache with the hi-res pack's share of it. */
-void h2cap_gpu_info(FILE *f)
-{
-    IDXGIDevice *dxdev = NULL;
-    IDXGIAdapter *ad = NULL;
-    int i, hires = 0, pending = 0, orig = 0, killable = 0;
-    if (!f)
-        return;
-    if (s_dev && SUCCEEDED(ID3D11Device_QueryInterface(s_dev, &IID_IDXGIDevice, (void **)&dxdev)) && dxdev &&
-        SUCCEEDED(IDXGIDevice_GetAdapter(dxdev, &ad)) && ad) {
-        DXGI_ADAPTER_DESC d;
-        LARGE_INTEGER umd;
-        IDXGIAdapter3 *a3 = NULL;
-        char name[256];
-        if (SUCCEEDED(IDXGIAdapter_GetDesc(ad, &d))) {
-            WideCharToMultiByte(CP_UTF8, 0, d.Description, -1, name, sizeof name, NULL, NULL);
-            fprintf(f, "adapter: %s (vendor %04X device %04X)\n", name, d.VendorId, d.DeviceId);
-            fprintf(f, "adapter memory: dedicated %.0f MB, shared %.0f MB\n",
-                    d.DedicatedVideoMemory / 1048576.0, d.SharedSystemMemory / 1048576.0);
-        }
-        if (SUCCEEDED(IDXGIAdapter_CheckInterfaceSupport(ad, &IID_IDXGIDevice, &umd)))
-            fprintf(f, "driver version: %u.%u.%u.%u\n", HIWORD(umd.HighPart), LOWORD(umd.HighPart),
-                    HIWORD(umd.LowPart), LOWORD(umd.LowPart));
-        if (SUCCEEDED(IDXGIAdapter_QueryInterface(ad, &IID_IDXGIAdapter3, (void **)&a3)) && a3) {
-            DXGI_QUERY_VIDEO_MEMORY_INFO mi;
-            if (SUCCEEDED(IDXGIAdapter3_QueryVideoMemoryInfo(a3, 0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mi)))
-                fprintf(f, "video memory (local): budget %.0f MB, in use %.0f MB, reserved %.0f MB\n",
-                        mi.Budget / 1048576.0, mi.CurrentUsage / 1048576.0, mi.CurrentReservation / 1048576.0);
-            if (SUCCEEDED(IDXGIAdapter3_QueryVideoMemoryInfo(a3, 0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mi)))
-                fprintf(f, "video memory (shared): budget %.0f MB, in use %.0f MB\n",
-                        mi.Budget / 1048576.0, mi.CurrentUsage / 1048576.0);
-            IDXGIAdapter3_Release(a3);
-        }
-        IDXGIAdapter_Release(ad);
-    }
-    if (dxdev)
-        IDXGIDevice_Release(dxdev);
-    for (i = 0; i < s_ntex; i++) {
-        hires += s_tex[i].hires != 0;
-        pending += s_tex[i].pack_pending != 0;
-        orig += s_tex[i].hires && s_tex[i].orig_srv != NULL;
-        killable += s_tex[i].hires && s_tex[i].orig_srv == NULL;
-    }
-    fprintf(f, "texture cache: %d entries, %d with a hi-res replacement (%d keep the original, %d do not),"
-               " %d replacements still loading; snapshots %.1f MB; parked %d (%.1f MB)\n",
-            s_ntex, hires, orig, killable, pending, s_tex_snapshot_bytes / 1048576.0, s_npark,
-            s_park_bytes / 1048576.0);
-    fprintf(f, "hi-res pack active: %d\n", texpack_enabled());
-    fprintf(f, "visibility reports: %s\n", s_zpass_async ? "asynchronous" : "synchronous");
-}
-#endif
-

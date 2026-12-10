@@ -69,19 +69,21 @@ option(H2_VULKAN "build the Vulkan renderer into h2server" OFF)
 if(H2_VULKAN)
     enable_language(CXX)
     set(VK_DIR ${H2_ROOT}/src/gpu/vk)
-    set(H2_VK_RENDERER
-        ${H2_ROOT}/src/gpu/d3d11_backend.c ${H2_ROOT}/src/gpu/render_scale.c ${H2_ROOT}/src/gpu/fxaa.c
-        ${H2_ROOT}/src/gpu/smaa.c ${H2_ROOT}/src/gpu/texture_decode.c ${H2_ROOT}/src/gpu/texture_sampler.c
-        ${H2_ROOT}/src/gpu/tex_pack.c ${H2_ROOT}/src/gpu/shader_cache.c ${H2_ROOT}/src/perf_counters.c)
-    set(H2_VK_SHIM ${VK_DIR}/d3d11_vk.c ${VK_DIR}/vk_bc.c ${VK_DIR}/vk_win.c ${VK_DIR}/vk_present.c)
-    add_library(h2_vk OBJECT ${H2_VK_RENDERER} ${H2_VK_SHIM})
-    target_include_directories(h2_vk BEFORE PRIVATE ${VK_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/compat)
+    # the direct Vulkan renderer (vk_backend.c on vk_core); no D3D header anywhere (VKR_NO_D3D)
+    add_custom_command(OUTPUT ${CMAKE_BINARY_DIR}/vk_backend.c
+        COMMAND python3 ${VK_DIR}/port/assemble.py ${CMAKE_BINARY_DIR}/vk_backend.c
+        DEPENDS ${VK_DIR}/port/part1.c ${VK_DIR}/port/part2.c ${VK_DIR}/port/part3.c ${VK_DIR}/port/part4.c
+                ${VK_DIR}/port/part5.c ${VK_DIR}/port/part6.c ${VK_DIR}/port/assemble.py)
+    add_library(h2_vk OBJECT ${CMAKE_BINARY_DIR}/vk_backend.c ${VK_DIR}/vk_core.c ${VK_DIR}/vk_output.c
+        ${VK_DIR}/vk_helpers.c ${VK_DIR}/vk_bc.c ${VK_DIR}/vk_win.c ${VK_DIR}/vk_stubs.c
+        ${H2_ROOT}/src/gpu/render_scale.c ${H2_ROOT}/src/gpu/texture_decode.c ${H2_ROOT}/src/gpu/shader_cache.c
+        ${H2_ROOT}/src/perf_counters.c)
+    target_include_directories(h2_vk BEFORE PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/compat)
     target_include_directories(h2_vk PRIVATE ${VK_DIR} ${H2_ROOT}/src ${H2_ROOT}/src/gpu ${H2_ROOT}/src/recomp
         ${XBOXRECOMP_DIR}/include ${XBOXRECOMP_DIR}/src ${XBOXRECOMP_DIR}/src/kernel ${XBOXRECOMP_DIR}/src/d3d
         ${XBOXRECOMP_DIR}/src/video)
-    target_compile_definitions(h2_vk PRIVATE H2_LINUX_SERVER=1 H2_VULKAN=1)
+    target_compile_definitions(h2_vk PRIVATE H2_LINUX_SERVER=1 H2_VULKAN=1 VKR_NO_D3D=1 VKD_BACKEND_TU=1)
     target_compile_options(h2_vk PRIVATE -w -include ${VK_DIR}/include/vk_prelude.h)
-    set_source_files_properties(${H2_ROOT}/src/gpu/d3d11_backend.c PROPERTIES COMPILE_DEFINITIONS VKD_BACKEND_TU=1)
     add_library(h2_vk_hlsl OBJECT ${VK_DIR}/vk_hlsl.cpp)
     target_compile_definitions(h2_vk_hlsl PRIVATE ENABLE_HLSL=1 ENABLE_OPT=1)
     target_include_directories(h2_vk_hlsl PRIVATE ${VK_DIR} ${GLSLANG_INCLUDE_DIR})

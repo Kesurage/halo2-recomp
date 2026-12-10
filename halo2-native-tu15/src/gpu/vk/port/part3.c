@@ -51,23 +51,19 @@ static Depth *check_depth_texture(const Nv2aTexture *t, int cube, unsigned level
 
 static void depth_resolve_raw(Depth *d)
 {
-    DXGI_FORMAT fmt;
-    if (!d || !d->msaa_dirty || !d->msaa_tex || !d->tex || !s_ctx)
+    if (!d || !d->msaa_dirty || !d->msaa_tex || !d->tex || !s_dev)
         return;
-    ID3D11DeviceContext_OMSetRenderTargets(s_ctx, 0, NULL, NULL);
-    fmt = depth_srv_capable() ? DXGI_FORMAT_R24_UNORM_X8_TYPELESS
-                                : DXGI_FORMAT_D24_UNORM_S8_UINT;
-    ID3D11DeviceContext_ResolveSubresource(s_ctx, (ID3D11Resource *)d->tex, 0,
-        (ID3D11Resource *)d->msaa_tex, 0, fmt);
+    rs_targets(NULL, VK_NULL_HANDLE, NULL, VK_NULL_HANDLE);
+    /* D3D resolved through an R24_UNORM_X8 view when depth SRVs were on (D24S8 otherwise); Vulkan
+     * resolves the image itself. VK-TODO: vkr_image_resolve resolves colour aspects only; an MSAA
+     * depth resolve needs vkCmdResolveImage with depth (or a resolve attachment). MSAA is 1 sample
+     * in the Vulkan build for now, so msaa_tex stays NULL and this does not run. */
+    vkr_image_resolve(d->tex, d->msaa_tex);
     d->msaa_dirty = 0;
 }
 
 static VkImageView depth_view(Depth *d)
 {
-    D3D11_TEXTURE2D_DESC td;
-    D3D11_SHADER_RESOURCE_VIEW_DESC sv;
-    HRESULT hr;
-
     s_st.depth_samples++;
     if (d->msaa_dirty) {
         s_st.msaa_resolve_samples++;
@@ -81,35 +77,28 @@ static VkImageView depth_view(Depth *d)
     if (d != s_cur_depth)
         return d->srv;
     if (!d->snapshot) {
-        ID3D11Texture2D_GetDesc(d->tex, &td);
-        td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-        hr = ID3D11Device_CreateTexture2D(s_dev, &td, NULL, &d->snapshot);
-        if (FAILED(hr))
+        /* the same depth image (its format, after vk_core's D24S8 fallback), sampled only */
+        d->snapshot = vkr_image_create(d->tex->w, d->tex->h, 1, 1, d->tex->format,
+                                       VKR_IMG_SAMPLED, d->tex->samples);
+        if (!d->snapshot)
             goto failed;
-        memset(&sv, 0, sizeof sv);
-        sv.Format = DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
-        sv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-        sv.Texture2D.MipLevels = 1;
-        hr = ID3D11Device_CreateShaderResourceView(s_dev, (ID3D11Resource *)d->snapshot,
-                                                   &sv, &d->snapshot_srv);
-        if (FAILED(hr))
+        d->snapshot_srv = d->snapshot->depth_view;      /* D3D: R24_UNORM_X8_TYPELESS view */
+        if (!d->snapshot_srv)
             goto failed;
     }
-    ID3D11DeviceContext_OMSetRenderTargets(s_ctx, 0, NULL, NULL);
-    ID3D11DeviceContext_CopyResource(s_ctx, (ID3D11Resource *)d->snapshot,
-                                     (ID3D11Resource *)d->tex);
+    rs_targets(NULL, VK_NULL_HANDLE, NULL, VK_NULL_HANDLE);
+    vkr_image_copy(d->snapshot, 0, 0, 0, 0, d->tex, 0, 0, 0, 0, d->tex->w, d->tex->h);
     restore_targets();
     s_st.depth_snapshots++;
     return d->snapshot_srv;
 
 failed:
-    gpu_d3d11_check_device(s_dev, hr, "creating depth snapshot");
-    fprintf(stderr, "[GPU-D3D11] depth snapshot creation failed 0x%08lX\n", (unsigned long)hr);
-    if (d->snapshot_srv) ID3D11ShaderResourceView_Release(d->snapshot_srv);
-    if (d->snapshot) ID3D11Texture2D_Release(d->snapshot);
+    fprintf(stderr, "[GPU-VK] depth snapshot creation failed\n");
+    if (d->snapshot) vkr_image_release(d->snapshot);
     d->snapshot = NULL;
-    d->snapshot_srv = NULL;
-    return NULL;
+    d->snapshot_srv = VK_NULL_HANDLE;
+    d->snapshot_stencil_srv = VK_NULL_HANDLE;
+    return VK_NULL_HANDLE;
 }
 
 static VkImageView get_depth_texture(const Nv2aTexture *t, int cube,
@@ -129,13 +118,13 @@ static int required_depth_alias(const Nv2aTexture *t, int cube)
 static const char s_depth_packed_hlsl[] =
     "Texture2D<float> depth_tex : register(t0);\n"
     "Texture2D<uint2> stencil_tex : register(t1);\n"
-    "RWTexture2D<float4> packed_tex : register(u0);\n"
+    "[[vk::image_format(\"rgba8\")]] RWTexture2D<float4> packed_tex : register(u0);\n"
     "[numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID) {\n"
     "  uint w, h; packed_tex.GetDimensions(w, h);\n"
     "  if (id.x >= w || id.y >= h) return;\n"
     "  int3 p = int3(id.xy, 0);\n"
     "  uint z = (uint)round(saturate(depth_tex.Load(p)) * 16777215.0f);\n"
-    "  uint s = stencil_tex.Load(p).g;\n"
+    "  uint s = stencil_tex.Load(p).r;\n"    /* Vulkan stencil view: .r (D3D's X24_G8 view: .g) */
     "  packed_tex[id.xy] = float4((z >> 16) & 255u, (z >> 8) & 255u,"
     " z & 255u, s) / 255.0f;\n"
     "}\n";
@@ -147,13 +136,13 @@ static const char s_depth_packed_hlsl[] =
 static const char s_depth_argb_hlsl[] =
     "Texture2D<float> depth_tex : register(t0);\n"
     "Texture2D<uint2> stencil_tex : register(t1);\n"
-    "RWTexture2D<float4> packed_tex : register(u0);\n"
+    "[[vk::image_format(\"rgba8\")]] RWTexture2D<float4> packed_tex : register(u0);\n"
     "[numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID) {\n"
     "  uint w, h; packed_tex.GetDimensions(w, h);\n"
     "  if (id.x >= w || id.y >= h) return;\n"
     "  int3 p = int3(id.xy, 0);\n"
     "  uint z = (uint)round(saturate(depth_tex.Load(p)) * 16777215.0f);\n"
-    "  uint s = stencil_tex.Load(p).g;\n"
+    "  uint s = stencil_tex.Load(p).r;\n"    /* Vulkan stencil view: .r (D3D's X24_G8 view: .g) */
     "  packed_tex[id.xy] = float4((z >> 8) & 255u, z & 255u, s,"
     " (z >> 16) & 255u) / 255.0f;\n"
     "}\n";
@@ -163,8 +152,7 @@ static int s_depth_packed_failed, s_depth_argb_failed;
 
 static VkrShader *packed_depth_cs(int layout)
 {
-    ID3DBlob *code = NULL;
-    HRESULT hr;
+    VkdShaderBlob *code = NULL;
     VkrShader **cs = layout ? &s_depth_argb_cs : &s_depth_packed_cs;
     int *failed = layout ? &s_depth_argb_failed : &s_depth_packed_failed;
     const char *src = layout ? s_depth_argb_hlsl : s_depth_packed_hlsl;
@@ -176,13 +164,10 @@ static VkrShader *packed_depth_cs(int layout)
         *failed = 1;
         return NULL;
     }
-    hr = ID3D11Device_CreateComputeShader(s_dev, ID3D10Blob_GetBufferPointer(code),
-                                           ID3D10Blob_GetBufferSize(code), NULL, cs);
-    ID3D10Blob_Release(code);
-    if (FAILED(hr)) {
-        gpu_d3d11_check_device(s_dev, hr, "creating packed-depth shader");
-        fprintf(stderr, "[GPU-D3D11] packed depth shader creation failed 0x%08lX\n",
-                (unsigned long)hr);
+    *cs = shader_from_blob(code, BLOB_SIZE(code));
+    free(code);
+    if (!*cs) {
+        fprintf(stderr, "[GPU-VK] packed depth shader creation failed\n");
         *failed = 1;
         *cs = NULL;
     }
@@ -191,34 +176,21 @@ static VkrShader *packed_depth_cs(int layout)
 
 static int prepare_packed_depth(Depth *d, int layout)
 {
-    D3D11_TEXTURE2D_DESC td;
-    HRESULT hr;
-
     if (!packed_depth_cs(layout))
         return 0;
     if (d->packed)
         return d->packed_srv && d->packed_uav;
-    memset(&td, 0, sizeof td);
-    td.Width = d->w; td.Height = d->h; td.MipLevels = 1; td.ArraySize = 1;
-    td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-    td.SampleDesc.Count = 1;
-    td.Usage = D3D11_USAGE_DEFAULT;
-    td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
-    hr = ID3D11Device_CreateTexture2D(s_dev, &td, NULL, &d->packed);
-    if (SUCCEEDED(hr))
-        hr = ID3D11Device_CreateShaderResourceView(s_dev, (ID3D11Resource *)d->packed,
-                                                   NULL, &d->packed_srv);
-    if (SUCCEEDED(hr))
-        hr = ID3D11Device_CreateUnorderedAccessView(s_dev, (ID3D11Resource *)d->packed,
-                                                    NULL, &d->packed_uav);
-    if (FAILED(hr)) {
-        gpu_d3d11_check_device(s_dev, hr, "creating packed-depth texture");
-        fprintf(stderr, "[GPU-D3D11] packed depth texture creation failed 0x%08lX\n",
-                (unsigned long)hr);
-        if (d->packed_uav) ID3D11UnorderedAccessView_Release(d->packed_uav);
-        if (d->packed_srv) ID3D11ShaderResourceView_Release(d->packed_srv);
-        if (d->packed) ID3D11Texture2D_Release(d->packed);
-        d->packed_uav = NULL; d->packed_srv = NULL; d->packed = NULL;
+    /* sampled by the draw, written by the compute shader (u0) */
+    d->packed = vkr_image_create(d->w, d->h, 1, 1, VK_FORMAT_R8G8B8A8_UNORM,
+                                 VKR_IMG_SAMPLED | VKR_IMG_STORAGE, 1);
+    if (d->packed) {
+        d->packed_srv = d->packed->view;
+        d->packed_uav = d->packed->view;    /* the image has storage usage: the same view serves */
+    }
+    if (!d->packed || !d->packed_srv || !d->packed_uav) {
+        fprintf(stderr, "[GPU-VK] packed depth texture creation failed\n");
+        if (d->packed) vkr_image_release(d->packed);
+        d->packed_uav = VK_NULL_HANDLE; d->packed_srv = VK_NULL_HANDLE; d->packed = NULL;
         return 0;
     }
     return 1;
@@ -228,12 +200,12 @@ static VkImageView get_packed_depth_texture(const Nv2aTexture *t, int cube,
                                                            unsigned levels, int layout)
 {
     Depth *d = check_depth_texture(t, cube, levels, layout ? 1 : 3);
-    VkImageView views[2], none[4] = { NULL, NULL, NULL, NULL };
+    VkImageView views[2];
     VkImageView *stencil;
-    VkImageView no_uav = NULL;
-    D3D11_SHADER_RESOURCE_VIEW_DESC sv;
+    VkImageView uav[8] = { VK_NULL_HANDLE };
+    VkrDraw res;
     VkrImage *source;
-    HRESULT hr;
+    unsigned i;
 
     if (!d || !prepare_packed_depth(d, layout))
         return NULL;
@@ -246,29 +218,24 @@ static VkImageView get_packed_depth_texture(const Nv2aTexture *t, int cube,
     source = d == s_cur_depth ? d->snapshot : d->tex;
     stencil = d == s_cur_depth ? &d->snapshot_stencil_srv : &d->stencil_srv;
     if (!*stencil) {
-        memset(&sv, 0, sizeof sv);
-        sv.Format = DXGI_FORMAT_X24_TYPELESS_G8_UINT;
-        sv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-        sv.Texture2D.MipLevels = 1;
-        hr = ID3D11Device_CreateShaderResourceView(s_dev, (ID3D11Resource *)source,
-                                                   &sv, stencil);
-        if (FAILED(hr)) {
-            gpu_d3d11_check_device(s_dev, hr, "creating stencil view");
-            fprintf(stderr, "[GPU-D3D11] stencil view creation failed 0x%08lX\n",
-                    (unsigned long)hr);
-            return NULL;
+        /* D3D: an X24_TYPELESS_G8_UINT view; vk_core makes the stencil-aspect view with the image */
+        *stencil = source ? source->stencil_view : VK_NULL_HANDLE;
+        if (!*stencil) {
+            fprintf(stderr, "[GPU-VK] stencil view creation failed\n");
+            return VK_NULL_HANDLE;
         }
     }
     views[1] = *stencil;
-    ID3D11DeviceContext_PSSetShaderResources(s_ctx, 0, 4, none);
+    for (i = 0; i < 4; i++)
+        rs_srv(VKD_STAGE_PS, i, VK_NULL_HANDLE);
     s_fragment.srv_valid = 0;
-    ID3D11DeviceContext_CSSetShader(s_ctx, packed_depth_cs(layout), NULL, 0);
-    ID3D11DeviceContext_CSSetShaderResources(s_ctx, 0, 2, views);
-    ID3D11DeviceContext_CSSetUnorderedAccessViews(s_ctx, 0, 1, &d->packed_uav, NULL);
-    ID3D11DeviceContext_Dispatch(s_ctx, (d->w + 7) / 8, (d->h + 7) / 8, 1);
-    ID3D11DeviceContext_CSSetUnorderedAccessViews(s_ctx, 0, 1, &no_uav, NULL);
-    ID3D11DeviceContext_CSSetShaderResources(s_ctx, 0, 2, none);
-    ID3D11DeviceContext_CSSetShader(s_ctx, NULL, NULL, 0);
+    memset(&res, 0, sizeof res);
+    res.srv[VKD_STAGE_CS][0] = views[0];
+    res.srv[VKD_STAGE_CS][1] = views[1];
+    uav[0] = d->packed_uav;
+    if (!vkr_dispatch(packed_depth_cs(layout), &res, uav, NULL, (d->w + 7) / 8, (d->h + 7) / 8, 1))
+        return VK_NULL_HANDLE;
+    d->packed->busy = d->packed->written = vkr_serial();  /* vkr_dispatch does not track storage writes */
     d->packed_revision = d->revision;
     d->packed_layout = layout;
     d->packed_valid = 1;
@@ -447,9 +414,10 @@ static void rtdump_surface(Surf *s, const char *why)
 {
     static uint32_t first_gen;
     static unsigned n;
-    D3D11_TEXTURE2D_DESC td;
-    D3D11_MAPPED_SUBRESOURCE m;
-    VkrImage *st = NULL;
+    VkrReadback rb;
+    const uint8_t *data;
+    VkFormat format;
+    uint32_t width, height;
     char path[MAX_PATH];
     FILE *f;
     uint32_t x, y, row;
@@ -476,33 +444,30 @@ static void rtdump_surface(Surf *s, const char *why)
     }
     if (s->msaa_dirty)
         return;
-    ID3D11Texture2D_GetDesc(s->tex, &td);
-    if (td.SampleDesc.Count != 1 || (td.Format != DXGI_FORMAT_B8G8R8A8_UNORM &&
-                                     td.Format != DXGI_FORMAT_B5G6R5_UNORM))
+    format = s->tex->format;
+    width = s->tex->w;
+    height = s->tex->h;
+    if (s->tex->samples != 1 || (format != VK_FORMAT_B8G8R8A8_UNORM &&
+                                 format != VK_FORMAT_R5G6B5_UNORM_PACK16))
         return;
-    td.Usage = D3D11_USAGE_STAGING;
-    td.BindFlags = 0;
-    td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-    td.MiscFlags = 0;
-    td.MipLevels = 1;
-    td.ArraySize = 1;
-    if (FAILED(ID3D11Device_CreateTexture2D(s_dev, &td, NULL, &st)))
+    /* a host copy of the surface, waited for (debug only) */
+    if (!vkr_readback_alloc(&rb, (VkDeviceSize)width * height * 4))
         return;
-    ID3D11DeviceContext_CopySubresourceRegion(s_ctx, (ID3D11Resource *)st, 0, 0, 0, 0,
-                                              (ID3D11Resource *)s->tex, 0, NULL);
-    if (FAILED(ID3D11DeviceContext_Map(s_ctx, (ID3D11Resource *)st, 0, D3D11_MAP_READ, 0, &m))) {
-        ID3D11Texture2D_Release(st);
+    vkr_readback_image(&rb, s->tex, 0, 0, 0, 0, width, height);
+    data = vkr_readback_map(&rb, 0);
+    if (!data) {
+        vkr_readback_free(&rb);
         return;
     }
 #ifdef H2_BUGCAPTURE
     if (s_rtdump_dir[0]) {                       /* bug capture: a JPEG at most 1280 across, in its folder */
-        uint8_t *bgra = (uint8_t *)malloc((size_t)td.Width * td.Height * 4);
+        uint8_t *bgra = (uint8_t *)malloc((size_t)width * height * 4);
         if (bgra) {
-            for (y = 0; y < td.Height; y++) {
-                const uint8_t *src = (const uint8_t *)m.pData + (size_t)y * m.RowPitch;
-                uint8_t *dst = bgra + (size_t)y * td.Width * 4;
-                for (x = 0; x < td.Width; x++) {
-                    if (td.Format == DXGI_FORMAT_B8G8R8A8_UNORM) {
+            for (y = 0; y < height; y++) {
+                const uint8_t *src = data + (size_t)y * rb.pitch;
+                uint8_t *dst = bgra + (size_t)y * width * 4;
+                for (x = 0; x < width; x++) {
+                    if (format == VK_FORMAT_B8G8R8A8_UNORM) {
                         dst[x * 4] = src[x * 4]; dst[x * 4 + 1] = src[x * 4 + 1]; dst[x * 4 + 2] = src[x * 4 + 2];
                     } else {
                         uint16_t v = (uint16_t)(src[x * 2] | src[x * 2 + 1] << 8);
@@ -514,12 +479,11 @@ static void rtdump_surface(Surf *s, const char *why)
             }
             snprintf(path, sizeof path, "%s\\g%u_%02u_%08X_%ux%u_%s.jpg", s_rtdump_dir, s_gen, n++, s->va,
                      s->w, s->h, why);
-            if (h2cap_write_jpg(path, bgra, td.Width, td.Height, td.Width * 4, 1280))
+            if (h2cap_write_jpg(path, bgra, width, height, width * 4, 1280))
                 fprintf(stderr, "[RTLOG] g%u dump %s\n", s_gen, path);
             free(bgra);
         }
-        ID3D11DeviceContext_Unmap(s_ctx, (ID3D11Resource *)st, 0);
-        ID3D11Texture2D_Release(st);
+        vkr_readback_free(&rb);
         return;
     }
 #endif
@@ -530,21 +494,21 @@ static void rtdump_surface(Surf *s, const char *why)
     if (f) {
         uint8_t h[54] = { 'B', 'M' };
         uint8_t *line;
-        row = (td.Width * 3 + 3) & ~3u;
+        row = (width * 3 + 3) & ~3u;
 #define PUT32(o, v) do { uint32_t _v = (uint32_t)(v); h[o] = (uint8_t)_v; h[o + 1] = (uint8_t)(_v >> 8); \
         h[o + 2] = (uint8_t)(_v >> 16); h[o + 3] = (uint8_t)(_v >> 24); } while (0)
-        PUT32(2, 54 + row * td.Height); PUT32(10, 54); PUT32(14, 40); PUT32(18, td.Width);
-        PUT32(22, td.Height); h[26] = 1; h[28] = 24; PUT32(34, row * td.Height);
+        PUT32(2, 54 + row * height); PUT32(10, 54); PUT32(14, 40); PUT32(18, width);
+        PUT32(22, height); h[26] = 1; h[28] = 24; PUT32(34, row * height);
 #undef PUT32
         fwrite(h, 1, 54, f);
         int dump_alpha = getenv("RECOMP_RTLOG_ALPHA") != NULL;   /* test: write the alpha channel as grey */
         line = (uint8_t *)calloc(1, row);
-        for (y = td.Height; line && y-- > 0;) {
-            const uint8_t *src = (const uint8_t *)m.pData + (size_t)y * m.RowPitch;
-            for (x = 0; x < td.Width; x++) {
-                if (td.Format == DXGI_FORMAT_B8G8R8A8_UNORM && dump_alpha) {
+        for (y = height; line && y-- > 0;) {
+            const uint8_t *src = data + (size_t)y * rb.pitch;
+            for (x = 0; x < width; x++) {
+                if (format == VK_FORMAT_B8G8R8A8_UNORM && dump_alpha) {
                     line[x * 3] = line[x * 3 + 1] = line[x * 3 + 2] = src[x * 4 + 3];   /* test: alpha as grey */
-                } else if (td.Format == DXGI_FORMAT_B8G8R8A8_UNORM) {
+                } else if (format == VK_FORMAT_B8G8R8A8_UNORM) {
                     line[x * 3] = src[x * 4]; line[x * 3 + 1] = src[x * 4 + 1]; line[x * 3 + 2] = src[x * 4 + 2];
                 } else {
                     uint16_t v = (uint16_t)(src[x * 2] | src[x * 2 + 1] << 8);
@@ -558,8 +522,7 @@ static void rtdump_surface(Surf *s, const char *why)
         fclose(f);
         fprintf(stderr, "[RTLOG] g%u dump %s\n", s_gen, path);
     }
-    ID3D11DeviceContext_Unmap(s_ctx, (ID3D11Resource *)st, 0);
-    ID3D11Texture2D_Release(st);
+    vkr_readback_free(&rb);
 }
 
 static void bind_targets(Surf *s, Depth *d)
@@ -571,27 +534,23 @@ static void bind_targets(Surf *s, Depth *d)
                 " depth %08X %ux%u\n", s_gen,
                 s->va, s->w, s->h, s->pw, s->ph, s->aa_sx, s->aa_sy, s->pitch, s->bpp, s->gpu_dirty,
                 s->alias_uncertain, d ? d->va : 0, d ? d->w : 0, d ? d->h : 0);
-    D3D11_VIEWPORT vp;
-    VkImageView none[4] = { NULL, NULL, NULL, NULL };
+    unsigned i;
 
     /* A surface about to be drawn into must not stay bound as a texture. */
-    ID3D11DeviceContext_PSSetShaderResources(s_ctx, 0, 4, none);
+    for (i = 0; i < 4; i++)
+        rs_srv(VKD_STAGE_PS, i, VK_NULL_HANDLE);
     s_fragment.srv_valid = 0;
     if (s->msaa_rtv && (!d || (d->msaa_dsv && d->msaa_count == s->msaa_count))) {
-        ID3D11DeviceContext_OMSetRenderTargets(s_ctx, 1, &s->msaa_rtv,
-                                               d ? d->msaa_dsv : NULL);
+        rs_targets(s->msaa_tex, s->msaa_rtv, d ? d->msaa_tex : NULL, d ? d->msaa_dsv : VK_NULL_HANDLE);
         s->msaa_dirty = 1;
         if (d)
             d->msaa_dirty = 1;
     } else {
         if (s->msaa_dirty)
             surf_resolve_raw(s);
-        ID3D11DeviceContext_OMSetRenderTargets(s_ctx, 1, &s->rtv, d ? d->dsv : NULL);
+        rs_targets(s->tex, s->rtv, d ? d->tex : NULL, d ? d->dsv : VK_NULL_HANDLE);
     }
-    vp.TopLeftX = 0; vp.TopLeftY = 0;
-    vp.Width = (float)s->pw; vp.Height = (float)s->ph;
-    vp.MinDepth = 0.0f; vp.MaxDepth = 1.0f;
-    ID3D11DeviceContext_RSSetViewports(s_ctx, 1, &vp);
+    rs_viewport(0.0f, 0.0f, (float)s->pw, (float)s->ph, 0.0f, 1.0f);
     s_cur = s;
     s_cur_depth = d;
 }
@@ -605,29 +564,37 @@ static LONG scale_edge(uint32_t value, uint32_t logical, uint32_t physical)
  * into the lower or right part of the frame. */
 static void apply_scissor(const Nv2aSurface *s)
 {
-    D3D11_RECT r;
+    VkRect2D r;
     uint32_t left = s->clip_x < s_cur->w ? s->clip_x : s_cur->w;
     uint32_t top = s->clip_y < s_cur->h ? s->clip_y : s_cur->h;
     uint32_t right = s->clip_x + s->width < s_cur->w ? s->clip_x + s->width : s_cur->w;
     uint32_t bottom = s->clip_y + s->height < s_cur->h ? s->clip_y + s->height : s_cur->h;
-    r.left = scale_edge(left, s_cur->w, s_cur->pw);
-    r.top = scale_edge(top, s_cur->h, s_cur->ph);
-    r.right = scale_edge(right, s_cur->w, s_cur->pw);
-    r.bottom = scale_edge(bottom, s_cur->h, s_cur->ph);
+    LONG l = scale_edge(left, s_cur->w, s_cur->pw);
+    LONG t = scale_edge(top, s_cur->h, s_cur->ph);
+    LONG rr = scale_edge(right, s_cur->w, s_cur->pw);
+    LONG b = scale_edge(bottom, s_cur->h, s_cur->ph);
+    memset(&r, 0, sizeof r);
+    r.offset.x = (int32_t)l;
+    r.offset.y = (int32_t)t;
+    r.extent.width = rr > l ? (uint32_t)(rr - l) : 0;
+    r.extent.height = b > t ? (uint32_t)(b - t) : 0;
     if (rtlog_on())
         fprintf(stderr, "[RTLOG] g%u clip %08X %u,%u %ux%u of %ux%u\n", s_gen, s_cur->va, s->clip_x, s->clip_y,
                 s->width, s->height, s_cur->w, s_cur->h);
     if (bind_cache_on() && s_fragment.valid && s_fragment.scissor_valid &&
         !memcmp(&s_fragment.scissor, &r, sizeof r))
         return;
-    ID3D11DeviceContext_RSSetScissorRects(s_ctx, 1, &r);
+    rs_scissor((int32_t)l, (int32_t)t, (int32_t)rr, (int32_t)b);
     s_fragment.scissor = r;
     s_fragment.scissor_valid = 1;
 }
 
-static void surface_clear_rect(const Nv2aSurface *s, const Surf *surf, D3D11_RECT *rect)
+/* The clear's rectangle in physical pixels. Vulkan: offset + extent (D3D: left/top/right/bottom);
+ * an empty or inverted rectangle has a zero extent. */
+static void surface_clear_rect(const Nv2aSurface *s, const Surf *surf, VkRect2D *rect)
 {
     uint32_t bounds[4];
+    LONG left, top, right, bottom;
     if (nv2a_backend_clear_rect(bounds)) {
         uint32_t sx = s->aa_sx > 1 ? 2 : 1, sy = s->aa_sy > 1 ? 2 : 1;
         uint32_t x0 = bounds[0] * sx, y0 = bounds[1] * sy;
@@ -636,15 +603,19 @@ static void surface_clear_rect(const Nv2aSurface *s, const Surf *surf, D3D11_REC
         y0 = y0 < surf->h ? y0 : surf->h;
         x1 = x1 < surf->w ? x1 : surf->w;
         y1 = y1 < surf->h ? y1 : surf->h;
-        rect->left = scale_edge(x0, surf->w, surf->pw);
-        rect->top = scale_edge(y0, surf->h, surf->ph);
-        rect->right = scale_edge(x1, surf->w, surf->pw);
-        rect->bottom = scale_edge(y1, surf->h, surf->ph);
+        left = scale_edge(x0, surf->w, surf->pw);
+        top = scale_edge(y0, surf->h, surf->ph);
+        right = scale_edge(x1, surf->w, surf->pw);
+        bottom = scale_edge(y1, surf->h, surf->ph);
     } else {
-        rect->left = rect->top = 0;
-        rect->right = (LONG)surf->pw;
-        rect->bottom = (LONG)surf->ph;
+        left = top = 0;
+        right = (LONG)surf->pw;
+        bottom = (LONG)surf->ph;
     }
+    rect->offset.x = (int32_t)left;
+    rect->offset.y = (int32_t)top;
+    rect->extent.width = right > left ? (uint32_t)(right - left) : 0;
+    rect->extent.height = bottom > top ? (uint32_t)(bottom - top) : 0;
 }
 
 static void pump_live_settings(void);
@@ -669,10 +640,10 @@ static int begin(const Nv2aSurface *s, const Nv2aRenderState *rs, uint32_t clear
         (!depth_views_enabled() || !clear_flags || (clear_flags & 3)))
         return 0;
     if (d && !sync_depth_guest(d)) {
-        D3D11_RECT rect;
+        VkRect2D rect;
         surface_clear_rect(s, surf, &rect);
-        if ((clear_flags & 3) != 3 || rect.left != 0 || rect.top != 0 ||
-            (uint32_t)rect.right != d->w || (uint32_t)rect.bottom != d->h ||
+        if ((clear_flags & 3) != 3 || rect.offset.x != 0 || rect.offset.y != 0 ||
+            rect.extent.width != d->w || rect.extent.height != d->h ||
             !rebaseline_depth(d))
             return 0;
     }
@@ -687,31 +658,14 @@ static int begin(const Nv2aSurface *s, const Nv2aRenderState *rs, uint32_t clear
 
 static int ensure_guest_texture(Surf *s)
 {
-    D3D11_TEXTURE2D_DESC td;
-    HRESULT hr;
-
     if (s->guest_tex && s->guest_srv)
         return 1;
-    memset(&td, 0, sizeof td);
-    td.Width = s->w;
-    td.Height = s->h;
-    td.MipLevels = 1;
-    td.ArraySize = 1;
-    td.Format = surf_format(s->bpp);
-    td.SampleDesc.Count = 1;
-    td.Usage = D3D11_USAGE_DEFAULT;
-    td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-    hr = ID3D11Device_CreateTexture2D(s_dev, &td, NULL, &s->guest_tex);
-    if (SUCCEEDED(hr))
-        hr = ID3D11Device_CreateShaderResourceView(s_dev, (ID3D11Resource *)s->guest_tex,
-                                                   NULL, &s->guest_srv);
-    if (FAILED(hr)) {
-        gpu_d3d11_check_device(s_dev, hr, "creating guest color upload texture");
-        fprintf(stderr, "[GPU-D3D11] guest color upload texture for %08X failed 0x%08lX\n",
-                s->va, (unsigned long)hr);
-        if (s->guest_srv) ID3D11ShaderResourceView_Release(s->guest_srv);
-        if (s->guest_tex) ID3D11Texture2D_Release(s->guest_tex);
-        s->guest_srv = NULL;
+    s->guest_tex = vkr_image_create(s->w, s->h, 1, 1, surf_format(s->bpp), VKR_IMG_SAMPLED, 1);
+    s->guest_srv = s->guest_tex ? s->guest_tex->view : VK_NULL_HANDLE;
+    if (!s->guest_tex || !s->guest_srv) {
+        fprintf(stderr, "[GPU-VK] guest color upload texture for %08X failed\n", s->va);
+        if (s->guest_tex) vkr_image_release(s->guest_tex);
+        s->guest_srv = VK_NULL_HANDLE;
         s->guest_tex = NULL;
         return 0;
     }
@@ -729,30 +683,28 @@ static int upload_guest_surface(Surf *s)
     if (rtlog_on())
         fprintf(stderr, "[RTLOG] g%u guest upload %08X %ux%u\n", s_gen, s->va, s->w, s->h);
     if (s->pw == s->w && s->ph == s->h) {
-        ID3D11DeviceContext_UpdateSubresource(s_ctx, (ID3D11Resource *)s->tex, 0, NULL,
-                                             s_surface_probe, s->pitch, 0);
+        vkr_image_upload(s->tex, 0, 0, 0, 0, s->w, s->h, s_surface_probe, s->pitch);
         return 1;
     }
     if (!ensure_guest_texture(s))
         return 0;
-    ID3D11DeviceContext_UpdateSubresource(s_ctx, (ID3D11Resource *)s->guest_tex, 0, NULL,
-                                         s_surface_probe, s->pitch, 0);
+    vkr_image_upload(s->guest_tex, 0, 0, 0, 0, s->w, s->h, s_surface_probe, s->pitch);
     counting = query_suspend_clear();
-    ok = d3d_scale_blit(s->guest_srv, s->w, s->h, s->rtv, s->pw, s->ph,
+    ok = d3d_scale_blit(s->guest_srv, s->w, s->h, s->tex, s->pw, s->ph,
                         GPU_SCALE_BLIT_BILINEAR);
     if (!ok) {
         fprintf(stderr, "[GPU-D3D11] guest color upload for %08X failed\n", s->va);
         if (restore)
             bind_targets(restore, restore_depth);
         else
-            ID3D11DeviceContext_OMSetRenderTargets(s_ctx, 0, NULL, NULL);
+            rs_targets(NULL, VK_NULL_HANDLE, NULL, VK_NULL_HANDLE);
         query_resume_clear(counting);
         return 0;
     }
     if (restore)
         bind_targets(restore, restore_depth);
     else
-        ID3D11DeviceContext_OMSetRenderTargets(s_ctx, 0, NULL, NULL);
+        rs_targets(NULL, VK_NULL_HANDLE, NULL, VK_NULL_HANDLE);
     query_resume_clear(counting);
     return 1;
 }
@@ -1537,8 +1489,7 @@ static int park_enabled(void)
 
 static void park_drop(int i)
 {
-    ID3D11ShaderResourceView_Release(s_park[i].srv);
-    ID3D11Texture2D_Release(s_park[i].tex);
+    vkr_image_release(s_park[i].tex);   /* its view goes with it */
     s_park_bytes -= s_park[i].bytes;
     s_park[i] = s_park[--s_npark];
 }
@@ -1601,25 +1552,23 @@ static void release_tex(Tex *e)
         park_put(e->content_key, e->orig_tex ? e->orig_tex : e->tex,
                  e->orig_tex ? e->orig_srv : e->srv, e->content_bytes)) {
         if (e->orig_tex) {              /* the copy goes; the game's texture is parked */
-            if (e->srv) ID3D11ShaderResourceView_Release(e->srv);
-            if (e->tex) ID3D11Texture2D_Release(e->tex);
+            if (e->tex) vkr_image_release(e->tex);
         }
-        e->orig_srv = NULL;
+        e->orig_srv = VK_NULL_HANDLE;
         e->orig_tex = NULL;
-        e->srv = NULL;
+        e->srv = VK_NULL_HANDLE;
         e->tex = NULL;
         e->content_key = 0;
         release_tex_snapshot(e);
         return;
     }
-    if (e->srv) ID3D11ShaderResourceView_Release(e->srv);
-    if (e->tex) ID3D11Texture2D_Release(e->tex);
-    if (e->orig_srv) ID3D11ShaderResourceView_Release(e->orig_srv);
-    if (e->orig_tex) ID3D11Texture2D_Release(e->orig_tex);
-    e->orig_srv = NULL;
+    /* views die with their images */
+    if (e->tex) vkr_image_release(e->tex);
+    if (e->orig_tex) vkr_image_release(e->orig_tex);
+    e->orig_srv = VK_NULL_HANDLE;
     e->orig_tex = NULL;
     release_tex_snapshot(e);
-    e->srv = NULL;
+    e->srv = VK_NULL_HANDLE;
     e->tex = NULL;
 }
 
@@ -1801,64 +1750,56 @@ static TextureUploadResult upload(Tex *e, const Nv2aTexture *t, int cube,
                                   const uint8_t *source, const uint8_t *palette,
                                   unsigned palette_entries, const char **path)
 {
-    D3D11_TEXTURE2D_DESC td;
-    D3D11_SUBRESOURCE_DATA init[GPU_TEXTURE_MAX_FACES * GPU_TEXTURE_MAX_LEVELS];
-    D3D11_SHADER_RESOURCE_VIEW_DESC sv;
+    /* each subresource's data and row pitch (NULL: not uploaded), as D3D's initial data */
+    struct { const void *data; uint32_t pitch; } init[GPU_TEXTURE_MAX_FACES * GPU_TEXTURE_MAX_LEVELS];
+    VkFormat format = VK_FORMAT_UNDEFINED;
+    uint32_t flags = VKR_IMG_SAMPLED | (cube ? VKR_IMG_CUBE : 0);
+    int bc = 0;
     int dxt = (int)d3d8_format_dxt_block_bytes(t->color);
     unsigned face, level;
-    HRESULT hr;
     int decoded_gpu = 0, attempted_gpu = 0;
 
-    memset(&td, 0, sizeof td);
-    td.Width = t->width;
-    td.Height = t->height;
-    td.MipLevels = layout->levels;
-    td.ArraySize = layout->faces;
-    td.SampleDesc.Count = 1;
-    td.Usage = D3D11_USAGE_DEFAULT;
-    td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-    td.MiscFlags = cube ? D3D11_RESOURCE_MISC_TEXTURECUBE : 0;
     memset(init, 0, sizeof init);
     if (dxt && !t->pitch && (t->width & 3) == 0 && (t->height & 3) == 0) {
-        td.Format = t->color == 0x0C ? DXGI_FORMAT_BC1_UNORM
-                  : t->color == 0x0E ? DXGI_FORMAT_BC2_UNORM : DXGI_FORMAT_BC3_UNORM;
+        /* BC1 with its 1-bit alpha (DXGI BC1_UNORM); vk_core decodes on upload where BC cannot be sampled */
+        format = t->color == 0x0C ? VK_FORMAT_BC1_RGBA_UNORM_BLOCK
+               : t->color == 0x0E ? VK_FORMAT_BC2_UNORM_BLOCK : VK_FORMAT_BC3_UNORM_BLOCK;
+        bc = 1;
         for (face = 0; face < layout->faces; ++face)
             for (level = 0; level < layout->levels; ++level) {
                 const GpuTextureSubresource *sub = &layout->subresource[face][level];
                 unsigned index = level + face * layout->levels;
-                init[index].pSysMem = source + sub->offset;
-                init[index].SysMemPitch = (UINT)sub->row_pitch;
+                init[index].data = source + sub->offset;
+                init[index].pitch = (uint32_t)sub->row_pitch;
             }
         *path = "BC";
         s_st.tex_bc++;
     } else if (t->color == 0x12 && t->pitch >= t->width * 4) {
-        td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        format = VK_FORMAT_B8G8R8A8_UNORM;
         for (face = 0; face < layout->faces; ++face) {
             const GpuTextureSubresource *sub = &layout->subresource[face][0];
             unsigned index = face * layout->levels;
-            init[index].pSysMem = source + sub->offset;
-            init[index].SysMemPitch = (UINT)sub->row_pitch;
+            init[index].data = source + sub->offset;
+            init[index].pitch = (uint32_t)sub->row_pitch;
         }
         *path = "direct";
         s_st.tex_direct++;
     } else {
         if (s_tex_gpu && gpu_texture_decode_supported(t)) {
             attempted_gpu = 1;
-            decoded_gpu = gpu_texture_decode(&s_texture_decoder, s_dev, s_ctx, t, layout,
+            decoded_gpu = vkr_texture_decode(&s_texture_decoder, t, layout,
                                               source, layout->span, palette, palette_entries,
                                               &e->tex);
-            if (!decoded_gpu) {
-                gpu_d3d11_check_device(s_dev, S_OK, "texture compute decoding");
+            if (!decoded_gpu)
                 fprintf(stderr, "[GPU-D3D11] falling back to CPU texture decoding\n");
-            }
         }
         if (decoded_gpu) {
-            td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            format = VK_FORMAT_R8G8B8A8_UNORM;
             *path = "GPU";
             s_st.tex_gpu++;
         } else {
             size_t total_texels = 0, used_texels = 0;
-            td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            format = VK_FORMAT_B8G8R8A8_UNORM;
             for (face = 0; face < layout->faces; ++face)
                 for (level = 0; level < layout->levels; ++level) {
                     const GpuTextureSubresource *sub = &layout->subresource[face][level];
@@ -1900,8 +1841,8 @@ static TextureUploadResult upload(Tex *e, const Nv2aTexture *t, int cube,
                             return attempted_gpu ? TEX_UPLOAD_FAILED : TEX_UPLOAD_UNSUPPORTED;
                         }
                     }
-                    init[index].pSysMem = s_decode + used_texels;
-                    init[index].SysMemPitch = sub->width * 4;
+                    init[index].data = s_decode + used_texels;
+                    init[index].pitch = sub->width * 4;
                     used_texels += texels;
                 }
             *path = "CPU";
@@ -1909,26 +1850,27 @@ static TextureUploadResult upload(Tex *e, const Nv2aTexture *t, int cube,
         }
     }
     if (!decoded_gpu) {
-        hr = ID3D11Device_CreateTexture2D(s_dev, &td, init, &e->tex);
-        if (FAILED(hr)) {
-            gpu_d3d11_check_device(s_dev, hr, "texture upload");
-            fprintf(stderr, "[GPU-D3D11] texture upload failed 0x%08lX\n", (unsigned long)hr);
+        e->tex = bc ? vkr_image_create_bc(t->width, t->height, layout->levels, layout->faces, format, flags)
+                    : vkr_image_create(t->width, t->height, layout->levels, layout->faces, format, flags, 1);
+        if (!e->tex) {
+            fprintf(stderr, "[GPU-VK] texture upload failed (%ux%u format %d)\n", t->width, t->height,
+                    (int)format);
             return TEX_UPLOAD_FAILED;
         }
+        for (face = 0; face < layout->faces; ++face)
+            for (level = 0; level < layout->levels; ++level) {
+                const GpuTextureSubresource *sub = &layout->subresource[face][level];
+                unsigned index = level + face * layout->levels;
+                if (init[index].data)
+                    vkr_image_upload(e->tex, level, face, 0, 0, sub->width, sub->height,
+                                     init[index].data, init[index].pitch);
+            }
     }
-    memset(&sv, 0, sizeof sv);
-    sv.Format = td.Format;
-    if (cube) {
-        sv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURECUBE;
-        sv.TextureCube.MipLevels = layout->levels;
-    } else {
-        sv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-        sv.Texture2D.MipLevels = layout->levels;
-    }
-    hr = ID3D11Device_CreateShaderResourceView(s_dev, (ID3D11Resource *)e->tex, &sv, &e->srv);
-    if (FAILED(hr)) {
-        gpu_d3d11_check_device(s_dev, hr, "texture view creation");
-        fprintf(stderr, "[GPU-D3D11] texture view creation failed 0x%08lX\n", (unsigned long)hr);
+    /* D3D made a cube or 2D view of every level; vk_core's sampled view is that (a cube for
+     * VKR_IMG_CUBE images: vkr_texture_decode must create cube maps with VKR_IMG_CUBE) */
+    e->srv = e->tex->view;
+    if (!e->srv) {
+        fprintf(stderr, "[GPU-VK] texture view creation failed\n");
         release_tex(e);
         return TEX_UPLOAD_FAILED;
     }
@@ -1940,31 +1882,22 @@ static int s_texture_hard_reject;
 
 static VkImageView snapshot_bound_surface(Surf *s)
 {
-    D3D11_TEXTURE2D_DESC desc;
-    HRESULT hr;
     if (!s->sample_copy) {
-        ID3D11Texture2D_GetDesc(s->tex, &desc);
-        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-        desc.CPUAccessFlags = 0;
-        desc.MiscFlags = 0;
-        desc.Usage = D3D11_USAGE_DEFAULT;
-        hr = ID3D11Device_CreateTexture2D(s_dev, &desc, NULL, &s->sample_copy);
-        if (SUCCEEDED(hr))
-            hr = ID3D11Device_CreateShaderResourceView(s_dev,
-                    (ID3D11Resource *)s->sample_copy, NULL, &s->sample_copy_srv);
-        if (FAILED(hr)) {
-            gpu_d3d11_check_device(s_dev, hr, "creating color alias snapshot");
-            fprintf(stderr, "[GPU-D3D11] color alias snapshot creation failed 0x%08lX\n",
-                    (unsigned long)hr);
-            if (s->sample_copy) ID3D11Texture2D_Release(s->sample_copy);
+        /* the surface's own size, levels and format, sampled only */
+        s->sample_copy = vkr_image_create(s->tex->w, s->tex->h, s->tex->levels, s->tex->layers,
+                                          s->tex->format, VKR_IMG_SAMPLED, s->tex->samples);
+        s->sample_copy_srv = s->sample_copy ? s->sample_copy->view : VK_NULL_HANDLE;
+        if (!s->sample_copy || !s->sample_copy_srv) {
+            fprintf(stderr, "[GPU-VK] color alias snapshot creation failed\n");
+            if (s->sample_copy) vkr_image_release(s->sample_copy);
             s->sample_copy = NULL;
-            return NULL;
+            s->sample_copy_srv = VK_NULL_HANDLE;
+            return VK_NULL_HANDLE;
         }
     }
     surf_resolve_raw(s);
-    ID3D11DeviceContext_OMSetRenderTargets(s_ctx, 0, NULL, NULL);
-    ID3D11DeviceContext_CopyResource(s_ctx, (ID3D11Resource *)s->sample_copy,
-                                    (ID3D11Resource *)s->tex);
+    rs_targets(NULL, VK_NULL_HANDLE, NULL, VK_NULL_HANDLE);
+    vkr_image_copy(s->sample_copy, 0, 0, 0, 0, s->tex, 0, 0, 0, 0, s->tex->w, s->tex->h);
     restore_targets();
     return s->sample_copy_srv;
 }
@@ -2304,10 +2237,8 @@ static int sharp_text_build(const uint8_t *src, uint32_t pitch, VkrImage **otex,
     const float steep = 4.5f;                   /* edge width about a quarter of a source texel */
     float *a, *r, *g, *b;
     uint8_t *out;
-    D3D11_TEXTURE2D_DESC td;
-    D3D11_SHADER_RESOURCE_VIEW_DESC sd;
     VkrImage *tex = NULL;
-    VkImageView srv = NULL;
+    VkImageView srv = VK_NULL_HANDLE;
     int x, y, i, j;
     if (pitch < N * 2)
         return 0;
@@ -2364,30 +2295,20 @@ static int sharp_text_build(const uint8_t *src, uint32_t pitch, VkrImage **otex,
         }
     }
     free(a);
-    memset(&td, 0, sizeof td);
-    td.Width = td.Height = M;
-    td.MipLevels = 0;
-    td.ArraySize = 1;
-    td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-    td.SampleDesc.Count = 1;
-    td.Usage = D3D11_USAGE_DEFAULT;
-    td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
-    td.MiscFlags = D3D11_RESOURCE_MISC_GENERATE_MIPS;
-    if (FAILED(ID3D11Device_CreateTexture2D(s_dev, &td, NULL, &tex))) {
+    /* the full mip chain (1024 down to 1: 11 levels), generated from level 0 */
+    tex = vkr_image_create(M, M, 11, 1, VK_FORMAT_R8G8B8A8_UNORM, VKR_IMG_SAMPLED | VKR_IMG_COLOR, 1);
+    if (!tex) {
         free(out);
         return 0;
     }
-    ID3D11DeviceContext_UpdateSubresource(s_ctx, (ID3D11Resource *)tex, 0, NULL, out, M * 4, 0);
+    vkr_image_upload(tex, 0, 0, 0, 0, M, M, out, M * 4);
     free(out);
-    memset(&sd, 0, sizeof sd);
-    sd.Format = td.Format;
-    sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-    sd.Texture2D.MipLevels = (UINT)-1;
-    if (FAILED(ID3D11Device_CreateShaderResourceView(s_dev, (ID3D11Resource *)tex, &sd, &srv))) {
-        ID3D11Texture2D_Release(tex);
+    srv = tex->view;
+    if (!srv) {
+        vkr_image_release(tex);
         return 0;
     }
-    ID3D11DeviceContext_GenerateMips(s_ctx, srv);
+    vkr_image_gen_mips(tex);
     {
         static unsigned builds;
         if (++builds <= 3 || builds % 100 == 0)
@@ -2415,18 +2336,17 @@ static int sharp_text_build(const uint8_t *src, uint32_t pitch, VkrImage **otex,
  * Mips are regenerated after each update (1x and 2x sample the smaller levels). */
 static VkrImage *s_gc_tex;
 static VkImageView s_gc_srv;
-static ID3D11Device *s_gc_dev;
+static VkDevice s_gc_dev;
 static uint8_t *s_gc_rgba;                      /* 1024x1024 RGBA, what s_gc_tex holds */
 static uint16_t s_gc_prev[256 * 256];           /* the cache as last drawn */
 static int s_gc_have;
 
 static void glyph_cache_reset(void)
 {
-    if (s_gc_srv) ID3D11ShaderResourceView_Release(s_gc_srv);
-    if (s_gc_tex) ID3D11Texture2D_Release(s_gc_tex);
-    s_gc_srv = NULL;
+    if (s_gc_tex) vkr_image_release(s_gc_tex);     /* its view goes with it */
+    s_gc_srv = VK_NULL_HANDLE;
     s_gc_tex = NULL;
-    s_gc_dev = NULL;
+    s_gc_dev = VK_NULL_HANDLE;
     s_gc_have = 0;
 }
 
@@ -2513,24 +2433,12 @@ static int glyph_cache_build(const uint8_t *src, uint32_t pitch, VkrImage **otex
     if (!s_gc_rgba && !(s_gc_rgba = (uint8_t *)calloc((size_t)M * M, 4)))
         return 0;
     if (!s_gc_tex) {
-        D3D11_TEXTURE2D_DESC td;
-        D3D11_SHADER_RESOURCE_VIEW_DESC sd;
-        memset(&td, 0, sizeof td);
-        td.Width = td.Height = M;
-        td.MipLevels = 0;
-        td.ArraySize = 1;
-        td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-        td.SampleDesc.Count = 1;
-        td.Usage = D3D11_USAGE_DEFAULT;
-        td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
-        td.MiscFlags = D3D11_RESOURCE_MISC_GENERATE_MIPS;
-        if (FAILED(ID3D11Device_CreateTexture2D(s_dev, &td, NULL, &s_gc_tex)))
+        /* 1024x1024 with the full mip chain (11 levels) */
+        s_gc_tex = vkr_image_create(M, M, 11, 1, VK_FORMAT_R8G8B8A8_UNORM, VKR_IMG_SAMPLED | VKR_IMG_COLOR, 1);
+        if (!s_gc_tex)
             return 0;
-        memset(&sd, 0, sizeof sd);
-        sd.Format = td.Format;
-        sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-        sd.Texture2D.MipLevels = (UINT)-1;
-        if (FAILED(ID3D11Device_CreateShaderResourceView(s_dev, (ID3D11Resource *)s_gc_tex, &sd, &s_gc_srv))) {
+        s_gc_srv = s_gc_tex->view;
+        if (!s_gc_srv) {
             glyph_cache_reset();
             return 0;
         }
@@ -2563,14 +2471,11 @@ static int glyph_cache_build(const uint8_t *src, uint32_t pitch, VkrImage **otex
         }
     }
     if (x1 > x0 && y1 > y0) {
-        D3D11_BOX box;
+        uint32_t bx = (uint32_t)(x0 * S), by = (uint32_t)(y0 * S);
+        uint32_t bw = (uint32_t)((x1 - x0) * S), bh = (uint32_t)((y1 - y0) * S);
         glyph_cache_draw(cur, x0, y0, x1, y1);
-        box.left = (UINT)(x0 * S); box.right = (UINT)(x1 * S);
-        box.top = (UINT)(y0 * S); box.bottom = (UINT)(y1 * S);
-        box.front = 0; box.back = 1;
-        ID3D11DeviceContext_UpdateSubresource(s_ctx, (ID3D11Resource *)s_gc_tex, 0, &box,
-                                              s_gc_rgba + ((size_t)box.top * M + box.left) * 4, M * 4, 0);
-        ID3D11DeviceContext_GenerateMips(s_ctx, s_gc_srv);
+        vkr_image_upload(s_gc_tex, 0, 0, bx, by, bw, bh, s_gc_rgba + ((size_t)by * M + bx) * 4, M * 4);
+        vkr_image_gen_mips(s_gc_tex);
         memcpy(s_gc_prev, cur, sizeof cur);
         s_gc_have = 1;
         {
@@ -2580,8 +2485,7 @@ static int glyph_cache_build(const uint8_t *src, uint32_t pitch, VkrImage **otex
                         x1 - x0, y1 - y0, builds);
         }
     }
-    ID3D11Texture2D_AddRef(s_gc_tex);
-    ID3D11ShaderResourceView_AddRef(s_gc_srv);
+    vkr_image_ref(s_gc_tex);                /* the caller's reference (release_tex drops it) */
     *otex = s_gc_tex;
     *osrv = s_gc_srv;
     *olevels = 11;
@@ -2604,12 +2508,13 @@ static void tex_pack_retry(Tex *e)
         e->pack_pending = 0;
         return;
     }
-    found = texpack_lookup(s_dev, e->pack_hash, e->w, e->h, e->cube, &ptex, &psrv, &plevels, &pextra);
+    found = vkr_texpack_lookup(e->pack_hash, e->w, e->h, e->cube, &ptex, &plevels, &pextra);
     if (found == 2)
         return;
     e->pack_pending = 0;
-    if (found != 1)
+    if (found != 1 || !ptex)
         return;
+    psrv = ptex->view;
     e->orig_tex = e->tex;
     e->orig_srv = e->srv;
     e->orig_levels = e->uploaded_levels ? e->uploaded_levels : 1;

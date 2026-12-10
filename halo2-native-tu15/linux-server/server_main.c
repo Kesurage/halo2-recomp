@@ -277,6 +277,12 @@ static void server_ini_ensure(const char *root)
         WritePrivateProfileStringA("server", "enabled", "1", p);
 }
 
+#ifdef H2_APP
+/* The Android app (android/app_android.c): the game itself, not the server -- menus, campaign, split screen,
+ * System Link as a player -- with the window, controllers and sound. app_android.c runs this on the game thread. */
+int h2_game_main(int argc, char **argv);
+#define main h2_game_main
+#endif
 int main(int argc, char **argv)
 {
     char root[4096], *sl;
@@ -306,6 +312,7 @@ int main(int argc, char **argv)
     }
     argc = o;
     argv[argc] = NULL;
+#ifndef H2_APP
     if (argc >= 2 && !strcmp(argv[1], "console"))
         return h2_server_console_client(argc - 2, argv + 2);
     if (argc >= 2 && (!strcmp(argv[1], "-h") || !strcmp(argv[1], "--help"))) {
@@ -338,6 +345,11 @@ int main(int argc, char **argv)
         return 1;
     }
     h2_server_linux_prep();         /* server.log, the server's name, its profiles (h2_server_ui.inc) */
+#else
+    (void)setup_only;
+    if (h2_disc_setup(root, 0)) return 1;
+    h2_diag_start_log();
+#endif
 
     /* main.c's defaults, plus the server's: the NIC on, nothing on screen, no sound, no host controllers */
     set_default("RECOMP_VBLANK", "paced");
@@ -350,7 +362,7 @@ int main(int argc, char **argv)
     set_default("RECOMP_TITLE_KEVENTS", "1");
     set_default("RECOMP_DISPATCH_GATE", "1");
     set_default("RECOMP_USB", "1");
-    set_default("RECOMP_USB_PADS", "4");     /* the bots' pads */
+    set_default("RECOMP_USB_PADS", "4");     /* the bots' pads; the app: four controller ports */
     set_default("RECOMP_HEAP_RECLAIM", "1");
     set_default("RECOMP_CONTIG_AVOID_IMAGE", "1");
     set_default("RECOMP_NET", "1");
@@ -364,16 +376,22 @@ int main(int argc, char **argv)
     set_default("RECOMP_LAUNCH_DIR", h2_data_name());
     setenv("RECOMP_XBLC_MIC", "0", 1);
     unsetenv("RECOMP_FB_WINDOW");
+#ifdef H2_APP
+    set_default("RECOMP_AUDIO_BUF_COUNT", "8");  /* main.c's: the device ran dry with 4 */
+#else
     set_default("SDL_AUDIODRIVER", "dummy");
     set_default("SDL_VIDEODRIVER", "dummy");
+#endif
     {   /* the console identity, when the install has one (h2_release.c does the same on Windows) */
         struct stat st;
         if (stat("data/Identity/eeprom.bin", &st) == 0) set_default("RECOMP_XBOX_EEPROM", "data/Identity/eeprom.bin");
         if (stat("data/Identity/eepromkey.bin", &st) == 0) set_default("RECOMP_XBOX_EEPROM_KEY_FILE", "data/Identity/eepromkey.bin");
         if (stat("data/Identity/titlekeys.bin", &st) == 0) set_default("RECOMP_XBOX_TITLE_KEYS", "data/Identity/titlekeys.bin");
     }
+#ifndef H2_APP
     xbox_audio_off = 1;
     xbox_input_off = 1;
+#endif
     g_halo2_single_vblank = 0;      /* 30 fps, the retail rate: the simulation ticks 30 times a second */
     xbox_cache_share_read = 1;      /* dev parity with main.c (the co-op resync reads its own checkpoint) */
 
@@ -404,8 +422,12 @@ int main(int argc, char **argv)
         nv2a_pb_set_inline_packed_layout(1);
     }
 #ifdef H2_VULKAN
-    /* H2_GPU=1: draw with the PC renderer on Vulkan (gpu/vk; the Android experiment) */
+    /* H2_GPU=1: draw with the PC renderer on Vulkan (gpu/vk; the Android experiment); the app always draws */
+#ifdef H2_APP
+    if (1) {
+#else
     if (getenv("H2_GPU") && !strcmp(getenv("H2_GPU"), "1")) {
+#endif
         extern int bruteforce_d3d11_install(void);
         if (bruteforce_d3d11_install())
             fprintf(stderr, "[GPU] Vulkan renderer installed\n");
@@ -422,7 +444,7 @@ int main(int argc, char **argv)
         fprintf(stderr, "[GPU] dedicated server: no GPU back end (nothing drawn)\n");
     }
     g_apu_state = mcpx_apu_init_standalone((uint8_t *)xbox_GetMemoryBase());
-    fprintf(stderr, "[BOOT] emulated APU %s\n", g_apu_state ? "up (no audio device)" : "FAILED to initialise");
+    fprintf(stderr, "[BOOT] emulated APU %s\n", g_apu_state ? "up" : "FAILED to initialise");
 
     xbox_kernel_init();
     {
@@ -431,6 +453,7 @@ int main(int argc, char **argv)
         extern void xbox_path_set_in_memory_partitions(int enable);
         xbox_path_set_ephemeral_cache_maps(1);
         xbox_path_set_in_memory_partitions(1);
+#ifndef H2_APP
         {   /* the server's own profiles: data/ServerData/UDATA (h2_server.c), out of a normal game's list */
             extern void h2_server_save_root(char *out, size_t n);
             extern void xbox_path_set_udata_dir(const char *dir);
@@ -438,6 +461,7 @@ int main(int argc, char **argv)
             h2_server_save_root(sd, sizeof sd);
             xbox_path_set_udata_dir(sd);
         }
+#endif
         xbox_path_init(h2_game_name(), h2_data_name());
     }
     xbox_kernel_bridge_init();
@@ -448,6 +472,9 @@ int main(int argc, char **argv)
     g_esp = XBOX_STACK_TOP;
     if (!recomp_dispatch_init())
         fprintf(stderr, "[BOOT] flat dispatch unavailable; indirect calls use the binary search\n");
+#ifdef H2_APP
+    cli = 1;                        /* no tray: the app's window is the game */
+#endif
     if (!cli) {                     /* the tray icon, as on Windows; else this terminal is the console. After the
                                      * memory layout: GTK's libraries map memory, and before it some landed in the
                                      * Xbox window (a crash at Xbox VA 0x80596000, 2026-12-08) */

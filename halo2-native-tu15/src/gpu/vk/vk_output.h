@@ -7,6 +7,8 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+/* the app's window (Android: ANativeWindow*), NULL when it goes away; any thread */
+void vkr_output_set_window(void *native_window);
 /* the size frames should be (the window's), 0 when there is no preference */
 int vkr_output_size(uint32_t *width, uint32_t *height);
 /* 1 when a frame can be taken now without waiting */

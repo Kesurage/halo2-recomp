@@ -112,9 +112,13 @@ int vkr_recorded(void) { return g.recorded; }
 static void ring_retire(void);
 static void query_batch_end(void);
 
-void vkr_submit(void)
+void vkr_submit(void) { vkr_submit_ex(VK_NULL_HANDLE, 0, VK_NULL_HANDLE); }
+
+void vkr_submit_ex(VkSemaphore wait, VkPipelineStageFlags stage, VkSemaphore signal)
 {
     VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
+    if (wait) { si.waitSemaphoreCount = 1; si.pWaitSemaphores = &wait; si.pWaitDstStageMask = &stage; }
+    if (signal) { si.signalSemaphoreCount = 1; si.pSignalSemaphores = &signal; }
     vkr_end_pass();
     query_batch_end();
     vkEndCommandBuffer(g.cmd[g.slot]);
@@ -800,6 +804,51 @@ void vkr_image_upload(VkrImage *im, uint32_t level, uint32_t layer, uint32_t x, 
     st.uploads++;
 }
 
+void vkr_image_upload_depth(VkrImage *im, uint32_t x, uint32_t y, uint32_t w, uint32_t h, const void *d24s8,
+                            uint32_t pitch)
+{
+    VkBufferImageCopy bc[2];
+    VkBuffer src;
+    VkDeviceSize off;
+    uint32_t r, c, n = 1;
+    int f32 = im->format == VK_FORMAT_D32_SFLOAT_S8_UINT || im->format == VK_FORMAT_D32_SFLOAT;
+    VkDeviceSize dbytes = ((VkDeviceSize)w * h * 4 + 15) & ~15ull;
+    uint8_t *p;
+    if (!w || !h || !(im->aspect & VK_IMAGE_ASPECT_DEPTH_BIT)) return;
+    p = (uint8_t *)vkr_ring_alloc(dbytes + (VkDeviceSize)w * h, 16, &src, &off);
+    if (!p) return;
+    for (r = 0; r < h; r++) {
+        const uint32_t *in = (const uint32_t *)((const uint8_t *)d24s8 + (size_t)r * pitch);
+        uint32_t *d = (uint32_t *)p + (size_t)r * w;
+        uint8_t *s = p + dbytes + (size_t)r * w;
+        for (c = 0; c < w; c++) {
+            uint32_t v = in[c] & 0x00FFFFFFu;
+            if (f32) { float f = (float)v / 16777215.0f; memcpy(&d[c], &f, 4); }
+            else d[c] = v;
+            s[c] = (uint8_t)(in[c] >> 24);
+        }
+    }
+    memset(bc, 0, sizeof bc);
+    bc[0].bufferOffset = off;
+    bc[0].bufferRowLength = w;
+    bc[0].imageSubresource.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+    bc[0].imageSubresource.layerCount = 1;
+    bc[0].imageOffset.x = (int32_t)x;
+    bc[0].imageOffset.y = (int32_t)y;
+    bc[0].imageExtent.width = w;
+    bc[0].imageExtent.height = h;
+    bc[0].imageExtent.depth = 1;
+    if (im->aspect & VK_IMAGE_ASPECT_STENCIL_BIT) {
+        bc[1] = bc[0];
+        bc[1].bufferOffset = off + dbytes;
+        bc[1].imageSubresource.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;
+        n = 2;
+    }
+    vkCmdCopyBufferToImage(outside(), src, im->img, VK_IMAGE_LAYOUT_GENERAL, n, bc);
+    im->busy = im->written = g.serial;
+    st.uploads++;
+}
+
 void vkr_image_copy(VkrImage *dst, uint32_t dlevel, uint32_t dlayer, int32_t dx, int32_t dy, VkrImage *src,
                     uint32_t slevel, uint32_t slayer, int32_t sx, int32_t sy, uint32_t w, uint32_t h)
 {
@@ -1019,8 +1068,10 @@ VkrShader *vkr_shader_spirv(const VkdShaderBlob *b)
 VkrShader *vkr_shader_hlsl(const char *src, size_t len, const char *name, const char *entry, uint32_t stage, char **log)
 {
     static const char *const target[VKD_STAGES] = { "vs_5_0", "gs_5_0", "ps_5_0", "cs_5_0" };
-    VkdShaderBlob *b = vkd_hlsl_compile(src, len, name, entry, target[stage], log);
+    char *own = NULL;
+    VkdShaderBlob *b = vkd_hlsl_compile(src, len, name, entry, target[stage], log ? log : &own);
     VkrShader *s;
+    if (own) { fprintf(stderr, "[VKR] %s: %s\n", name, own); free(own); }
     if (!b) return NULL;
     s = vkr_shader_spirv(b);
     free(b);
@@ -1262,10 +1313,16 @@ static void push_descriptors(VkPipelineBindPoint point, Layout *l, const VkrDraw
         }
         case VKD_DESC_SSBO: {
             VkBuffer sb = VK_NULL_HANDLE;
-            if (reg >= VKD_BIND_U && storage_buf) sb = storage_buf[(reg - VKD_BIND_U) & 7];
+            VkDeviceSize so = 0, sr = VK_WHOLE_SIZE;
+            if (reg >= VKD_BIND_U) { if (storage_buf) sb = storage_buf[(reg - VKD_BIND_U) & 7]; }
+            else if (reg >= VKD_BIND_T && reg - VKD_BIND_T < 16 && d->sb[stage][reg - VKD_BIND_T].buf) {
+                sb = d->sb[stage][reg - VKD_BIND_T].buf;
+                so = d->sb[stage][reg - VKD_BIND_T].off;
+                sr = d->sb[stage][reg - VKD_BIND_T].range ? d->sb[stage][reg - VKD_BIND_T].range : VK_WHOLE_SIZE;
+            }
             bi[n].buffer = sb ? sb : g.dummy_buf->buf;
-            bi[n].offset = 0;
-            bi[n].range = VK_WHOLE_SIZE;
+            bi[n].offset = sb ? so : 0;
+            bi[n].range = sb ? sr : VK_WHOLE_SIZE;
             w[n].pBufferInfo = &bi[n];
             break;
         }
@@ -1529,6 +1586,9 @@ uint64_t vkr_event(void) { g.recorded = 1; return g.serial; }
 /* ======================================================================== */
 /* device                                                                   */
 /* ======================================================================== */
+static int s_want_window;
+void vkr_want_window(void) { s_want_window = 1; }
+
 const char *vkr_device_name(void) { return vkr.dev ? vkr.props.deviceName : "Vulkan"; }
 
 static int create_dummies(void)
@@ -1579,12 +1639,29 @@ int vkr_init(void)
     app.pApplicationName = "halo2-recomp";
     app.apiVersion = api >= VK_API_VERSION_1_3 ? VK_API_VERSION_1_3 : VK_API_VERSION_1_1;
     ici.pApplicationInfo = &app;
+    if (s_want_window) {
+        static const char *iexts[2] = { "VK_KHR_surface",
+#ifdef __ANDROID__
+                                        "VK_KHR_android_surface"
+#else
+                                        "VK_KHR_xlib_surface"
+#endif
+        };
+        ici.enabledExtensionCount = 2;
+        ici.ppEnabledExtensionNames = iexts;
+    }
     if (getenv("VKR_VALIDATE")) {
         static const char *layer = "VK_LAYER_KHRONOS_validation";
         ici.enabledLayerCount = 1;
         ici.ppEnabledLayerNames = &layer;
     }
-    if (vkCreateInstance(&ici, NULL, &vkr.inst) != VK_SUCCESS) { VKR_LOG("no Vulkan instance\n"); return 0; }
+    if (vkCreateInstance(&ici, NULL, &vkr.inst) != VK_SUCCESS) {
+        if (!s_want_window) { VKR_LOG("no Vulkan instance\n"); return 0; }
+        VKR_LOG("no window-system support; running without a window\n");
+        s_want_window = 0;
+        ici.enabledExtensionCount = 0;
+        if (vkCreateInstance(&ici, NULL, &vkr.inst) != VK_SUCCESS) { VKR_LOG("no Vulkan instance\n"); return 0; }
+    }
     n = 8;
     vkEnumeratePhysicalDevices(vkr.inst, &n, pd);
     if (!n) { VKR_LOG("no Vulkan device\n"); return 0; }
@@ -1634,6 +1711,8 @@ int vkr_init(void)
         vkr.has_d24s8 = (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) != 0;
     }
     exts[next++] = VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME;
+    if (s_want_window) exts[next++] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
+    vkr.has_window = s_want_window;
     if (vkr.props.apiVersion < VK_API_VERSION_1_3 || app.apiVersion < VK_API_VERSION_1_3) {
         exts[next++] = VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME;
         exts[next++] = VK_KHR_DEPTH_STENCIL_RESOLVE_EXTENSION_NAME;

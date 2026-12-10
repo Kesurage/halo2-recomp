@@ -6,37 +6,36 @@ static DWORD WINAPI vsh_worker(LPVOID arg)
         int did = 0;
         for (i = 0; i < n; i++) {
             Vsh *v = &s_vsh[i];
-            ID3DBlob *blob = NULL, *err = NULL;
+            VkdShaderBlob *blob;
+            char *err = NULL;
             DWORD started;
-            HRESULT result;
             if (v->state != 0)
                 continue;
             started = s_shader_diag ? GetTickCount() : 0;
             shader_diagnostic("compile-start key=%016llX instructions=%u",
                               (unsigned long long)v->hash, v->n);
-            result = D3DCompile(v->src, v->len, "vsh", NULL, NULL, "vs_main", "vs_5_0",
-                                VSH_COMPILE_FLAGS, 0, &blob, &err);
-            if (FAILED(result)) {
+            /* HLSL to SPIR-V (glslang, vk_hlsl.cpp: thread-safe). Only the compile happens here: the
+             * shader object is made on the NV2A thread (vsh_finish) and no GPU work is recorded here. */
+            blob = vkd_hlsl_compile(v->src, v->len, "vsh", "vs_main", "vs_5_0", &err);
+            if (!blob) {
                 if (s_shader_diag)
-                    shader_diagnostic("compile-failed key=%016llX result=0x%08lX elapsed=%lu ms",
-                                      (unsigned long long)v->hash, (unsigned long)result,
+                    shader_diagnostic("compile-failed key=%016llX elapsed=%lu ms",
+                                      (unsigned long long)v->hash,
                                       (unsigned long)(DWORD)(GetTickCount() - started));
                 if (InterlockedIncrement(&s_vsh_failures) <= 3)
-                    fprintf(stderr, "[GPU-D3D11] vertex shader %ld failed: %s\n", (long)i,
-                            err ? (const char *)ID3D10Blob_GetBufferPointer(err) : "?");
-                if (err)
-                    ID3D10Blob_Release(err);
+                    fprintf(stderr, "[GPU-VK] vertex shader %ld failed: %s\n", (long)i,
+                            err ? err : "?");
+                free(err);
                 InterlockedExchange(&v->state, -1);
             } else {
                 if (s_shader_diag)
                     shader_diagnostic("compile-finished key=%016llX elapsed=%lu ms",
                                       (unsigned long long)v->hash,
                                       (unsigned long)(DWORD)(GetTickCount() - started));
-                if (err)
-                    ID3D10Blob_Release(err);
+                free(err);
                 /* Kept in data\shader-cache, so the next start finds it ready (get_vsh). */
                 gpu_pscache_store(v->src, v->len, "vsh", "vs_main", "vs_5_0", VSH_COMPILE_FLAGS,
-                                  ID3D10Blob_GetBufferPointer(blob), ID3D10Blob_GetBufferSize(blob));
+                                  blob, BLOB_SIZE(blob));
                 v->blob = blob;
                 InterlockedIncrement(&s_vsh_compiles);
                 InterlockedExchange(&v->state, 1);
@@ -63,39 +62,38 @@ static uint64_t prog_hash(const uint32_t (*p)[4], uint32_t n)
 static void vsh_finish(Vsh *v)
 {
     static const uint8_t no_conv[16];
-    D3D11_INPUT_ELEMENT_DESC il[16];
-    const void *code = ID3D10Blob_GetBufferPointer(v->blob);
-    SIZE_T size = ID3D10Blob_GetBufferSize(v->blob);
     uint32_t k;
     int ok;
 
-    ok = !gpu_call_failed(ID3D11Device_CreateVertexShader(s_dev, code, size, NULL, &v->vs),
-                          "creating vertex-program shader");
+    v->vs = shader_from_blob(v->blob, BLOB_SIZE(v->blob));
+    ok = v->vs != NULL;
+    if (!ok)
+        fprintf(stderr, "[GPU-VK] creating vertex-program shader failed\n");
     if (ok && v->nin && !memcmp(v->conv, no_conv, sizeof no_conv)) {
-        for (k = 0; k < v->nin; k++) {
-            il[k].SemanticName = "ATTR";
-            il[k].SemanticIndex = k;
-            il[k].Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
-            il[k].InputSlot = 0;
-            il[k].AlignedByteOffset = 16 * k;
-            il[k].InputSlotClass = D3D11_INPUT_PER_VERTEX_DATA;
-            il[k].InstanceDataStepRate = 0;
+        /* ATTR0..nin-1 as float4s in one stream (the shader's inputs are matched by semantic) */
+        RLayout *il = &v->il_obj;
+        ok = v->nin <= 16;
+        memset(il, 0, sizeof *il);
+        for (k = 0; ok && k < v->nin; k++) {
+            char name[16];
+            snprintf(name, sizeof name, "ATTR%u", k);
+            layout_el(il, name, VK_FORMAT_R32G32B32A32_SFLOAT, 0, 16 * k);
         }
-        ok = !gpu_call_failed(ID3D11Device_CreateInputLayout(s_dev, il, v->nin, code, size, &v->il),
-                              "creating vertex-program input layout");
+        if (ok)
+            v->il = il;
+        else
+            fprintf(stderr, "[GPU-VK] creating vertex-program input layout failed\n");
     }
-    if (ok && (v->code = malloc(size)) != NULL) {
-        memcpy(v->code, code, size);
-        v->code_size = size;
-    }
-    ID3D10Blob_Release(v->blob);
+    free(v->blob);
     v->blob = NULL;
     free(v->src);
     v->src = NULL;
     v->state = ok ? 2 : -1;
-    shader_diagnostic("prepare-%s key=%016llX bytecode=%s",
+    /* (the D3D11 renderer kept the bytecode for input layouts and the readback; Vulkan layouts match the
+     * shader's inputs by name, so nothing is retained) */
+    shader_diagnostic("prepare-%s key=%016llX float layout=%s",
                       ok ? "ready" : "failed", (unsigned long long)v->hash,
-                      v->code ? "retained" : "unavailable");
+                      v->il ? "made" : "none");
 }
 
 static void vsh_conv_key(const Nv2aXVsBatch *b, uint8_t conv[16])
@@ -336,7 +334,7 @@ static void view_columns(const Nv2aSurface *s)
             static int said_y;
             if (said_y < 8) {
                 said_y++;
-                fprintf(stderr, "[GPU-D3D11] widescreen: view rows %.0f-%.0f (the HUD goes to their top and bottom)\n", y0, y1);
+                fprintf(stderr, "[GPU-VK] widescreen: view rows %.0f-%.0f (the HUD goes to their top and bottom)\n", y0, y1);
             }
             s_view_y0 = y0;
             s_view_y1 = y1;
@@ -346,7 +344,7 @@ static void view_columns(const Nv2aSurface *s)
         static int said;
         if (said < 8 && (x1 - x0 < 600.0f || s_view_x1 - s_view_x0 < 600.0f)) {
             said++;
-            fprintf(stderr, "[GPU-D3D11] widescreen: view columns %.0f-%.0f (split screen: the 2D layer squeezes in that part)\n", x0, x1);
+            fprintf(stderr, "[GPU-VK] widescreen: view columns %.0f-%.0f (split screen: the 2D layer squeezes in that part)\n", x0, x1);
         }
         s_view_x0 = x0;
         s_view_x1 = x1;
@@ -549,61 +547,60 @@ static const char s_blur_hlsl[] =
 typedef struct { float inv0[4], inv1[4], inv2[4], kw[4], vp[4], p0[4], p1[4], p3[4], vpp[4], dz[4], opt[4]; } BlurConsts;
 static VkrShader *s_blur_vs;
 static VkrShader *s_blur_ps;
-static ID3D11Buffer *s_blur_cb;
+static RCBuf *s_blur_cb;
 static VkSampler s_blur_samp;
+static RBlend s_blur_blend_obj;
+static RDepth s_blur_ds_obj;
 static RBlend *s_blur_blend;
 static RDepth *s_blur_ds;
 static VkrImage *s_blur_copy;
 static VkImageView s_blur_copy_srv;
 static UINT s_blur_w, s_blur_h;
-static DXGI_FORMAT s_blur_fmt;
+static VkFormat s_blur_fmt;
 static int s_blur_failed;
 static struct { float m[4][4], vs[4], dz[2]; uint32_t gen; int ok; } s_cam, s_cam_prev;
 static uint32_t s_blur_gen;
 
 static int blur_resources(void)
 {
-    D3D11_BUFFER_DESC bd;
-    D3D11_SAMPLER_DESC sd;
-    D3D11_BLEND_DESC bl;
-    D3D11_DEPTH_STENCIL_DESC dd;
-    ID3DBlob *vsb = NULL, *psb = NULL;
-    if (s_blur_ps) return 1;
+    VkSamplerCreateInfo sd = { VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO };
+    RBlend *bl = &s_blur_blend_obj;
+    RDepth *dd = &s_blur_ds_obj;
+    if (s_blur_ps && s_blur_ds) return 1;
     if (s_blur_failed) return 0;
     s_blur_failed = 1;
-    if (!compile(s_blur_hlsl, sizeof s_blur_hlsl - 1, "motion blur", "vs_main", "vs_5_0", &vsb) ||
-        !compile(s_blur_hlsl, sizeof s_blur_hlsl - 1, "motion blur", "ps_main", "ps_5_0", &psb))
+    if (!s_blur_vs)
+        s_blur_vs = build_shader(s_blur_hlsl, "motion blur", "vs_main", "vs_5_0");
+    if (!s_blur_vs)
         return 0;
-    if (FAILED(ID3D11Device_CreateVertexShader(s_dev, ID3D10Blob_GetBufferPointer(vsb), ID3D10Blob_GetBufferSize(vsb),
-                                               NULL, &s_blur_vs)) ||
-        FAILED(ID3D11Device_CreatePixelShader(s_dev, ID3D10Blob_GetBufferPointer(psb), ID3D10Blob_GetBufferSize(psb),
-                                              NULL, &s_blur_ps)))
+    s_blur_ps = build_shader(s_blur_hlsl, "motion blur", "ps_main", "ps_5_0");
+    if (!s_blur_ps)
         return 0;
-    ID3D10Blob_Release(vsb);
-    ID3D10Blob_Release(psb);
-    memset(&bd, 0, sizeof bd);
-    bd.ByteWidth = sizeof(BlurConsts);
-    bd.Usage = D3D11_USAGE_DYNAMIC;
-    bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
-    bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-    memset(&sd, 0, sizeof sd);
-    sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
-    sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
-    sd.MaxLOD = D3D11_FLOAT32_MAX;
-    memset(&bl, 0, sizeof bl);
-    bl.RenderTarget[0].SrcBlend = bl.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
-    bl.RenderTarget[0].DestBlend = bl.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ZERO;
-    bl.RenderTarget[0].BlendOp = bl.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
-    bl.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
-    memset(&dd, 0, sizeof dd);
-    dd.DepthFunc = D3D11_COMPARISON_ALWAYS;
-    if (FAILED(ID3D11Device_CreateBuffer(s_dev, &bd, NULL, &s_blur_cb)) ||
-        FAILED(ID3D11Device_CreateSamplerState(s_dev, &sd, &s_blur_samp)) ||
-        FAILED(ID3D11Device_CreateBlendState(s_dev, &bl, &s_blur_blend)) ||
-        FAILED(ID3D11Device_CreateDepthStencilState(s_dev, &dd, &s_blur_ds)))
+    if (!s_blur_cb)
+        s_blur_cb = rcb_create(sizeof(BlurConsts));
+    /* linear, clamped, every level */
+    sd.magFilter = sd.minFilter = VK_FILTER_LINEAR;
+    sd.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+    sd.addressModeU = sd.addressModeV = sd.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    sd.maxLod = VK_LOD_CLAMP_NONE;
+    s_blur_samp = vkr_sampler(&sd);
+    /* blending off (ONE, ZERO, ADD), all channels written */
+    memset(bl, 0, sizeof *bl);
+    bl->a.blendEnable = VK_FALSE;
+    bl->a.srcColorBlendFactor = bl->a.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+    bl->a.dstColorBlendFactor = bl->a.dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+    bl->a.colorBlendOp = bl->a.alphaBlendOp = VK_BLEND_OP_ADD;
+    bl->a.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT |
+                           VK_COLOR_COMPONENT_A_BIT;
+    /* no depth test or write (D3D: DepthEnable FALSE, func ALWAYS) */
+    memset(dd, 0, sizeof *dd);
+    dd->op = VK_COMPARE_OP_ALWAYS;
+    if (!s_blur_cb || !s_blur_samp)
         return 0;
+    s_blur_blend = bl;
+    s_blur_ds = dd;
     s_blur_failed = 0;
-    fprintf(stderr, "[GPU-D3D11] motion blur ready%c", 10);
+    fprintf(stderr, "[GPU-VK] motion blur ready%c", 10);
     return 1;
 }
 
@@ -657,11 +654,9 @@ static int blur_cam_centre(const float m[4][4], float out[3])
 /* at the first HUD draw of a frame: blur what the 3D view drew (see above) */
 static void blur_apply(void)
 {
-    D3D11_TEXTURE2D_DESC td;
-    D3D11_MAPPED_SUBRESOURCE mp;
+    VkrImage *td;
     BlurConsts c;
-    VkImageView srv[2], none[2] = { NULL, NULL };
-    D3D11_VIEWPORT vpt;
+    VkImageView srv[2];
     float a[3][3], det;
     int counting;
     if (!s_cam.ok || !s_cam_prev.ok || s_cam.gen != s_gen || s_blur_gen == s_gen || !s_cur || !s_cur->tex ||
@@ -715,50 +710,42 @@ static void blur_apply(void)
      * first-person weapon is drawn with its w row scaled down (about 0.15), so it lands far nearer than any wall */
     c.opt[2] = s_blur_near * sqrtf(s_cam.m[3][0] * s_cam.m[3][0] + s_cam.m[3][1] * s_cam.m[3][1] + s_cam.m[3][2] * s_cam.m[3][2]);
     /* a copy of the picture so far, to sample while drawing over it */
-    ID3D11Texture2D_GetDesc(s_cur->tex, &td);
-    if (!s_blur_copy || td.Width != s_blur_w || td.Height != s_blur_h || td.Format != s_blur_fmt) {
-        if (s_blur_copy_srv) ID3D11ShaderResourceView_Release(s_blur_copy_srv);
-        if (s_blur_copy) ID3D11Texture2D_Release(s_blur_copy);
-        s_blur_copy = NULL; s_blur_copy_srv = NULL;
-        td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-        td.MiscFlags = 0; td.CPUAccessFlags = 0; td.Usage = D3D11_USAGE_DEFAULT; td.MipLevels = 1;
-        if (FAILED(ID3D11Device_CreateTexture2D(s_dev, &td, NULL, &s_blur_copy)) ||
-            FAILED(ID3D11Device_CreateShaderResourceView(s_dev, (ID3D11Resource *)s_blur_copy, NULL, &s_blur_copy_srv)))
+    td = s_cur->tex;
+    if (!s_blur_copy || td->w != s_blur_w || td->h != s_blur_h || td->format != s_blur_fmt) {
+        if (s_blur_copy) vkr_image_release(s_blur_copy);
+        s_blur_copy = NULL; s_blur_copy_srv = VK_NULL_HANDLE;
+        s_blur_copy = vkr_image_create(td->w, td->h, 1, 1, td->format, VKR_IMG_SAMPLED, 1);
+        if (!s_blur_copy)
             return;
-        s_blur_w = td.Width; s_blur_h = td.Height; s_blur_fmt = td.Format;
+        s_blur_copy_srv = s_blur_copy->view;
+        s_blur_w = td->w; s_blur_h = td->h; s_blur_fmt = td->format;
     }
     srv[1] = depth_view(s_cur_depth);
     if (!srv[1])
         return;
-    ID3D11DeviceContext_CopyResource(s_ctx, (ID3D11Resource *)s_blur_copy, (ID3D11Resource *)s_cur->tex);
+    vkr_image_copy(s_blur_copy, 0, 0, 0, 0, td, 0, 0, 0, 0, td->w, td->h);
     srv[0] = s_blur_copy_srv;
-    if (FAILED(ID3D11DeviceContext_Map(s_ctx, (ID3D11Resource *)s_blur_cb, 0, D3D11_MAP_WRITE_DISCARD, 0, &mp)))
-        return;
-    memcpy(mp.pData, &c, sizeof c);
-    ID3D11DeviceContext_Unmap(s_ctx, (ID3D11Resource *)s_blur_cb, 0);
-    ID3D11DeviceContext_OMSetRenderTargets(s_ctx, 1, &s_cur->rtv, NULL);
-    memset(&vpt, 0, sizeof vpt);
-    vpt.Width = (float)td.Width; vpt.Height = (float)td.Height; vpt.MaxDepth = 1.0f;
-    ID3D11DeviceContext_RSSetViewports(s_ctx, 1, &vpt);
-    ID3D11DeviceContext_IASetInputLayout(s_ctx, NULL);
-    ID3D11DeviceContext_IASetPrimitiveTopology(s_ctx, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-    ID3D11DeviceContext_VSSetShader(s_ctx, s_blur_vs, NULL, 0);
-    ID3D11DeviceContext_GSSetShader(s_ctx, NULL, NULL, 0);
-    ID3D11DeviceContext_PSSetShader(s_ctx, s_blur_ps, NULL, 0);
-    ID3D11DeviceContext_PSSetConstantBuffers(s_ctx, 2, 1, &s_blur_cb);
-    ID3D11DeviceContext_PSSetShaderResources(s_ctx, 0, 2, srv);
-    ID3D11DeviceContext_PSSetSamplers(s_ctx, 0, 1, &s_blur_samp);
-    ID3D11DeviceContext_RSSetState(s_ctx, s_rs);
-    {
-        D3D11_RECT full = { 0, 0, (LONG)td.Width, (LONG)td.Height };
-        ID3D11DeviceContext_RSSetScissorRects(s_ctx, 1, &full);
-    }
-    ID3D11DeviceContext_OMSetBlendState(s_ctx, s_blur_blend, NULL, 0xFFFFFFFFu);
-    ID3D11DeviceContext_OMSetDepthStencilState(s_ctx, s_blur_ds, 0);
+    rcb_update(s_blur_cb, &c, sizeof c);
+    rs_targets(s_cur->tex, s_cur->rtv, NULL, VK_NULL_HANDLE);
+    rs_viewport(0.0f, 0.0f, (float)td->w, (float)td->h, 0.0f, 1.0f);
+    rs_layout(NULL);
+    rs_topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
+    rs_vs(s_blur_vs);
+    rs_gs(NULL);
+    rs_ps(s_blur_ps);
+    rs_cb(VKD_STAGE_PS, 2, s_blur_cb);
+    rs_srv(VKD_STAGE_PS, 0, srv[0]);
+    rs_srv(VKD_STAGE_PS, 1, srv[1]);
+    rs_sampler(VKD_STAGE_PS, 0, s_blur_samp);
+    rs_raster(s_rs);
+    rs_scissor(0, 0, (int32_t)td->w, (int32_t)td->h);
+    rs_blend(s_blur_blend, NULL);
+    rs_depth(s_blur_ds, 0);
     counting = query_suspend_clear();
-    ID3D11DeviceContext_Draw(s_ctx, 3, 0);
+    rs_draw(3, 0);
     query_resume_clear(counting);
-    ID3D11DeviceContext_PSSetShaderResources(s_ctx, 0, 2, none);
+    rs_srv(VKD_STAGE_PS, 0, VK_NULL_HANDLE);
+    rs_srv(VKD_STAGE_PS, 1, VK_NULL_HANDLE);
     /* everything the game's next draw needs is bound again */
     s_fragment.valid = 0;
     s_fragment.srv_valid = 0;
@@ -784,7 +771,7 @@ static void motion_blur_hook(const Nv2aXVsBatch *b, const Vsh *v)
         if (n > 0.0f && n < 0.25f * c) {         /* under half the length */
             static LONG once;
             if (!InterlockedExchange(&once, 1))
-                fprintf(stderr, "[GPU-D3D11] motion blur: drawn before the first-person view (w row x%.2f)%c",
+                fprintf(stderr, "[GPU-VK] motion blur: drawn before the first-person view (w row x%.2f)%c",
                         sqrtf(n / c), 10);
             blur_apply();
             return;
@@ -927,15 +914,18 @@ static Vsh *get_vsh(const Nv2aXVsBatch *b)
              * Master Chief on the profile screen, 2026-12-08). */
             void *bytes = NULL;
             size_t size = 0;
-            ID3DBlob *cached = NULL;
+            VkdShaderBlob *cached = NULL;
             if (gpu_pscache_load(v->src, v->len, "vsh", "vs_main", "vs_5_0", VSH_COMPILE_FLAGS,
                                  &bytes, &size)) {
-                if (SUCCEEDED(D3DCreateBlob(size, &cached))) {
-                    memcpy(ID3D10Blob_GetBufferPointer(cached), bytes, size);
+                const VkdShaderBlob *cb = (const VkdShaderBlob *)bytes;
+                /* a SPIR-V blob whole (an entry of another kind or cut short is compiled again) */
+                if (size >= sizeof *cb && cb->magic == VKD_SHADER_MAGIC && BLOB_SIZE(cb) <= size &&
+                    (cached = (VkdShaderBlob *)malloc(size)) != NULL) {
+                    memcpy(cached, bytes, size);
                     v->blob = cached;
                     v->state = 1;
                     if (InterlockedIncrement(&s_vsh_disk_hits) == 1)
-                        fprintf(stderr, "[GPU-D3D11] vertex shaders compiled on an earlier start load from data\\shader-cache\n");
+                        fprintf(stderr, "[GPU-VK] vertex shaders compiled on an earlier start load from data\\shader-cache\n");
                 }
                 free(bytes);
             }
@@ -969,7 +959,6 @@ static VkrShader *vsh_filter_gs(void)
 {
     static VkrShader *gs;
     static int tried;
-    ID3DBlob *blob = NULL;
 
     /* Debug: RECOMP_GPU_GS_FILTER=0 disables the non-finite triangle filter;
      * RECOMP_GPU_GS_FILTER_OFF_FILE=<path> disables it while that file exists
@@ -996,27 +985,40 @@ static VkrShader *vsh_filter_gs(void)
     if (tried)
         return gs;
     tried = 1;
-    if (!compile(gpu_vsh_gs_hlsl, strlen(gpu_vsh_gs_hlsl), "vsh_gs", "gs_main", "gs_5_0", &blob))
+    /* The vertex program's VSOut carries SV_ClipDistance0, which the geometry shader takes in and passes on.
+     * glslang crashes on SV_ClipDistance as a geometry-shader input, so this works only with clip distances
+     * emulated (vk_hlsl.cpp emulate_clip: SV_ClipDistance0 becomes the ordinary varying VKDCLIP0 in every
+     * stage, which vk_core always turns on): the filter's isfinite test of it and the pass-through keep
+     * working on that varying. */
+    if (vkr.has_clip) {
+        /* VK-TODO: native clip distances would need the GS to take SV_ClipDistance in another way
+         * (glslang crash); until then the filter (widescreen squeeze, HUD anchoring, w-buffer triangle
+         * setup, two-sided lighting) is off on such a device. */
+        fprintf(stderr, "[GPU-VK] vertex filter shader off: native clip distances (glslang GS input)\n");
         return NULL;
-    if (gpu_call_failed(ID3D11Device_CreateGeometryShader(s_dev, ID3D10Blob_GetBufferPointer(blob),
-                                                          ID3D10Blob_GetBufferSize(blob), NULL, &gs),
-                        "creating vertex filter shader"))
-        gs = NULL;
-    ID3D10Blob_Release(blob);
+    }
+    if (!vkr.has_geom) {
+        /* VK-TODO: no geometry shaders on this device (Mali, many mobile GPUs): the non-finite triangle
+         * filter, the widescreen 2D squeeze / HUD anchoring, the w-buffer triangle setup (tA/tB/tC) and
+         * two-sided lighting (oB0/oB1) all live in gpu_vsh_gs_hlsl and are lost; they need a VS-side or
+         * compute replacement. */
+        fprintf(stderr, "[GPU-VK] vertex filter shader off: the device has no geometry shaders\n");
+        return NULL;
+    }
+    gs = build_shader(gpu_vsh_gs_hlsl, "vsh_gs", "gs_main", "gs_5_0");
+    if (!gs)
+        fprintf(stderr, "[GPU-VK] creating vertex filter shader failed\n");
     return gs;
 }
 
 /* fetch_attr's integer conversions as a table: x/1023 at x + 1024 for x in
  * -1024..1023, z/511 at z + 2560 for z in -512..511, c/255 at c + 3072. */
-static VkImageView vfetch_table(void)
+static VkBufferView vfetch_table(void)
 {
-    static VkImageView srv;
+    static VkBufferView srv;
+    static VkrBuffer *buf;
     static int tried;
     static float t[3328];
-    D3D11_BUFFER_DESC bd;
-    D3D11_SUBRESOURCE_DATA sd;
-    D3D11_SHADER_RESOURCE_VIEW_DESC vd;
-    ID3D11Buffer *buf = NULL;
     int i;
 
     if (tried)
@@ -1028,85 +1030,76 @@ static VkImageView vfetch_table(void)
         t[i + 2560] = (float)i / 511.0f;
     for (i = 0; i < 256; i++)
         t[i + 3072] = (float)i / 255.0f;
-    memset(&bd, 0, sizeof bd);
-    bd.ByteWidth = sizeof t;
-    bd.Usage = D3D11_USAGE_IMMUTABLE;
-    bd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-    memset(&sd, 0, sizeof sd);
-    sd.pSysMem = t;
-    if (gpu_call_failed(ID3D11Device_CreateBuffer(s_dev, &bd, &sd, &buf),
-                        "creating vertex conversion table"))
-        return NULL;
-    memset(&vd, 0, sizeof vd);
-    vd.Format = DXGI_FORMAT_R32_FLOAT;
-    vd.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
-    vd.Buffer.FirstElement = 0;
-    vd.Buffer.NumElements = 3328;
-    if (gpu_call_failed(ID3D11Device_CreateShaderResourceView(s_dev, (ID3D11Resource *)buf, &vd, &srv),
-                        "creating vertex conversion view"))
-        srv = NULL;
-    ID3D11Buffer_Release(buf);
+    /* a device-local buffer, filled once (the copy is recorded in the current batch) */
+    buf = vkr_buffer_create(sizeof t, 0);
+    if (!buf) {
+        fprintf(stderr, "[GPU-VK] creating vertex conversion table failed\n");
+        return VK_NULL_HANDLE;
+    }
+    vkr_buffer_update(buf, 0, t, sizeof t);
+    /* Buffer<float> cvT: R32 float texels 0..3327 (the view lives as long as the buffer: for good) */
+    srv = rs_texel_view(buf->buf, VK_FORMAT_R32_SFLOAT, 0, sizeof t);
+    if (!srv) {
+        fprintf(stderr, "[GPU-VK] creating vertex conversion view failed\n");
+        vkr_buffer_release(buf);
+        buf = NULL;
+    }
     return srv;
 }
 
-static DXGI_FORMAT vfetch_format(uint8_t conv)
+static VkFormat vfetch_format(uint8_t conv)
 {
     uint32_t s = conv & 15u;
     switch (conv >> 4) {
     case NV2A_XVS_FLOAT:
-        return s == 1 ? DXGI_FORMAT_R32_FLOAT : s == 2 ? DXGI_FORMAT_R32G32_FLOAT
-             : s == 3 ? DXGI_FORMAT_R32G32B32_FLOAT : DXGI_FORMAT_R32G32B32A32_FLOAT;
-    case NV2A_XVS_CONST: return DXGI_FORMAT_R32G32B32A32_FLOAT;
-    case NV2A_XVS_COLOR: return DXGI_FORMAT_R8G8B8A8_UINT;
+        return s == 1 ? VK_FORMAT_R32_SFLOAT : s == 2 ? VK_FORMAT_R32G32_SFLOAT
+             : s == 3 ? VK_FORMAT_R32G32B32_SFLOAT : VK_FORMAT_R32G32B32A32_SFLOAT;
+    case NV2A_XVS_CONST: return VK_FORMAT_R32G32B32A32_SFLOAT;
+    case NV2A_XVS_COLOR: return VK_FORMAT_R8G8B8A8_UINT;
     case NV2A_XVS_UBYTE:
-        return s == 1 ? DXGI_FORMAT_R8_UINT : s == 2 ? DXGI_FORMAT_R8G8_UINT : DXGI_FORMAT_R8G8B8A8_UINT;
+        return s == 1 ? VK_FORMAT_R8_UINT : s == 2 ? VK_FORMAT_R8G8_UINT : VK_FORMAT_R8G8B8A8_UINT;
     case NV2A_XVS_SHORT: case NV2A_XVS_SHORT_NORM:
-        return s == 1 ? DXGI_FORMAT_R16_SINT : s == 2 ? DXGI_FORMAT_R16G16_SINT
-                                                      : DXGI_FORMAT_R16G16B16A16_SINT;
-    case NV2A_XVS_CMP:   return DXGI_FORMAT_R32_UINT;
-    default:             return DXGI_FORMAT_UNKNOWN;
+        return s == 1 ? VK_FORMAT_R16_SINT : s == 2 ? VK_FORMAT_R16G16_SINT
+                                                    : VK_FORMAT_R16G16B16A16_SINT;
+    case NV2A_XVS_CMP:   return VK_FORMAT_R32_UINT;
+    default:             return VK_FORMAT_UNDEFINED;
     }
 }
 
+/* The raw streams' layout: ATTRk from stream in[k].stream at in[k].offset in the title's own format (a
+ * component the format lacks reads 0, 0, 0, 1 as in D3D); the shader's inputs are matched by name. */
 static RLayout *vfetch_layout(Vsh *v, const Nv2aXVsBatch *b)
 {
-    D3D11_INPUT_ELEMENT_DESC el[16];
+    RLayout el;
     uint64_t key = 1469598103934665603ull;
     uint32_t k, i;
     RawIl *e;
 
-    if (!v->code || !v->nin || v->nin > 16)
+    if (!v->nin || v->nin > 16)
         return NULL;
-    memset(el, 0, sizeof el);
+    memset(&el, 0, sizeof el);
     for (k = 0; k < v->nin; k++) {
         const Nv2aXVsInput *in = &b->in[k];
-        el[k].SemanticName = "ATTR";
-        el[k].SemanticIndex = k;
-        el[k].Format = vfetch_format(in->conv);
-        el[k].InputSlot = in->stream;
-        el[k].AlignedByteOffset = in->offset;
-        el[k].InputSlotClass = D3D11_INPUT_PER_VERTEX_DATA;
-        if (el[k].Format == DXGI_FORMAT_UNKNOWN)
+        VkFormat f = vfetch_format(in->conv);
+        char name[16];
+        if (f == VK_FORMAT_UNDEFINED)
             return NULL;
-        key = (key ^ ((uint64_t)el[k].Format | (uint64_t)in->stream << 8
+        snprintf(name, sizeof name, "ATTR%u", k);
+        layout_el(&el, name, f, in->stream, in->offset);
+        key = (key ^ ((uint64_t)f | (uint64_t)in->stream << 8
                       | (uint64_t)in->offset << 16)) * 1099511628211ull;
     }
     for (i = 0; i < VSH_RAW_IL; i++) {
         e = &v->raw[i];
-        if (e->il && e->key == key && !memcmp(e->el, el, v->nin * sizeof el[0]))
-            return e->il;
+        if (e->valid && e->key == key && e->il.n == el.n && !memcmp(e->il.el, el.el, v->nin * sizeof el.el[0]))
+            return &e->il;
     }
+    /* (a layout is plain data here: the one replaced needs no release; the pipeline cache keys on its contents) */
     e = &v->raw[v->raw_next++ % VSH_RAW_IL];
-    if (e->il)
-        ID3D11InputLayout_Release(e->il);
-    e->il = NULL;
-    if (gpu_call_failed(ID3D11Device_CreateInputLayout(s_dev, el, v->nin, v->code,
-                                                       v->code_size, &e->il),
-                        "creating raw vertex input layout"))
-        return NULL;
     e->key = key;
-    memcpy(e->el, el, sizeof el);
-    return e->il;
+    e->il = el;
+    e->valid = 1;
+    return &e->il;
 }
 
 static int d3d_vsh_raw_ok(void)
@@ -1114,52 +1107,31 @@ static int d3d_vsh_raw_ok(void)
     return 1;
 }
 
-/* Indices: a second dynamic ring, mapped as the vertex ring is. */
-static UINT index_push(const uint32_t *data, UINT count)
+/* Indices: in the batch's transient ring (vk_core; the D3D11 renderer kept a second dynamic ring, mapped
+ * as the vertex ring was). Returns the byte offset in *buf, or ~0u. */
+static UINT index_push(const uint32_t *data, UINT count, VkBuffer *buf)
 {
-    D3D11_MAPPED_SUBRESOURCE m;
-    D3D11_MAP mode = D3D11_MAP_WRITE_NO_OVERWRITE;
-    UINT bytes = count * 4u, off;
+    VkDeviceSize off;
+    UINT bytes = count * 4u;
+    void *p;
 
     if (!bytes)
         return ~0u;
-    if (!s_iring || bytes > s_iring_size) {
-        D3D11_BUFFER_DESC bd;
-        UINT want = bytes * 4 > (16u << 20) ? bytes * 4 : (16u << 20);
-        if (s_iring) ID3D11Buffer_Release(s_iring);
-        s_iring = NULL;
-        s_pipe.valid = 0;                    /* a new buffer to bind */
-        s_iring_size = 0;
-        memset(&bd, 0, sizeof bd);
-        bd.ByteWidth = want;
-        bd.Usage = D3D11_USAGE_DYNAMIC;
-        bd.BindFlags = D3D11_BIND_INDEX_BUFFER;
-        bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-        if (gpu_call_failed(ID3D11Device_CreateBuffer(s_dev, &bd, NULL, &s_iring),
-                            "creating index ring"))
-            return ~0u;
-        s_iring_size = want;
-        s_iring_pos = want;
-    }
-    off = (s_iring_pos + 3u) & ~3u;
-    if (off > s_iring_size || s_iring_size - off < bytes) {
-        mode = D3D11_MAP_WRITE_DISCARD;
-        off = 0;
-    }
-    if (gpu_call_failed(ID3D11DeviceContext_Map(s_ctx, (ID3D11Resource *)s_iring, 0, mode, 0, &m),
-                        "mapping index ring"))
+    p = vkr_ring_alloc(bytes, 16, buf, &off);
+    if (!p) {
+        fprintf(stderr, "[GPU-VK] index ring allocation failed (%u bytes)\n", bytes);
         return ~0u;
-    memcpy((uint8_t *)m.pData + off, data, bytes);
-    ID3D11DeviceContext_Unmap(s_ctx, (ID3D11Resource *)s_iring, 0);
-    s_iring_pos = off + bytes;
-    return off;
+    }
+    memcpy(p, data, bytes);
+    return (UINT)off;
 }
 
-/* A vertex-program draw's streams and its indices in one map of the vertex
+/* A vertex-program draw's streams and its indices in one allocation of the
  * ring (it is an index buffer too): one Map/Unmap a draw instead of two, which
- * the driver charges for on slow CPUs. RECOMP_GPU_GEOM_ONE_MAP=0 maps the
- * streams and the index ring separately as before. Returns the indices' byte
- * offset, or ~0u. */
+ * the driver charges for on slow CPUs (D3D11; in Vulkan the ring is always
+ * mapped, so this only saves an allocation). RECOMP_GPU_GEOM_ONE_MAP=0 places
+ * the streams and the indices separately as before. Returns the indices' byte
+ * offset in *buf, or ~0u; the streams' offsets and strides go to offs/strides. */
 static int geom_one_map(void)
 {
     static int on = -1;
@@ -1170,10 +1142,10 @@ static int geom_one_map(void)
     return on;
 }
 
-static UINT geom_push(const Nv2aXVsBatch *b)
+static UINT geom_push(const Nv2aXVsBatch *b, VkBuffer *buf, UINT *offs, UINT *strides)
 {
-    D3D11_MAPPED_SUBRESOURCE m;
-    D3D11_MAP mode = D3D11_MAP_WRITE_NO_OVERWRITE;
+    VkDeviceSize at;
+    uint8_t *m;
     UINT pos[NV2A_XVS_MAX_STREAMS], total = 0, base, k, ipos, ibytes = b->nindices * 4u;
 
     for (k = 0; k < b->nstreams; k++) {
@@ -1184,32 +1156,28 @@ static UINT geom_push(const Nv2aXVsBatch *b)
     total = (total + 15u) & ~15u;
     ipos = total;
     total += ibytes;
-    if (!ibytes || !ring_ensure(total))
+    if (!ibytes)
         return ~0u;
-    base = (s_vring_pos + 15u) & ~15u;
-    if (base > s_vring_size || s_vring_size - base < total) {
-        mode = D3D11_MAP_WRITE_DISCARD;
-        base = 0;
+    m = (uint8_t *)vkr_ring_alloc(total, 16, buf, &at);
+    if (!m) {
+        fprintf(stderr, "[GPU-VK] mapping vertex streams and indices failed (%u bytes)\n", total);
+        return ~0u;
     }
-    if (gpu_call_failed(ID3D11DeviceContext_Map(s_ctx, (ID3D11Resource *)s_vring, 0, mode, 0, &m),
-                        "mapping vertex streams and indices"))
-        return ~0u;
+    base = (UINT)at;
     for (k = 0; k < b->nstreams; k++) {
-        memcpy((uint8_t *)m.pData + base + pos[k], b->streams[k].data, b->streams[k].bytes);
-        s_vlast_strides[k] = b->streams[k].stride;
-        s_vlast_offs[k] = base + pos[k];
+        memcpy(m + pos[k], b->streams[k].data, b->streams[k].bytes);
+        strides[k] = b->streams[k].stride;
+        offs[k] = base + pos[k];
     }
-    memcpy((uint8_t *)m.pData + base + ipos, b->indices, ibytes);
-    ID3D11DeviceContext_Unmap(s_ctx, (ID3D11Resource *)s_vring, 0);
-    s_vring_pos = base + total;
+    memcpy(m + ipos, b->indices, ibytes);
     return base + ipos;
 }
 
-/* Several streams into the vertex ring at once, 16-byte aligned each. */
-static int vertex_streams_push(const Nv2aXVsBatch *b)
+/* Several streams into the ring at once, 16-byte aligned each. */
+static int vertex_streams_push(const Nv2aXVsBatch *b, VkBuffer *buf, UINT *offs, UINT *strides)
 {
-    D3D11_MAPPED_SUBRESOURCE m;
-    D3D11_MAP mode = D3D11_MAP_WRITE_NO_OVERWRITE;
+    VkDeviceSize at;
+    uint8_t *m;
     UINT pos[NV2A_XVS_MAX_STREAMS], total = 0, base, k;
 
     for (k = 0; k < b->nstreams; k++) {
@@ -1217,36 +1185,31 @@ static int vertex_streams_push(const Nv2aXVsBatch *b)
         pos[k] = total;
         total += b->streams[k].bytes;
     }
-    if (!ring_ensure(total))
+    if (!total)
+        total = 16;                      /* (empty streams: still a buffer to bind) */
+    m = (uint8_t *)vkr_ring_alloc(total, 16, buf, &at);
+    if (!m) {
+        fprintf(stderr, "[GPU-VK] mapping vertex streams failed (%u bytes)\n", total);
         return 0;
-    base = (s_vring_pos + 15u) & ~15u;
-    if (base > s_vring_size || s_vring_size - base < total) {
-        mode = D3D11_MAP_WRITE_DISCARD;
-        base = 0;
     }
-    if (gpu_call_failed(ID3D11DeviceContext_Map(s_ctx, (ID3D11Resource *)s_vring, 0, mode, 0, &m),
-                        "mapping vertex streams"))
-        return 0;
+    base = (UINT)at;
     for (k = 0; k < b->nstreams; k++) {
-        memcpy((uint8_t *)m.pData + base + pos[k], b->streams[k].data, b->streams[k].bytes);
-        s_vlast_strides[k] = b->streams[k].stride;
-        s_vlast_offs[k] = base + pos[k];
+        memcpy(m + pos[k], b->streams[k].data, b->streams[k].bytes);
+        strides[k] = b->streams[k].stride;
+        offs[k] = base + pos[k];
     }
-    ID3D11DeviceContext_Unmap(s_ctx, (ID3D11Resource *)s_vring, 0);
-    s_vring_pos = base + total;
     return 1;
 }
 
 static int d3d_submit_vertex_draw(const Nv2aSurface *s, const Nv2aXVsBatch *b)
 {
     Vsh *v;
-    ID3D11Buffer *cbs[2], *ib;
+    VkBuffer ib;
     UINT voff = 0, ioff, stride;
     RLayout *il;
     int r;
 
-    s_vlast = NULL;
-    s_vlast_culled = 0;
+    /* (the D3D11 renderer noted the last draw here for vsh_readback, which the Vulkan back end does not have) */
     if (!b || !b->nindices || !ensure_device())
         return 0;
     if (!(v = get_vsh(b))) {
@@ -1269,7 +1232,6 @@ static int d3d_submit_vertex_draw(const Nv2aSurface *s, const Nv2aXVsBatch *b)
     if (prepare_started)
         s_st.vertex_prepare_ticks += bruteforce_perf_clock() - prepare_started;
     if (r < 0) {
-        s_vlast_culled = 1;
         return 1;               /* both faces culled: nothing to draw */
     }
     if (r == 0) {
@@ -1280,7 +1242,6 @@ static int d3d_submit_vertex_draw(const Nv2aSurface *s, const Nv2aXVsBatch *b)
         }
         if (s_xprep_texrej && !cpu_fallback && !rpz_ab_off(8)) {
             s_texrej_skips++;
-            s_vlast_culled = 1;
 #ifdef RECOMP_DEBUG_TOOLS
             dl_outcome("skipped", "texture reject (depth alias)");
 #endif
@@ -1289,15 +1250,11 @@ static int d3d_submit_vertex_draw(const Nv2aSurface *s, const Nv2aXVsBatch *b)
         return 0;
     }
     if (!s_kcb) {
-        D3D11_BUFFER_DESC bd;
-        memset(&bd, 0, sizeof bd);
-        bd.ByteWidth = (sizeof(GpuVshConsts) + 15) & ~15u;
-        bd.Usage = D3D11_USAGE_DYNAMIC;
-        bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
-        bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-        if (gpu_call_failed(ID3D11Device_CreateBuffer(s_dev, &bd, NULL, &s_kcb),
-                            "creating vertex-program constants"))
+        s_kcb = rcb_create((sizeof(GpuVshConsts) + 15) & ~15u);
+        if (!s_kcb) {
+            fprintf(stderr, "[GPU-VK] creating vertex-program constants failed\n");
             return 0;
+        }
         s_pipe.valid = 0;
     }
     RPZ_BEGIN(rpz_vtx);
@@ -1528,13 +1485,7 @@ static int d3d_submit_vertex_draw(const Nv2aSurface *s, const Nv2aXVsBatch *b)
             memcpy(k.splitinfo2, splitinfo2, sizeof splitinfo2);
             memcpy(k.splitinfo3, splitinfo3, sizeof splitinfo3);
             if (!s_kvalid || memcmp(&k, &s_kshadow, sizeof k)) {
-                D3D11_MAPPED_SUBRESOURCE m;
-                if (gpu_call_failed(ID3D11DeviceContext_Map(s_ctx, (ID3D11Resource *)s_kcb, 0,
-                                                            D3D11_MAP_WRITE_DISCARD, 0, &m),
-                                    "mapping vertex-program constants"))
-                    return 0;
-                memcpy(m.pData, &k, sizeof k);
-                ID3D11DeviceContext_Unmap(s_ctx, (ID3D11Resource *)s_kcb, 0);
+                rcb_update(s_kcb, &k, sizeof k);   /* goes up with the next draw that uses it */
                 s_kshadow = k;
                 s_kvalid = 1;
                 s_st.kup++;
@@ -1546,70 +1497,74 @@ static int d3d_submit_vertex_draw(const Nv2aSurface *s, const Nv2aXVsBatch *b)
     stride = 16u * v->nin;
     il = v->il;
     ioff = ~0u;
-    ib = NULL;
+    ib = VK_NULL_HANDLE;
     if (b->nstreams && v->nin) {
-        ID3D11Buffer *bufs[NV2A_XVS_MAX_STREAMS];
+        VkBuffer vb = VK_NULL_HANDLE;
+        UINT offs[NV2A_XVS_MAX_STREAMS], strides[NV2A_XVS_MAX_STREAMS];
         static int conv_bound;
+        static VkBufferView conv_table;
         UINT k;
         if (b->nstreams > NV2A_XVS_MAX_STREAMS || !(il = vfetch_layout(v, b)))
             return 0;
         if (geom_one_map()) {
-            if ((ioff = geom_push(b)) == ~0u)
+            if ((ioff = geom_push(b, &vb, offs, strides)) == ~0u)
                 return 0;
-            ib = s_vring;
-        } else if (!vertex_streams_push(b))
+            ib = vb;
+        } else if (!vertex_streams_push(b, &vb, offs, strides))
             return 0;
-        for (k = 0; k < b->nstreams; k++)
-            bufs[k] = s_vring;
         if (!conv_bound) {
-            VkImageView t = vfetch_table();
-            if (!t)
+            conv_table = vfetch_table();
+            if (!conv_table)
                 return 0;
-            ID3D11DeviceContext_VSSetShaderResources(s_ctx, 0, 1, &t);
             conv_bound = 1;
         }
-        ID3D11DeviceContext_IASetVertexBuffers(s_ctx, 0, b->nstreams, bufs, s_vlast_strides,
-                                               s_vlast_offs);
-        s_vlast_ns = b->nstreams;
-        s_vlast_il = il;
-        s_vlast_raw = 1;
+        /* the conversion table (t0 of the vertex stage, Buffer<float> cvT): D3D11 kept it bound once; here it is
+         * set again with every raw draw, as nothing else must take that slot from it */
+        rs_texel(VKD_STAGE_VS, 0, conv_table);
+        for (k = 0; k < b->nstreams; k++)
+            rs_vb(k, vb, offs[k], strides[k]);
         s_st.vraw++;
     } else {
         if (v->nin) {
-            voff = ring_push(b->inputs, b->nverts * stride, stride);
-            if (voff == ~0u)
+            VkBuffer vb = VK_NULL_HANDLE;
+            VkDeviceSize at;
+            void *p = vkr_ring_alloc((VkDeviceSize)b->nverts * stride, 16, &vb, &at);
+            if (!p) {
+                fprintf(stderr, "[GPU-VK] vertex ring allocation failed\n");
                 return 0;
-            ID3D11DeviceContext_IASetVertexBuffers(s_ctx, 0, 1, &s_vring, &stride, &voff);
+            }
+            memcpy(p, b->inputs, (size_t)b->nverts * stride);
+            voff = (UINT)at;
+            rs_vb(0, vb, voff, stride);
         }
-        s_vlast_raw = 0;
     }
-    if (ib != s_vring) {                /* indices in their own ring */
-        ioff = index_push(b->indices, b->nindices);
-        ib = s_iring;
+    if (ib == VK_NULL_HANDLE) {         /* indices in their own part of the ring */
+        ioff = index_push(b->indices, b->nindices, &ib);
     }
     RPZ_END(RPZ_DRAW_VERTEX, rpz_vtx);
     if (ioff == ~0u)
         return 0;
-    cbs[0] = s_xcb;
-    cbs[1] = s_kcb;
     {
         VkrShader *gs = vsh_filter_gs();
-        static ID3D11Buffer *ib_bound;
+        static VkBuffer ib_bound;
+        /* the index buffer is bound at 0 and the draw starts at ioff / 4, as in D3D11 (zeq_measure draws the
+         * same range again) */
         if (!s_pipe.valid || ib_bound != ib) {
-            ID3D11DeviceContext_IASetIndexBuffer(s_ctx, ib, DXGI_FORMAT_R32_UINT, 0);
+            rs_ib(ib, 0, VK_INDEX_TYPE_UINT32);
             ib_bound = ib;
         }
         if (!s_pipe.valid) {
-            ID3D11DeviceContext_IASetPrimitiveTopology(s_ctx, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-            ID3D11DeviceContext_VSSetConstantBuffers(s_ctx, 0, 2, cbs);
-            ID3D11DeviceContext_GSSetConstantBuffers(s_ctx, 1, 1, &cbs[1]);   /* wideinfo */
+            rs_topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
+            rs_cb(VKD_STAGE_VS, 0, s_xcb);
+            rs_cb(VKD_STAGE_VS, 1, s_kcb);
+            rs_cb(VKD_STAGE_GS, 1, s_kcb);     /* wideinfo */
         }
         if (!s_pipe.valid || s_pipe.il != il)
-            ID3D11DeviceContext_IASetInputLayout(s_ctx, il);
+            rs_layout(il);
         if (!s_pipe.valid || s_pipe.vs != v->vs)
-            ID3D11DeviceContext_VSSetShader(s_ctx, v->vs, NULL, 0);
+            rs_vs(v->vs);
         if (!s_pipe.valid || s_pipe.gs != gs)
-            ID3D11DeviceContext_GSSetShader(s_ctx, gs, NULL, 0);
+            rs_gs(gs);
         s_pipe.il = il;
         s_pipe.vs = v->vs;
         s_pipe.gs = gs;
@@ -1622,31 +1577,28 @@ static int d3d_submit_vertex_draw(const Nv2aSurface *s, const Nv2aXVsBatch *b)
         probe_srv(s_dl_seq ? s_dl_seq - 1 : 0);
     if (s_probe_armed && s_gen >= s_probe_armed && getenv("RECOMP_DEBUG_PROBE_SAMPLES")) {
         /* debug: samples each draw in the probe window writes */
-        VkrQuery *pq = query_create(D3D11_QUERY_OCCLUSION);
-        UINT64 pv = 0;
+        VkrQuery *pq = vkr_query_create();
+        uint64_t pv = 0;
         if (pq) {
-            ID3D11DeviceContext_Begin(s_ctx, (ID3D11Asynchronous *)pq);
-            ID3D11DeviceContext_DrawIndexed(s_ctx, b->nindices, ioff / 4u, 0);
-            ID3D11DeviceContext_End(s_ctx, (ID3D11Asynchronous *)pq);
-            while (ID3D11DeviceContext_GetData(s_ctx, (ID3D11Asynchronous *)pq, &pv, sizeof pv, 0) == S_FALSE)
+            vkr_query_begin(pq);
+            rs_draw_indexed(b->nindices, ioff / 4u, 0);
+            vkr_query_end(pq);
+            while (!vkr_query_result(pq, &pv, 0))
                 ;
-            ID3D11Query_Release(pq);
+            vkr_query_release(pq);
             fprintf(stderr, "[PROBE] frame %u draw %u rt %08X: %llu samples" " (%u indices)\n",
                     s_gen, s_dl_seq ? s_dl_seq - 1 : 0, s_cur ? s_cur->va : 0,
                     (unsigned long long)pv, b->nindices);
         } else {
-            ID3D11DeviceContext_DrawIndexed(s_ctx, b->nindices, ioff / 4u, 0);
+            rs_draw_indexed(b->nindices, ioff / 4u, 0);
         }
     } else
-    ID3D11DeviceContext_DrawIndexed(s_ctx, b->nindices, ioff / 4u, 0);
+    rs_draw_indexed(b->nindices, ioff / 4u, 0);
     s_cur->gpu_dirty = 1; s_cur->wserial = ++s_wserial; s_cur->write_gen = s_gen; note_depth_use();
     s_cur->guest_exact = 0;
     if (s_cur_depth && depth_state_can_write(b->xb.state))
         depth_written(s_cur_depth);
-    s_vlast = v;
-    s_vlast_voff = voff;
-    s_vlast_stride = stride;
-    s_vlast_nverts = b->nverts;
+    (void)voff;
     s_st.draws++;
     s_st.vdraws++;
     s_st.tris += b->nindices / 3;
@@ -1671,102 +1623,14 @@ static int d3d_xdraw_vsh(const Nv2aSurface *s, const Nv2aXVsBatch *b)
 
 /* RECOMP_GPU_VSH_VERIFY: the last draw_vsh batch's vertices through its
  * shader again, captured with stream output, mapped back to the executor's
- * terms (surface pixels and the title's z). */
+ * terms (surface pixels and the title's z). Debug verification only: Vulkan
+ * has no stream output here, so the Vulkan back end does not verify (the
+ * executor treats 0 as "no readback"). */
 static int d3d_vsh_readback(Nv2aXVsOut *out, uint32_t n)
 {
-    static ID3D11Buffer *sob, *stg;
-    static UINT so_cap;
-    static const D3D11_SO_DECLARATION_ENTRY decl[] = {
-        { 0, "SV_POSITION", 0, 0, 4, 0 },
-        { 0, "COLOR", 0, 0, 4, 0 },
-        { 0, "COLOR", 1, 0, 4, 0 },
-        { 0, "FOG", 0, 0, 1, 0 },
-        { 0, "SV_ClipDistance", 0, 0, 2, 0 },
-        { 0, NULL, 0, 0, 1, 0 },                  /* pad */
-        { 0, "TEXCOORD", 0, 0, 4, 0 },
-        { 0, "TEXCOORD", 1, 0, 4, 0 },
-        { 0, "TEXCOORD", 2, 0, 4, 0 },
-        { 0, "TEXCOORD", 3, 0, 4, 0 },
-    };
-    UINT stride = sizeof(Nv2aXVsOut), zero = 0, need = n * (UINT)sizeof(Nv2aXVsOut), i;
-    Vsh *v = s_vlast;
-    D3D11_MAPPED_SUBRESOURCE m;
-    ID3D11Buffer *nullb = NULL;
-
-    if (s_vlast_culled) {
-        fprintf(stderr, "[VSH-VERIFY] skipped fully culled batch: no GPU vertex output\n");
-        return 0;
-    }
-    if (!v || !v->code || n != s_vlast_nverts || !n)
-        return 0;
-    gpu_d3d11_check_device(s_dev, S_OK, "starting vertex verification readback");
-    if (!v->so && gpu_call_failed(ID3D11Device_CreateGeometryShaderWithStreamOutput(
-                    s_dev, v->code, v->code_size, decl, 10, &stride, 1,
-                    D3D11_SO_NO_RASTERIZED_STREAM, NULL, &v->so),
-                    "creating vertex verification shader")) {
-        v->so = NULL;
-        return 0;
-    }
-    if (need > so_cap) {
-        D3D11_BUFFER_DESC bd;
-        if (sob) ID3D11Buffer_Release(sob);
-        if (stg) ID3D11Buffer_Release(stg);
-        sob = stg = NULL;
-        so_cap = 0;
-        memset(&bd, 0, sizeof bd);
-        bd.ByteWidth = need;
-        bd.Usage = D3D11_USAGE_DEFAULT;
-        bd.BindFlags = D3D11_BIND_STREAM_OUTPUT;
-        if (gpu_call_failed(ID3D11Device_CreateBuffer(s_dev, &bd, NULL, &sob),
-                            "creating vertex verification output"))
-            return 0;
-        bd.Usage = D3D11_USAGE_STAGING;
-        bd.BindFlags = 0;
-        bd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-        if (gpu_call_failed(ID3D11Device_CreateBuffer(s_dev, &bd, NULL, &stg),
-                            "creating vertex verification staging buffer"))
-            return 0;
-        so_cap = need;
-    }
-    if (s_vlast_raw) {
-        ID3D11Buffer *bufs[NV2A_XVS_MAX_STREAMS];
-        for (i = 0; i < s_vlast_ns; i++)
-            bufs[i] = s_vring;
-        ID3D11DeviceContext_IASetInputLayout(s_ctx, s_vlast_il);
-        ID3D11DeviceContext_IASetVertexBuffers(s_ctx, 0, s_vlast_ns, bufs, s_vlast_strides,
-                                               s_vlast_offs);
-    } else {
-        ID3D11DeviceContext_IASetInputLayout(s_ctx, v->il);
-        if (v->nin)
-            ID3D11DeviceContext_IASetVertexBuffers(s_ctx, 0, 1, &s_vring, &s_vlast_stride,
-                                                   &s_vlast_voff);
-    }
-    s_pipe.valid = 0;
-    ID3D11DeviceContext_IASetPrimitiveTopology(s_ctx, D3D11_PRIMITIVE_TOPOLOGY_POINTLIST);
-    ID3D11DeviceContext_VSSetShader(s_ctx, v->vs, NULL, 0);
-    ID3D11DeviceContext_GSSetShader(s_ctx, v->so, NULL, 0);
-    ID3D11DeviceContext_SOSetTargets(s_ctx, 1, &sob, &zero);
-    ID3D11DeviceContext_Draw(s_ctx, n, 0);
-    ID3D11DeviceContext_SOSetTargets(s_ctx, 1, &nullb, &zero);
-    ID3D11DeviceContext_GSSetShader(s_ctx, NULL, NULL, 0);
-    ID3D11DeviceContext_IASetPrimitiveTopology(s_ctx, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-    ID3D11DeviceContext_CopyResource(s_ctx, (ID3D11Resource *)stg, (ID3D11Resource *)sob);
-    if (gpu_call_failed(ID3D11DeviceContext_Map(s_ctx, (ID3D11Resource *)stg, 0,
-                                                D3D11_MAP_READ, 0, &m),
-                        "mapping vertex verification readback"))
-        return 0;
-    memcpy(out, m.pData, need);
-    ID3D11DeviceContext_Unmap(s_ctx, (ID3D11Resource *)stg, 0);
-    for (i = 0; i < n; i++) {
-        float *p = out[i].pos, w = p[3];
-        if (w != 0.0f) {
-            float zd = p[2] / w;
-            p[0] = (p[0] / w + 1.0f) * 0.5f * s_xlast.surf[0];
-            p[1] = (1.0f - p[1] / w) * 0.5f * s_xlast.surf[1];
-            p[2] = s_xlast.depth[1] != 0.0f ? zd / s_xlast.depth[1] + s_xlast.depth[0] : zd;
-        }
-    }
-    return 1;
+    (void)out;
+    (void)n;
+    return 0;
 }
 
 /* ---- visibility tests -------------------------------------------------------- */

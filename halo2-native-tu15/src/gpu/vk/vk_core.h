@@ -35,6 +35,7 @@ typedef struct {
     uint32_t qfam;
     VkPhysicalDeviceProperties props;
     VkPhysicalDeviceMemoryProperties mem;
+    int has_window;             /* the surface/swapchain extensions are on */
     int has_bc, has_clip, has_aniso, has_depth_clamp, has_d24s8, has_geom, has_dual_src, has_independent_blend;
 } VkrDevice;
 extern VkrDevice vkr;
@@ -50,6 +51,12 @@ void vkr_submit(void);                          /* send it; a new one starts */
 int  vkr_done(uint64_t serial);                 /* finished (never waits) */
 void vkr_wait(uint64_t serial);                 /* wait (sends the current batch first when needed) */
 void vkr_wait_idle(void);
+/* vkr_submit that waits for `wait` (at `stage`) before running and signals `signal` when done (either may
+ * be VK_NULL_HANDLE): for presenting */
+void vkr_submit_ex(VkSemaphore wait, VkPipelineStageFlags stage, VkSemaphore signal);
+/* before vkr_init: enable window-system support (VK_KHR_surface + the platform surface extension
+ * on the instance, VK_KHR_swapchain on the device) */
+void vkr_want_window(void);
 void vkr_defer(void (*fn)(void *), void *arg);  /* run once the current batch has finished */
 int  vkr_recorded(void);                        /* the current batch has commands */
 
@@ -81,6 +88,10 @@ VkImageView vkr_image_subview(VkrImage *im, VkImageViewType type, VkFormat forma
 /* uploads (data in the image's source format; BC is decoded here when needed) */
 void vkr_image_upload(VkrImage *im, uint32_t level, uint32_t layer, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
                       const void *data, uint32_t pitch);
+/* a depth image's rectangle from D24S8 words (depth in the low 24 bits, stencil in the high 8; the layout
+ * readbacks return): depth and stencil written separately (float depth on the D32S8 fallback) */
+void vkr_image_upload_depth(VkrImage *im, uint32_t x, uint32_t y, uint32_t w, uint32_t h, const void *d24s8,
+                            uint32_t pitch);
 void vkr_image_copy(VkrImage *dst, uint32_t dlevel, uint32_t dlayer, int32_t dx, int32_t dy,
                     VkrImage *src, uint32_t slevel, uint32_t slayer, int32_t sx, int32_t sy, uint32_t w, uint32_t h);
 void vkr_image_blit(VkrImage *dst, uint32_t dlevel, int32_t dx0, int32_t dy0, int32_t dx1, int32_t dy1,
@@ -165,6 +176,7 @@ typedef struct {
     struct { VkBuffer buf; VkDeviceSize off, range; } cb[VKD_STAGES][8];
     VkImageView srv[VKD_STAGES][16];    /* t registers: images */
     VkBufferView texel[VKD_STAGES][16]; /* t registers: typed buffers */
+    struct { VkBuffer buf; VkDeviceSize off, range; } sb[VKD_STAGES][16]; /* t registers: raw/structured buffers */
     VkSampler smp[VKD_STAGES][8];
     VkBuffer vb[16]; VkDeviceSize vb_off[16];
     VkBuffer ib; VkDeviceSize ib_off; VkIndexType ib_type;
