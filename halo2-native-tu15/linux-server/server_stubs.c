@@ -27,7 +27,9 @@ int halo2_overlay_active(void) { return 0; }
 void halo2_overlay_notice(const char *text, int ms) { (void)ms; if (text) fprintf(stderr, "[NOTICE] %s\n", text); }
 
 /* the D3D11 back end */
+#ifndef H2_VULKAN
 void halo2_gpu_set_blur_near(float units) { (void)units; }
+#endif
 
 /* h2_mouse.c */
 void h2_mouse_live_menu(int live) { (void)live; }

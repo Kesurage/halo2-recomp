@@ -1,0 +1,283 @@
+/*
+ * D3DCompile for the Vulkan build: HLSL to SPIR-V with glslang's HLSL front end.
+ *
+ * The renderer's shaders are generated HLSL (rc_hlsl.c, vsh_hlsl.c) plus a few
+ * fixed ones (FXAA, SMAA, the scale blits). glslang compiles all of them; this
+ * file adds what D3D11 does implicitly and Vulkan does not:
+ *
+ *  - Stages link by semantic in D3D11 and by location in Vulkan. Every
+ *    varying is given the location its semantic has in one table shared by all
+ *    shaders, so a vertex shader's TEXCOORD0 meets the pixel shader's TEXCOORD0
+ *    whatever order the two structs declare them in.
+ *  - Registers become bindings: b<n>, s<n>, t<n>, u<n> of each stage land in
+ *    that stage's own range (VKD_BIND_*), so one push-descriptor set serves a
+ *    whole pipeline.
+ *  - SV_ClipDistance becomes an ordinary varying when the device has no clip
+ *    distances (Mali-G57): see VKD_CLIP_SEMANTIC.
+ *
+ * The blob D3DCompile returns is a VkdShaderBlob: a small header with what the
+ * device code needs to know (stage, vertex inputs, descriptor bindings) and
+ * the SPIR-V.
+ */
+#include <glslang/Public/ShaderLang.h>
+#include <glslang/Public/ResourceLimits.h>
+#include <SPIRV/GlslangToSpv.h>
+
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <string>
+#include <vector>
+#include <mutex>
+
+#include "vk_shader.h"
+
+namespace {
+
+std::mutex g_lock;          /* glslang's global state; and the semantic table */
+bool g_init;
+int g_clip_emulate = -1;    /* set by the device: 1 when it has no shaderClipDistance */
+
+/* One location per varying semantic, shared by every shader. */
+std::vector<std::string> g_semantics;
+
+int semantic_location(const char *name)
+{
+    std::string s(name);
+    for (auto &c : s) c = (char)toupper((unsigned char)c);
+    if (!s.empty() && !isdigit((unsigned char)s.back()))
+        s += "0";                      /* TEXCOORD == TEXCOORD0 */
+    for (size_t i = 0; i < g_semantics.size(); i++)
+        if (g_semantics[i] == s) return (int)i;
+    g_semantics.push_back(s);
+    if (g_semantics.size() > 30)
+        fprintf(stderr, "[VKD] warning: %zu varying semantics in use (device limit is about 32)\n",
+                g_semantics.size());
+    return (int)g_semantics.size() - 1;
+}
+
+EShLanguage stage_of(const char *target, uint32_t *stage)
+{
+    switch (target[0]) {
+    case 'v': *stage = VKD_STAGE_VS; return EShLangVertex;
+    case 'p': *stage = VKD_STAGE_PS; return EShLangFragment;
+    case 'g': *stage = VKD_STAGE_GS; return EShLangGeometry;
+    default:  *stage = VKD_STAGE_CS; return EShLangCompute;
+    }
+}
+
+std::string replace_all(std::string s, const std::string &from, const std::string &to)
+{
+    size_t at = 0;
+    while ((at = s.find(from, at)) != std::string::npos) {
+        s.replace(at, from.size(), to);
+        at += to.size();
+    }
+    return s;
+}
+
+/* ---- SPIR-V walking ---- */
+enum {
+    OpName = 5, OpMemberName = 6, OpEntryPoint = 15, OpTypeVoid = 19, OpTypeImage = 25, OpTypeSampler = 26,
+    OpTypeSampledImage = 27, OpTypeArray = 28, OpTypeRuntimeArray = 29, OpTypeStruct = 30, OpTypePointer = 32,
+    OpVariable = 59, OpDecorate = 71, OpDecorateString = 5632, OpConstant = 43
+};
+enum { DecBlock = 2, DecBufferBlock = 3, DecBuiltIn = 11, DecLocation = 30, DecBinding = 33,
+       DecDescriptorSet = 34, DecUserSemantic = 5635 };
+enum { SCUniformConstant = 0, SCInput = 1, SCUniform = 2, SCOutput = 3, SCStorageBuffer = 12 };
+
+struct Spv {
+    std::vector<uint32_t> &w;
+    explicit Spv(std::vector<uint32_t> &words) : w(words) {}
+    template <class F> void each(F f)
+    {
+        for (size_t i = 5; i < w.size();) {
+            uint32_t n = w[i] >> 16, op = w[i] & 0xFFFF;
+            if (!n) break;
+            f(i, op, n);
+            i += n;
+        }
+    }
+};
+
+const char *spv_string(const std::vector<uint32_t> &w, size_t at)
+{
+    return (const char *)&w[at];
+}
+
+/* Gives every varying the location of its semantic; records vertex inputs and descriptor bindings. */
+bool fix_and_reflect(std::vector<uint32_t> &w, uint32_t stage, VkdShaderInfo *info, std::string &err)
+{
+    Spv spv(w);
+    struct Var { uint32_t type = 0, sc = 0; int builtin = 0, binding = -1; const char *sem = nullptr;
+                 size_t loc_word = 0; bool is_var = false; };
+    uint32_t bound = w[3];
+    std::vector<Var> v(bound);
+    std::vector<uint32_t> type_op(bound), type_a(bound), type_b(bound), type_c(bound);
+    std::vector<int> block(bound), bufblock(bound);
+    std::vector<uint32_t> const_val(bound);
+
+    spv.each([&](size_t i, uint32_t op, uint32_t n) {
+        switch (op) {
+        case OpDecorate:
+            if (w[i + 2] == DecBuiltIn) v[w[i + 1]].builtin = 1;
+            else if (w[i + 2] == DecLocation) v[w[i + 1]].loc_word = i + 3;
+            else if (w[i + 2] == DecBinding) v[w[i + 1]].binding = (int)w[i + 3];
+            else if (w[i + 2] == DecBlock) block[w[i + 1]] = 1;
+            else if (w[i + 2] == DecBufferBlock) bufblock[w[i + 1]] = 1;
+            break;
+        case OpDecorateString:
+            if (w[i + 2] == DecUserSemantic) v[w[i + 1]].sem = spv_string(w, i + 3);
+            break;
+        case OpVariable:
+            v[w[i + 2]].type = w[i + 1];
+            v[w[i + 2]].sc = w[i + 3];
+            v[w[i + 2]].is_var = true;
+            break;
+        case OpTypeImage:      /* result, sampled type, dim, depth, arrayed, ms, sampled, format */
+            type_op[w[i + 1]] = op; type_a[w[i + 1]] = w[i + 3]; type_b[w[i + 1]] = w[i + 7];
+            break;
+        case OpTypePointer:
+            type_op[w[i + 1]] = op; type_a[w[i + 1]] = w[i + 3]; type_b[w[i + 1]] = w[i + 2];
+            break;
+        case OpTypeArray:
+            type_op[w[i + 1]] = op; type_a[w[i + 1]] = w[i + 2]; type_c[w[i + 1]] = w[i + 3];
+            break;
+        case OpTypeRuntimeArray:
+            type_op[w[i + 1]] = op; type_a[w[i + 1]] = w[i + 2];
+            break;
+        case OpTypeSampler: case OpTypeSampledImage: case OpTypeStruct:
+            type_op[w[i + 1]] = op;
+            break;
+        case OpConstant:
+            if (n >= 4) const_val[w[i + 2]] = w[i + 3];
+            break;
+        default:
+            break;
+        }
+    });
+
+    info->ninputs = 0;
+    info->nbindings = 0;
+    for (uint32_t id = 0; id < bound; id++) {
+        Var &x = v[id];
+        if (!x.is_var) continue;
+        if ((x.sc == SCInput || x.sc == SCOutput) && !x.builtin && x.loc_word) {
+            if (!x.sem) { err = "a varying without a semantic"; return false; }
+            if (stage == VKD_STAGE_VS && x.sc == SCInput) {
+                if (info->ninputs >= VKD_MAX_INPUTS) { err = "too many vertex inputs"; return false; }
+                VkdShaderInput &in = info->inputs[info->ninputs++];
+                snprintf(in.semantic, sizeof in.semantic, "%s", x.sem);
+                in.location = w[x.loc_word];
+            } else if (stage == VKD_STAGE_PS && x.sc == SCOutput) {
+                /* SV_Target<n> keeps the location glslang gave it */
+            } else {
+                w[x.loc_word] = (uint32_t)semantic_location(x.sem);
+            }
+            continue;
+        }
+        if (x.binding < 0 || !(x.sc == SCUniformConstant || x.sc == SCUniform || x.sc == SCStorageBuffer))
+            continue;
+        /* the pointee, through any array */
+        uint32_t t = type_op[x.type] == OpTypePointer ? type_a[x.type] : x.type, count = 1;
+        if (type_op[t] == OpTypeArray) { count = const_val[type_c[t]] ? const_val[type_c[t]] : 1; t = type_a[t]; }
+        uint32_t kind;
+        if (type_op[t] == OpTypeSampler) kind = VKD_DESC_SAMPLER;
+        else if (type_op[t] == OpTypeImage) {
+            uint32_t dim = type_a[t], sampled = type_b[t];
+            if (dim == 5 /* Buffer */) kind = sampled == 2 ? VKD_DESC_STORAGE_TEXEL : VKD_DESC_TEXEL;
+            else kind = sampled == 2 ? VKD_DESC_STORAGE_IMAGE : VKD_DESC_IMAGE;
+        } else if (x.sc == SCStorageBuffer || bufblock[t]) kind = VKD_DESC_SSBO;
+        else kind = VKD_DESC_UBO;
+        if (info->nbindings >= VKD_MAX_BINDINGS) { err = "too many resources"; return false; }
+        info->bindings[info->nbindings].binding = (uint32_t)x.binding;
+        info->bindings[info->nbindings].kind = kind;
+        info->bindings[info->nbindings].count = count;
+        info->nbindings++;
+    }
+    return true;
+}
+
+}  // namespace
+
+extern "C" void vkd_hlsl_set_clip_emulation(int on)
+{
+    g_clip_emulate = on;
+}
+
+/* Returns a malloc'd VkdShaderBlob, or NULL with *log set (malloc'd). */
+extern "C" VkdShaderBlob *vkd_hlsl_compile(const char *src, size_t len, const char *name, const char *entry,
+                                           const char *target, char **log)
+{
+    std::lock_guard<std::mutex> hold(g_lock);
+    uint32_t stage;
+    EShLanguage lang = stage_of(target, &stage);
+    std::string text(src, len);
+    std::string err;
+    *log = nullptr;
+
+    if (!g_init) {
+        glslang::InitializeProcess();
+        g_init = true;
+    }
+    if (g_clip_emulate > 0)
+        text = replace_all(text, "SV_ClipDistance0", VKD_CLIP_SEMANTIC);
+
+    glslang::TShader sh(lang);
+    const char *strs[1] = { text.c_str() };
+    const int lens[1] = { (int)text.size() };
+    const char *names[1] = { name ? name : "hlsl" };
+    sh.setStringsWithLengthsAndNames(strs, lens, names, 1);
+    sh.setEntryPoint("main");          /* the SPIR-V entry point; the pipeline asks for "main" */
+    sh.setSourceEntryPoint(entry);
+    sh.setEnvInput(glslang::EShSourceHlsl, lang, glslang::EShClientVulkan, 100);
+    sh.setEnvClient(glslang::EShClientVulkan, glslang::EShTargetVulkan_1_1);
+    sh.setEnvTarget(glslang::EShTargetSpv, glslang::EShTargetSpv_1_3);
+    sh.setEnvTargetHlslFunctionality1();
+    sh.setHlslIoMapping(true);
+    sh.setAutoMapBindings(true);
+    sh.setAutoMapLocations(true);
+    {
+        uint32_t base = vkd_stage_binding_base(stage);
+        sh.setShiftBinding(glslang::EResUbo, base + VKD_BIND_B);
+        sh.setShiftBinding(glslang::EResSampler, base + VKD_BIND_S);
+        sh.setShiftBinding(glslang::EResTexture, base + VKD_BIND_T);
+        sh.setShiftBinding(glslang::EResSsbo, base + VKD_BIND_T);   /* ByteAddressBuffer is a t register */
+        sh.setShiftBinding(glslang::EResUav, base + VKD_BIND_U);
+        sh.setShiftBinding(glslang::EResImage, base + VKD_BIND_U);
+    }
+    EShMessages msg = (EShMessages)(EShMsgSpvRules | EShMsgVulkanRules | EShMsgReadHlsl |
+                                    EShMsgHlslOffsets | EShMsgHlslLegalization);
+    if (!sh.parse(GetDefaultResources(), 100, false, msg)) {
+        err = std::string("parse: ") + sh.getInfoLog();
+    } else {
+        glslang::TProgram prog;
+        prog.addShader(&sh);
+        if (!prog.link(msg) || !prog.mapIO()) {
+            err = std::string("link: ") + prog.getInfoLog();
+        } else {
+            std::vector<uint32_t> spirv;
+            glslang::SpvOptions opt;
+            opt.disableOptimizer = false;   /* legalisation needs the optimiser for HLSL */
+            opt.validate = false;
+            glslang::GlslangToSpv(*prog.getIntermediate(lang), spirv, &opt);
+            VkdShaderInfo info;
+            memset(&info, 0, sizeof info);
+            info.stage = stage;
+            if (spirv.size() < 5) err = "no SPIR-V";
+            else if (fix_and_reflect(spirv, stage, &info, err)) {
+                size_t bytes = sizeof(VkdShaderBlob) + spirv.size() * 4;
+                VkdShaderBlob *b = (VkdShaderBlob *)calloc(1, bytes);
+                if (!b) return nullptr;
+                b->magic = VKD_SHADER_MAGIC;
+                b->info = info;
+                b->nwords = (uint32_t)spirv.size();
+                memcpy(b->words, spirv.data(), spirv.size() * 4);
+                return b;
+            }
+        }
+    }
+    *log = strdup(err.c_str());
+    return nullptr;
+}

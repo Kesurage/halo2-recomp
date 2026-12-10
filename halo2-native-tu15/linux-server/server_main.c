@@ -403,9 +403,24 @@ int main(int argc, char **argv)
         extern void nv2a_pb_set_inline_packed_layout(int enable);
         nv2a_pb_set_inline_packed_layout(1);
     }
-    nv2a_backend_ext_register(&s_null_backend_ext);
-    nv2a_backend_register(&s_null_backend);
-    fprintf(stderr, "[GPU] dedicated server: no GPU back end (nothing drawn)\n");
+#ifdef H2_VULKAN
+    /* H2_GPU=1: draw with the PC renderer on Vulkan (gpu/vk; the Android experiment) */
+    if (getenv("H2_GPU") && !strcmp(getenv("H2_GPU"), "1")) {
+        extern int bruteforce_d3d11_install(void);
+        if (bruteforce_d3d11_install())
+            fprintf(stderr, "[GPU] Vulkan renderer installed\n");
+        else {
+            fprintf(stderr, "[GPU] Vulkan renderer failed; no GPU back end\n");
+            nv2a_backend_ext_register(&s_null_backend_ext);
+            nv2a_backend_register(&s_null_backend);
+        }
+    } else
+#endif
+    {
+        nv2a_backend_ext_register(&s_null_backend_ext);
+        nv2a_backend_register(&s_null_backend);
+        fprintf(stderr, "[GPU] dedicated server: no GPU back end (nothing drawn)\n");
+    }
     g_apu_state = mcpx_apu_init_standalone((uint8_t *)xbox_GetMemoryBase());
     fprintf(stderr, "[BOOT] emulated APU %s\n", g_apu_state ? "up (no audio device)" : "FAILED to initialise");
 

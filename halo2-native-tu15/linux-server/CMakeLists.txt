@@ -63,6 +63,34 @@ target_compile_options(h2server PRIVATE -Wno-deprecated-declarations -Wno-int-co
 find_package(OpenSSL REQUIRED)
 target_link_libraries(h2server PRIVATE xboxrecomp OpenSSL::Crypto m pthread dl)
 
+# H2_VULKAN: the PC renderer (src/gpu, unchanged) on Vulkan through a Direct3D 11 shim (src/gpu/vk), drawn when the
+# server runs with H2_GPU=1. Needs Vulkan headers/loader and glslang (HLSL front end). The Android experiment.
+option(H2_VULKAN "build the Vulkan renderer into h2server" OFF)
+if(H2_VULKAN)
+    enable_language(CXX)
+    set(VK_DIR ${H2_ROOT}/src/gpu/vk)
+    set(H2_VK_RENDERER
+        ${H2_ROOT}/src/gpu/d3d11_backend.c ${H2_ROOT}/src/gpu/render_scale.c ${H2_ROOT}/src/gpu/fxaa.c
+        ${H2_ROOT}/src/gpu/smaa.c ${H2_ROOT}/src/gpu/texture_decode.c ${H2_ROOT}/src/gpu/texture_sampler.c
+        ${H2_ROOT}/src/gpu/tex_pack.c ${H2_ROOT}/src/gpu/shader_cache.c ${H2_ROOT}/src/perf_counters.c)
+    set(H2_VK_SHIM ${VK_DIR}/d3d11_vk.c ${VK_DIR}/vk_bc.c ${VK_DIR}/vk_win.c ${VK_DIR}/vk_present.c)
+    add_library(h2_vk OBJECT ${H2_VK_RENDERER} ${H2_VK_SHIM})
+    target_include_directories(h2_vk BEFORE PRIVATE ${VK_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/compat)
+    target_include_directories(h2_vk PRIVATE ${VK_DIR} ${H2_ROOT}/src ${H2_ROOT}/src/gpu ${H2_ROOT}/src/recomp
+        ${XBOXRECOMP_DIR}/include ${XBOXRECOMP_DIR}/src ${XBOXRECOMP_DIR}/src/kernel ${XBOXRECOMP_DIR}/src/d3d
+        ${XBOXRECOMP_DIR}/src/video)
+    target_compile_definitions(h2_vk PRIVATE H2_LINUX_SERVER=1 H2_VULKAN=1)
+    target_compile_options(h2_vk PRIVATE -w -include ${VK_DIR}/include/vk_prelude.h)
+    set_source_files_properties(${H2_ROOT}/src/gpu/d3d11_backend.c PROPERTIES COMPILE_DEFINITIONS VKD_BACKEND_TU=1)
+    add_library(h2_vk_hlsl OBJECT ${VK_DIR}/vk_hlsl.cpp)
+    target_compile_definitions(h2_vk_hlsl PRIVATE ENABLE_HLSL=1 ENABLE_OPT=1)
+    target_include_directories(h2_vk_hlsl PRIVATE ${VK_DIR} ${GLSLANG_INCLUDE_DIR})
+    target_sources(h2server PRIVATE $<TARGET_OBJECTS:h2_vk> $<TARGET_OBJECTS:h2_vk_hlsl>)
+    target_compile_definitions(h2server PRIVATE H2_VULKAN=1)
+    set_target_properties(h2server PROPERTIES LINKER_LANGUAGE CXX)
+    target_link_libraries(h2server PRIVATE ${H2_GLSLANG_LIBS} vulkan)
+endif()
+
 # halo2_import and halo2_mappack: the Windows importers (../installer) built on Linux with installer/posix, so the
 # server can set itself up from the player's disc images (server_main.c: disc_setup). The title update patches go
 # beside them in patches/ (installer/patches/*.tu15.h2p).
