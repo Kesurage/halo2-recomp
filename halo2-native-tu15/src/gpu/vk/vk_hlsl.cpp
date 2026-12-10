@@ -77,6 +77,32 @@ std::string replace_all(std::string s, const std::string &from, const std::strin
     return s;
 }
 
+/*
+ * Clip distances on a device without them: the vertex program's SV_ClipDistance0 (w, the near plane and the
+ * z range, vsh_hlsl.c) becomes the varying VKDCLIP0, and the combiner pixel shader (rc_hlsl.c) discards where
+ * any of it is negative. A vertex shader that writes no clip distances (the screen-space one) writes 1s, so
+ * the pixel shader always has the input.
+ */
+void emulate_clip(std::string &text, uint32_t stage)
+{
+    static const std::string vs_struct = "struct VSOut { float4 p : SV_Position;";
+    static const std::string ps_struct = "struct PSIn { float4 p : SV_Position; float4 d0 : COLOR0;";
+    static const std::string field = " float4 vkdclip : " VKD_CLIP_SEMANTIC ";";
+    text = replace_all(text, "SV_ClipDistance0", VKD_CLIP_SEMANTIC);
+    if (stage == VKD_STAGE_VS && text.find(VKD_CLIP_SEMANTIC) == std::string::npos) {
+        size_t at = text.find(vs_struct), init = text.find("VSOut o;");
+        if (at == std::string::npos || init == std::string::npos) return;
+        text.insert(init + 8, " o.vkdclip = float4(1.0, 1.0, 1.0, 1.0);");
+        text.insert(at + vs_struct.size(), field);
+    } else if (stage == VKD_STAGE_PS) {
+        size_t at = text.find(ps_struct), entry = text.find("ps_main(");
+        size_t body = entry == std::string::npos ? entry : text.find('{', entry);
+        if (at == std::string::npos || body == std::string::npos) return;
+        text.insert(body + 1, " if (any(i.vkdclip < 0.0)) discard;");
+        text.insert(at + ps_struct.size(), field);
+    }
+}
+
 /* ---- SPIR-V walking ---- */
 enum {
     OpName = 5, OpMemberName = 6, OpEntryPoint = 15, OpTypeVoid = 19, OpTypeImage = 25, OpTypeSampler = 26,
@@ -222,7 +248,7 @@ extern "C" VkdShaderBlob *vkd_hlsl_compile(const char *src, size_t len, const ch
         g_init = true;
     }
     if (g_clip_emulate > 0)
-        text = replace_all(text, "SV_ClipDistance0", VKD_CLIP_SEMANTIC);
+        emulate_clip(text, stage);
 
     glslang::TShader sh(lang);
     const char *strs[1] = { text.c_str() };
