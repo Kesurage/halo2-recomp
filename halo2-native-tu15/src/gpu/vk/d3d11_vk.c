@@ -29,6 +29,7 @@
 #include <string.h>
 #include <pthread.h>
 #include <math.h>
+#include <time.h>
 
 #include "d3d11.h"
 #include "d3dcompiler.h"
@@ -73,6 +74,30 @@ ULONG vkd_Release(VkdObject *o)
     if (o->destroy) o->destroy(o);
     else free(o);
     return 0;
+}
+
+/* ------------------------------------------------------------------------ */
+/* counters (VKD_STATS=1: a line every 120 frames)                          */
+/* ------------------------------------------------------------------------ */
+enum { O_DISPATCH, O_CLEAR, O_UPLOAD, O_UPDATE_BUF, O_COPY_TEX, O_COPY_BUF, O_MIPS, O_COUNT };
+static const char *const s_oname[O_COUNT] = { "dispatch", "clear", "upload", "update", "copytex", "copybuf", "mips" };
+enum { W_OTHER, W_STAGE_UP, W_BUF_PART, W_STAGE_COPY, W_BUF_COPY, W_DISCARD, W_MAP_BUF, W_MAP_TEX_READ, W_MAP_TEX_WRITE,
+       W_QUERY, W_COUNT };
+static const char *const s_wname[W_COUNT] = { "other", "staging-upload", "buffer-part", "staging-copy", "buffer-copy",
+                                              "discard", "map-buffer", "map-read", "map-write", "query" };
+static int wait_why;
+static struct {
+    uint64_t passes, draws, submits, waits, pipes, pushes, discards, renames;
+    uint64_t outside[O_COUNT], broke[O_COUNT];
+    double wait_ms, wait_by_ms[W_COUNT];
+    uint64_t wait_by[W_COUNT];
+} vkd_st;
+
+static double now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec * 1000.0 + ts.tv_nsec / 1e6;
 }
 
 /* ------------------------------------------------------------------------ */
@@ -188,6 +213,7 @@ static void submit(void)
         VKD_LOG("queue submit failed\n");
     g.slot_serial[g.slot] = g.serial;
     g.serial++;
+    vkd_st.submits++;
     g.slot = (g.slot + 1) % RING;
     if (g.slot_serial[g.slot] > g.completed) {
         vkWaitForFences(g.dev, 1, &g.fence[g.slot], VK_TRUE, UINT64_MAX);
@@ -201,7 +227,10 @@ static void submit(void)
 static void wait_serial(uint64_t serial)
 {
     int i;
+    double t0;
     if (serial <= g.completed) return;
+    vkd_st.waits++;
+    t0 = now_ms();
     if (serial >= g.serial) submit();
     for (i = 0; i < RING; i++)
         if (g.slot_serial[i] >= serial && g.slot_serial[i] > g.completed) {
@@ -216,6 +245,10 @@ static void wait_serial(uint64_t serial)
         vkQueueWaitIdle(g.queue);
     if (serial > g.completed) g.completed = serial;
     update_completed();
+    vkd_st.wait_ms += now_ms() - t0;
+    vkd_st.wait_by[wait_why]++;
+    vkd_st.wait_by_ms[wait_why] += now_ms() - t0;
+    wait_why = W_OTHER;
 }
 
 static VkCommandBuffer cmdbuf(void) { g.recording_used = 1; return g.cmd[g.slot]; }
@@ -1384,6 +1417,7 @@ static int begin_rendering(void)
     ri.pStencilAttachment = cx.dsv ? &sa : NULL;
     g.begin_rendering(cmdbuf(), &ri);
     cx.rendering = 1;
+    vkd_st.passes++;
     cx.r_w = w;
     cx.r_h = h;
     query_resume();
@@ -1391,8 +1425,10 @@ static int begin_rendering(void)
 }
 
 /* Anything that cannot happen inside rendering: ends it and orders it after what came before. */
-static VkCommandBuffer outside(void)
+static VkCommandBuffer outside(int why)
 {
+    if (cx.rendering) vkd_st.broke[why]++;
+    vkd_st.outside[why]++;
     end_rendering();
     full_barrier();
     return cmdbuf();
@@ -1718,7 +1754,7 @@ static PipeEntry *get_pipeline(void)
                     VKD_LOG("pipeline creation failed (%d): stages %u, inputs %u, colour %u, depth %u\n", (int)r, nst,
                             nva, k.ncolor, k.depth_fmt);
                 pe->pipe = VK_NULL_HANDLE;
-            } else if ((++made & (made - 1)) == 0)
+            } else if (vkd_st.pipes++, (++made & (made - 1)) == 0)
                 VKD_LOG("%u pipelines made, %u failed\n", made, failed);
         }
     }
@@ -1818,7 +1854,7 @@ static void push_descriptors(VkPipelineBindPoint point, VkPipelineLayout layout,
         }
         n++;
     }
-    if (n) g.push_desc(cmdbuf(), point, layout, 0, n, w);
+    if (n) { g.push_desc(cmdbuf(), point, layout, 0, n, w); vkd_st.pushes++; }
 }
 
 /* ------------------------------------------------------------------------ */
@@ -1882,6 +1918,7 @@ void vkd_Ctx_Draw(ID3D11DeviceContext *ctx, UINT n, UINT first)
     (void)ctx;
     if (!n || !prepare_draw()) return;
     vkCmdDraw(cmdbuf(), n, 1, first, 0);
+    vkd_st.draws++;
 }
 
 void vkd_Ctx_DrawIndexed(ID3D11DeviceContext *ctx, UINT n, UINT first, INT base)
@@ -1892,6 +1929,7 @@ void vkd_Ctx_DrawIndexed(ID3D11DeviceContext *ctx, UINT n, UINT first, INT base)
                          cx.ib_fmt == DXGI_FORMAT_R32_UINT ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
     mark_buffer(cx.ib);
     vkCmdDrawIndexed(cmdbuf(), n, 1, first, base, 0);
+    vkd_st.draws++;
 }
 
 /* ------------------------------------------------------------------------ */
@@ -1926,7 +1964,7 @@ void vkd_Ctx_Dispatch(ID3D11DeviceContext *ctx, UINT x, UINT y, UINT z)
         s_comp = ce;
     }
     if (!ce->pipe) return;
-    c = outside();
+    c = outside(O_DISPATCH);
     vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, ce->pipe);
     push_descriptors(VK_PIPELINE_BIND_POINT_COMPUTE, ce->pe.layout, ce->pe.bind, ce->pe.nbind);
     vkCmdDispatch(c, x, y, z);
@@ -2087,7 +2125,7 @@ void vkd_Ctx_ClearRenderTargetView(ID3D11DeviceContext *ctx, ID3D11RenderTargetV
         VkClearColorValue cv;
         VkImageSubresourceRange r = { VK_IMAGE_ASPECT_COLOR_BIT, v->mip, 1, 0, 1 };
         memcpy(cv.float32, rgba, 16);
-        vkCmdClearColorImage(outside(), t->img, VK_IMAGE_LAYOUT_GENERAL, &cv, 1, &r);
+        vkCmdClearColorImage(outside(O_CLEAR), t->img, VK_IMAGE_LAYOUT_GENERAL, &cv, 1, &r);
     }
     t->gpu_write = t->busy = g.serial;
 }
@@ -2117,7 +2155,7 @@ void vkd_Ctx_ClearDepthStencilView(ID3D11DeviceContext *ctx, ID3D11DepthStencilV
     } else {
         VkClearDepthStencilValue dv = { depth, stencil };
         VkImageSubresourceRange r = { aspect, 0, 1, 0, 1 };
-        vkCmdClearDepthStencilImage(outside(), t->img, VK_IMAGE_LAYOUT_GENERAL, &dv, 1, &r);
+        vkCmdClearDepthStencilImage(outside(O_CLEAR), t->img, VK_IMAGE_LAYOUT_GENERAL, &dv, 1, &r);
     }
     t->gpu_write = t->busy = g.serial;
 }
@@ -2162,7 +2200,7 @@ static void tex_upload(Texture *t, UINT sub, const D3D11_BOX *box, const void *d
     if (t->staging) {
         uint8_t *dst = t->host->v[0].ptr + t->sub_off[sub];
         level_layout(&t->fmt, w, h, &row, &rows);
-        wait_serial(t->busy);
+        wait_why = W_STAGE_UP, wait_serial(t->busy);
         for (r = 0; r < rows; r++) memcpy(dst + (size_t)r * t->sub_row[sub] + (t->fmt.bc ? (x / 4) * t->fmt.bpp : x * t->fmt.bpp),
                                           (const uint8_t *)data + (size_t)r * pitch, row);
         return;
@@ -2198,7 +2236,7 @@ static void tex_upload(Texture *t, UINT sub, const D3D11_BOX *box, const void *d
         bc.imageExtent.width = x + ((w + 3) & ~3u) > lw ? lw - x : (w + 3) & ~3u;
         bc.imageExtent.height = y + ((h + 3) & ~3u) > lh ? lh - y : (h + 3) & ~3u;
     }
-    vkCmdCopyBufferToImage(outside(), tmp->buf, t->img, VK_IMAGE_LAYOUT_GENERAL, 1, &bc);
+    vkCmdCopyBufferToImage(outside(O_UPLOAD), tmp->buf, t->img, VK_IMAGE_LAYOUT_GENERAL, 1, &bc);
     t->gpu_write = t->busy = g.serial;
 }
 
@@ -2220,19 +2258,19 @@ void vkd_Ctx_UpdateSubresource(ID3D11DeviceContext *ctx, ID3D11Resource *r, UINT
                     vkd_Ctx_Unmap(ctx, r, 0);
                 }
             } else {
-                wait_serial(buf_cur(b)->busy);
+                wait_why = W_BUF_PART, wait_serial(buf_cur(b)->busy);
                 memcpy(buf_cur(b)->ptr + off, data, n);
             }
             return;
         }
         if (n <= 65536 && !(off & 3) && !(n & 3)) {
-            vkCmdUpdateBuffer(outside(), buf_cur(b)->buf, off, n, data);
+            vkCmdUpdateBuffer(outside(O_UPDATE_BUF), buf_cur(b)->buf, off, n, data);
         } else {
             Temp *tmp = temp_new(n);
             VkBufferCopy bc = { 0, off, n };
             if (!tmp) return;
             memcpy(tmp->ptr, data, n);
-            vkCmdCopyBuffer(outside(), tmp->buf, buf_cur(b)->buf, 1, &bc);
+            vkCmdCopyBuffer(outside(O_UPDATE_BUF), tmp->buf, buf_cur(b)->buf, 1, &bc);
         }
         b->gpu_write = buf_cur(b)->busy = g.serial;
     }
@@ -2249,7 +2287,7 @@ static void copy_tex(Texture *dst, UINT dsub, uint32_t dx, uint32_t dy, Texture 
     if (!w || !h) return;
     if (dst->staging && src->staging) {
         uint32_t row, rows, r;
-        wait_serial(dst->busy > src->gpu_write ? dst->busy : src->gpu_write);
+        wait_why = W_STAGE_COPY, wait_serial(dst->busy > src->gpu_write ? dst->busy : src->gpu_write);
         level_layout(&src->fmt, w, h, &row, &rows);
         for (r = 0; r < rows; r++)
             memcpy(dst->host->v[0].ptr + dst->sub_off[dsub] + (size_t)r * dst->sub_row[dsub],
@@ -2258,13 +2296,13 @@ static void copy_tex(Texture *dst, UINT dsub, uint32_t dx, uint32_t dy, Texture 
     }
     if (src->staging) {                 /* staging -> texture: an upload of the staging bytes */
         D3D11_BOX b2 = { dx, dy, 0, dx + w, dy + h, 1 };
-        wait_serial(src->gpu_write);
+        wait_why = W_STAGE_COPY, wait_serial(src->gpu_write);
         tex_upload(dst, dsub, &b2, src->host->v[0].ptr + src->sub_off[ssub] +
                    (size_t)(src->fmt.bc ? sy / 4 : sy) * src->sub_row[ssub] +
                    (src->fmt.bc ? (sx / 4) * src->fmt.bpp : sx * src->fmt.bpp), src->sub_row[ssub]);
         return;
     }
-    c = outside();
+    c = outside(O_COPY_TEX);
     if (dst->staging) {                 /* texture -> staging: a readback */
         VkBufferImageCopy bc;
         memset(&bc, 0, sizeof bc);
@@ -2329,11 +2367,11 @@ void vkd_Ctx_CopySubresourceRegion(ID3D11DeviceContext *ctx, ID3D11Resource *dst
         Buffer *d = (Buffer *)dst, *s = (Buffer *)src;
         uint32_t off = box ? box->left : 0, n = box ? box->right - box->left : s->size;
         if (d->host && s->host) {
-            wait_serial(s->gpu_write > d->v[d->cur].busy ? s->gpu_write : d->v[d->cur].busy);
+            wait_why = W_BUF_COPY, wait_serial(s->gpu_write > d->v[d->cur].busy ? s->gpu_write : d->v[d->cur].busy);
             memcpy(buf_cur(d)->ptr + x, buf_cur(s)->ptr + off, n);
         } else {
             VkBufferCopy bc = { off, x, n };
-            vkCmdCopyBuffer(outside(), buf_cur(s)->buf, buf_cur(d)->buf, 1, &bc);
+            vkCmdCopyBuffer(outside(O_COPY_BUF), buf_cur(s)->buf, buf_cur(d)->buf, 1, &bc);
             d->gpu_write = buf_cur(d)->busy = buf_cur(s)->busy = g.serial;
         }
     }
@@ -2377,7 +2415,7 @@ void vkd_Ctx_GenerateMips(ID3D11DeviceContext *ctx, ID3D11ShaderResourceView *o)
             b.srcSubresource.layerCount = b.dstSubresource.layerCount = 1;
             b.srcOffsets[1].x = sw > 0 ? sw : 1; b.srcOffsets[1].y = sh > 0 ? sh : 1; b.srcOffsets[1].z = 1;
             b.dstOffsets[1].x = sw / 2 > 0 ? sw / 2 : 1; b.dstOffsets[1].y = sh / 2 > 0 ? sh / 2 : 1; b.dstOffsets[1].z = 1;
-            vkCmdBlitImage(outside(), t->img, VK_IMAGE_LAYOUT_GENERAL, t->img, VK_IMAGE_LAYOUT_GENERAL, 1, &b,
+            vkCmdBlitImage(outside(O_MIPS), t->img, VK_IMAGE_LAYOUT_GENERAL, t->img, VK_IMAGE_LAYOUT_GENERAL, 1, &b,
                            VK_FILTER_LINEAR);
         }
     t->gpu_write = t->busy = g.serial;
@@ -2421,7 +2459,7 @@ HRESULT vkd_Ctx_Map(ID3D11DeviceContext *ctx, ID3D11Resource *r, UINT sub, D3D11
                 for (i = 0; i < b->nv; i++) if (b->v[i].busy <= g.completed) break;
                 if (i == b->nv) {
                     if (b->nv < MAX_VERSIONS && buf_version_create(b, &b->v[b->nv])) i = b->nv++;
-                    else { i = (b->cur + 1) % b->nv; wait_serial(b->v[i].busy); }
+                    else { i = (b->cur + 1) % b->nv; wait_why = W_DISCARD, wait_serial(b->v[i].busy); }
                 }
                 b->cur = i;
             }
@@ -2433,7 +2471,7 @@ HRESULT vkd_Ctx_Map(ID3D11DeviceContext *ctx, ID3D11Resource *r, UINT sub, D3D11
                     update_completed();
                     if (need > g.completed) return DXGI_ERROR_WAS_STILL_DRAWING;
                 }
-                wait_serial(need);
+                wait_why = W_MAP_BUF, wait_serial(need);
             }
         }
         m->pData = buf_cur(b)->ptr;
@@ -2452,11 +2490,11 @@ HRESULT vkd_Ctx_Map(ID3D11DeviceContext *ctx, ID3D11Resource *r, UINT sub, D3D11
                     update_completed();
                     if (t->gpu_write > g.completed) return DXGI_ERROR_WAS_STILL_DRAWING;
                 }
-                wait_serial(t->gpu_write);
+                wait_why = W_MAP_TEX_READ, wait_serial(t->gpu_write);
             }
             if (t->fmt.depth && t->gpu_write) { depth_to_d24s8(t, sub); t->gpu_write = 0; }
         } else {
-            wait_serial(t->busy);
+            wait_why = W_MAP_TEX_WRITE, wait_serial(t->busy);
         }
         m->pData = t->host->v[0].ptr + t->sub_off[sub];
         m->RowPitch = t->sub_row[sub];
@@ -2544,7 +2582,7 @@ void vkd_Ctx_Begin(ID3D11DeviceContext *ctx, ID3D11Asynchronous *o)
     Query *q = (Query *)o;
     (void)ctx;
     if (q->type != D3D11_QUERY_OCCLUSION || q->active) return;
-    if (q->nseg) { wait_serial(q->end_serial); release_segments(q); }
+    if (q->nseg) { wait_why = W_QUERY, wait_serial(q->end_serial); release_segments(q); }
     q->active = 1;
     if (s_nactive < 64) s_active_queries[s_nactive++] = q;
     if (cx.rendering) seg_begin(q);
@@ -2607,4 +2645,34 @@ void vkd_finish(void)
     vkQueueWaitIdle(g.queue);
     g.completed = g.serial - 1;
     collect();
+}
+
+/* Called by the presenter once a frame. */
+void vkd_stats_frame(void)
+{
+    static int on = -1;
+    static unsigned frames;
+    static double t0;
+    int i;
+    if (on < 0) { on = getenv("VKD_STATS") && !strcmp(getenv("VKD_STATS"), "1"); t0 = now_ms(); }
+    if (!on || ++frames < 120) return;
+    {
+        double dt = now_ms() - t0, f = frames;
+        char out[1024];
+        int k = snprintf(out, sizeof out, "[VKD-STATS] %.1f ms/frame | per frame: draws %.0f passes %.1f submits %.1f "
+                         "waits %.1f (%.1f ms) new pipelines %.1f | pass breaks:", dt / f, vkd_st.draws / f,
+                         vkd_st.passes / f, vkd_st.submits / f, vkd_st.waits / f, vkd_st.wait_ms / f, vkd_st.pipes / f);
+        for (i = 0; i < O_COUNT; i++)
+            if (vkd_st.outside[i])
+                k += snprintf(out + k, sizeof out - k, " %s %.1f/%.1f", s_oname[i], vkd_st.broke[i] / f, vkd_st.outside[i] / f);
+        k += snprintf(out + k, sizeof out - k, " | waits:");
+        for (i = 0; i < W_COUNT; i++)
+            if (vkd_st.wait_by[i])
+                k += snprintf(out + k, sizeof out - k, " %s %.1f (%.1f ms)", s_wname[i], vkd_st.wait_by[i] / f,
+                              vkd_st.wait_by_ms[i] / f);
+        fprintf(stderr, "%s\n", out);
+    }
+    memset(&vkd_st, 0, sizeof vkd_st);
+    frames = 0;
+    t0 = now_ms();
 }

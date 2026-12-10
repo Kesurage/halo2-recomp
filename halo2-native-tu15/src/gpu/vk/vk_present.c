@@ -118,8 +118,10 @@ int gpu_present_submit_shared(HANDLE handle, uint32_t width, uint32_t height, ui
     ID3D11DeviceContext *ctx = NULL;
     D3D11_MAPPED_SUBRESOURCE m;
     char path[1024];
+    extern void vkd_stats_frame(void);
     s_frame_id = frame_id;
     s_frames++;
+    vkd_stats_frame();
     if (!s_dir || (s_frames % s_every) != 0 || !tex) return 1;
     if (FAILED(D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, 0, NULL, 0, D3D11_SDK_VERSION, &dev, NULL, &ctx)))
         return 1;
