@@ -955,6 +955,89 @@ static Vsh *get_vsh(const Nv2aXVsBatch *b)
     return NULL;
 }
 
+/* gpu_vsh_gs_hlsl (vsh_hlsl.c) in GLSL: the same widescreen squeeze and HUD anchoring, w-buffer triangle setup and
+ * two-sided lighting; keep the two the same. Locations are vk_hlsl.cpp's fixed semantic table (COLOR0 0, COLOR1 1,
+ * FOG0 2, FOG1 3, TEXCOORD0-3 4-7, TRIA0-TRIC0 12-14, BCOLOR0-1 15-16, VKDCLIP0 17, VKDPOS0 20: the position, read
+ * from there and not gl_in[], see GPU_VSH_POS_VARYING); the V block is the geometry
+ * stage's b1 (VKD_BIND_STAGE * VKD_STAGE_GS + VKD_BIND_B + 1 = 49). */
+static const char s_vsh_gs_glsl[] =
+    "#version 450\n"
+    "layout(triangles) in;\n"
+    "layout(triangle_strip, max_vertices = 3) out;\n"
+    "layout(set = 0, binding = 49, std140) uniform V { vec4 K[192]; vec4 vsinfo; vec4 foginfo; vec4 zinfo;\n"
+    "  vec4 wideinfo; vec4 viewinfo; vec4 splitinfo; vec4 splitinfo2; vec4 splitinfo3; };\n"
+    "layout(location = 0) in vec4 i_d0[]; layout(location = 1) in vec4 i_d1[];\n"
+    "layout(location = 2) in float i_fog[]; layout(location = 3) in float i_fogp[];\n"
+    "layout(location = 4) in vec4 i_tc0[]; layout(location = 5) in vec4 i_tc1[];\n"
+    "layout(location = 6) in vec4 i_tc2[]; layout(location = 7) in vec4 i_tc3[];\n"
+    "layout(location = 12) in vec4 i_tA[]; layout(location = 13) in vec4 i_tB[]; layout(location = 14) in vec4 i_tC[];\n"
+    "layout(location = 15) in vec4 i_b0[]; layout(location = 16) in vec4 i_b1[]; layout(location = 17) in vec4 i_clip[];\n"
+    "layout(location = 20) in vec4 i_pos[];\n"
+    "layout(location = 0) noperspective out vec4 o_d0; layout(location = 1) noperspective out vec4 o_d1;\n"
+    "layout(location = 2) noperspective out float o_fog; layout(location = 3) out float o_fogp;\n"
+    "layout(location = 4) out vec4 o_tc0; layout(location = 5) out vec4 o_tc1;\n"
+    "layout(location = 6) out vec4 o_tc2; layout(location = 7) out vec4 o_tc3;\n"
+    "layout(location = 12) flat out vec4 o_tA; layout(location = 13) flat out vec4 o_tB; layout(location = 14) flat out vec4 o_tC;\n"
+    "layout(location = 15) out vec4 o_b0; layout(location = 16) out vec4 o_b1; layout(location = 17) out vec4 o_clip;\n"
+    "bool bad(vec4 v) { return any(isinf(v)) || any(isnan(v)); }\n"
+    "void main() {\n"
+    "  vec4 p[3], d0[3], d1[3], tA[3], tB[3], tC[3];\n"
+    "  for (int i = 0; i < 3; i++) {\n"
+    "    p[i] = i_pos[i]; d0[i] = i_d0[i]; d1[i] = i_d1[i]; tA[i] = i_tA[i]; tB[i] = i_tB[i]; tC[i] = i_tC[i];\n"
+    "    if (bad(p[i]) || bad(i_clip[i])) return;\n"
+    "  }\n"
+    "  float w0 = p[0].w;\n"
+    "  if (wideinfo.x < 0.999 && wideinfo.z > 1.5 && wideinfo.z < 2.5) {\n"
+    "    for (int j = 0; j < 3; j++) p[j].x = splitinfo.x * p[j].w + (p[j].x - splitinfo.x * p[j].w) * wideinfo.x;\n"
+    "  } else if (wideinfo.x < 0.999 && wideinfo.z < 2.5 && wideinfo.y > 0.5 && w0 > 0.0 &&\n"
+    "      abs(p[1].w - w0) <= 1e-4 * w0 && abs(p[2].w - w0) <= 1e-4 * w0) {\n"
+    "    float lo = min(p[0].x, min(p[1].x, p[2].x)) / w0;\n"
+    "    float hi = max(p[0].x, max(p[1].x, p[2].x)) / w0;\n"
+    "    if (hi - lo < 1.9 * splitinfo.y) {\n"
+    "      float c = wideinfo.z > 0.5 ? (lo + hi) * 0.5 * w0 : splitinfo.x * w0;\n"
+    "      float e = wideinfo.y > 2.5 ? 1.0 : (wideinfo.y > 1.5 ? -1.0 : 0.0);\n"
+    "      float a = e * (1.0 - wideinfo.x) * splitinfo.y * w0;\n"
+    "      if (e != 0.0 && wideinfo.z < 0.5) {\n"
+    "        float ins = e < 0.0 ? splitinfo3.x : splitinfo3.y;\n"
+    "        c = (splitinfo.z + e * splitinfo.y) * w0;\n"
+    "        a = e * (ins * wideinfo.x - 10.5) / 320.0 * w0;\n"
+    "        float ylo = min(p[0].y, min(p[1].y, p[2].y)) / w0;\n"
+    "        float yhi = max(p[0].y, max(p[1].y, p[2].y)) / w0;\n"
+    "        float up = (ylo + yhi) * 0.5 > splitinfo2.x ? 1.0 : -1.0;\n"
+    "        float insy = up > 0.0 ? splitinfo3.z : splitinfo3.w;\n"
+    "        float ay = up * (insy - 13.0) / 240.0 * w0;\n"
+    "        for (int j2 = 0; j2 < 3; j2++) p[j2].y += ay;\n"
+    "      }\n"
+    "      for (int j = 0; j < 3; j++) p[j].x = c + (p[j].x - c) * wideinfo.x + a;\n"
+    "    }\n"
+    "  }\n"
+    "  if (zinfo.w > 0.5 && viewinfo.w > 0.5) {\n"
+    "    vec4 c[3];\n"
+    "    for (int j = 0; j < 3; j++) {\n"
+    "      float iw = p[j].w != 0.0 ? 1.0 / p[j].w : 0.0;\n"
+    "      vec2 n = p[j].xy * iw;\n"
+    "      c[j] = vec4((n.x * 0.5 + 0.5) * viewinfo.x, (0.5 - n.y * 0.5) * viewinfo.y, p[j].w, 0.0);\n"
+    "    }\n"
+    "    c[0].w = zinfo.z > 0.5 ? zinfo.x : -1.0;\n"
+    "    c[1].w = zinfo.z > 0.5 ? zinfo.y : viewinfo.z;\n"
+    "    c[2].w = 1.0;\n"
+    "    for (int k2 = 0; k2 < 3; k2++) { tA[k2] = c[0]; tB[k2] = c[1]; tC[k2] = c[2]; }\n"
+    "  }\n"
+    "  uint vf = uint(viewinfo.w);\n"
+    "  if ((vf & 2u) != 0u) {\n"
+    "    float det = determinant(mat3(p[0].xyw, p[1].xyw, p[2].xyw));\n"
+    "    bool front = (vf & 4u) != 0u ? det > 0.0 : det < 0.0;\n"
+    "    if (!front) for (int k3 = 0; k3 < 3; k3++) { d0[k3] = i_b0[k3]; d1[k3] = i_b1[k3]; }\n"
+    "  }\n"
+    "  for (int i = 0; i < 3; i++) {\n"
+    "    gl_Position = p[i]; o_d0 = d0[i]; o_d1 = d1[i]; o_fog = i_fog[i]; o_fogp = i_fogp[i];\n"
+    "    o_tc0 = i_tc0[i]; o_tc1 = i_tc1[i]; o_tc2 = i_tc2[i]; o_tc3 = i_tc3[i];\n"
+    "    o_tA = tA[i]; o_tB = tB[i]; o_tC = tC[i]; o_b0 = i_b0[i]; o_b1 = i_b1[i]; o_clip = i_clip[i];\n"
+    "    EmitVertex();\n"
+    "  }\n"
+    "  EndPrimitive();\n"
+    "}\n";
+
 static int s_need_gs = 1;       /* this draw needs the geometry shader (submit_vertex_draw) */
 static VkrShader *vsh_filter_gs(void)
 {
@@ -1005,6 +1088,36 @@ static VkrShader *vsh_filter_gs(void)
          * compute replacement. */
         fprintf(stderr, "[GPU-VK] vertex filter shader off: the device has no geometry shaders\n");
         return NULL;
+    }
+    /* GLSL by default: the Adreno 6xx Vulkan 1.1 driver links a geometry shader only when it reads the position
+     * from the gl_in[] block, which HLSL's SV_Position input never gives ("Failed to link shaders" on every
+     * pipeline with it; moto g 5G 2023, 2026-12-10). VKR_GS_HLSL=1: the HLSL one (test). */
+    if (!(getenv("VKR_GS_HLSL") && getenv("VKR_GS_HLSL")[0] == '1')) {
+        {   /* VKR_GS_SPV=<file> (test): that SPIR-V instead, with this one's bindings */
+            const char *f = getenv("VKR_GS_SPV");
+            FILE *fp = f ? fopen(f, "rb") : NULL;
+            VkdShaderBlob *b = NULL;
+            if (fp && compile(s_vsh_gs_glsl, strlen(s_vsh_gs_glsl), "vsh_gs_glsl", "main", "gs_5_0", &b)) {
+                long sz;
+                VkdShaderBlob *nb;
+                fseek(fp, 0, SEEK_END); sz = ftell(fp); fseek(fp, 0, SEEK_SET);
+                nb = (VkdShaderBlob *)malloc(sizeof *nb + (size_t)sz);
+                if (nb) {
+                    *nb = *b;
+                    nb->nwords = (uint32_t)(sz / 4);
+                    if (fread(nb->words, 1, (size_t)sz, fp) == (size_t)sz) gs = shader_from_blob(nb, BLOB_SIZE(nb));
+                    fprintf(stderr, "[GPU-VK] VKR_GS_SPV: %s -> %s\n", f, gs ? "ok" : "failed");
+                    free(nb);
+                }
+                free(b);
+                fclose(fp);
+                return gs;
+            }
+            if (fp) fclose(fp);
+        }
+        gs = build_shader(s_vsh_gs_glsl, "vsh_gs_glsl", "main", "gs_5_0");
+        if (!gs) fprintf(stderr, "[GPU-VK] creating vertex filter shader (GLSL) failed\n");
+        return gs;
     }
     gs = build_shader(gpu_vsh_gs_hlsl, "vsh_gs", "gs_main", "gs_5_0");
     if (!gs)
@@ -1326,7 +1439,7 @@ static int d3d_submit_vertex_draw(const Nv2aSurface *s, const Nv2aXVsBatch *b)
             if (always < 0) always = getenv("VKR_GS_ALWAYS") && getenv("VKR_GS_ALWAYS")[0] == '1';
             s_need_gs = always ||
                         (wideinfo[0] < 0.999f && (wideinfo[1] > 0.5f || (wideinfo[2] > 1.5f && wideinfo[2] < 2.5f))) ||
-                        (zinfo[3] > 0.5f && viewinfo[3] > 0.5f) || (((unsigned)viewinfo[3]) & 2u);
+                        (!ps_only() && ((zinfo[3] > 0.5f && viewinfo[3] > 0.5f) || (((unsigned)viewinfo[3]) & 2u)));
         }
 #ifdef H2_BUGCAPTURE
         if (s_capstats) {

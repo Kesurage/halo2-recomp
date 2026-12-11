@@ -1346,6 +1346,22 @@ static void d3d_clear(const Nv2aSurface *s, const Nv2aRenderState *rs, uint32_t 
  * depth; without the clip the near layer also held the whole room, which hid
  * the far scene's marines and drone. CLAMP mode leaves geometry as before.
  * RECOMP_GPU_ZCLIP=0 turns it off. */
+/* 3D draws without the geometry shader: the w-buffer from the pixel's own w (the vertex program passes the clip range,
+ * vsh_hlsl.c) and two-sided lighting from the rasterizer's facing (rc_hlsl.c, key.wbuffer bits 1-2). Qualcomm (Adreno
+ * 619, 2026-12-10): a 3D draw through the geometry shader comes out with 8x8-pixel holes and stretched triangles, so
+ * there only the 2D layer's squeeze uses it. VKR_PS_WBUF=1 / 0 forces it on / off (test). */
+static int ps_only(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("VKR_PS_WBUF");
+        /* Qualcomm: GS 3D draws leave holes; ARM Mali: a GS radar quad hangs the GPU (2.3 s stalls, 2026-12-11) */
+        on = e ? e[0] == '1' : (vkr.props.vendorID == 0x5143 || vkr.props.vendorID == 0x13B5);
+        if (on) fprintf(stderr, "[GPU-VK] w-buffer and two-sided lighting in the pixel shader (no geometry shader)\n");
+    }
+    return on;
+}
+
 static void zclip_info(float out[4])
 {
     static int zclip_on = -1, wbuf_on = -1;
@@ -1776,6 +1792,13 @@ static int xdraw_prepare_impl(const Nv2aSurface *s, const Nv2aXBatch *b)
         float zi[4];
         zclip_info(zi);
         key.wbuffer = zi[3] > 0.5f;
+        if (ps_only() && rs && rst && nv2a_backend_reg(0x17C4)) {
+            static int twoside = -1;
+            if (twoside < 0) { const char *e = getenv("RECOMP_GPU_TWOSIDE"); twoside = !(e && e[0] == '0'); }
+            /* bit 1: back faces take the back colours; bit 2: the NV2A's front is the rasterizer's back (its
+             * FRONT_FACE winding is not the pipeline's) */
+            if (twoside) key.wbuffer |= 2u | (((rs->front_face == 0x901u) != (rst->front_ccw != 0)) ? 4u : 0u);
+        }
     }
     memset(&c, 0, sizeof c);
     {
@@ -2210,5 +2233,5 @@ static void vsh_note_pending(Vsh *v)
 
 /* shader-cache key tag for vertex programs (the D3D build passed D3DCOMPILE_OPTIMIZATION_LEVEL3 |
  * D3DCOMPILE_IEEE_STRICTNESS here): SPIR-V blobs, kept apart from the D3D build's DXBC entries */
-#define VSH_COMPILE_FLAGS 0x5601u
+#define VSH_COMPILE_FLAGS 0x5603u   /* 0x5602: VKDPOS0 varying; 0x5603: tA/tB/tC clip range (2026-12-10) */
 

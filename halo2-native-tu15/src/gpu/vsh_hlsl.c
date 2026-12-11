@@ -158,8 +158,18 @@ static void put_src(Buf *b, const char *var, const uint32_t *ins, int which,
     put(b, ";\n");
 }
 
+/* Vulkan: the position again as an ordinary varying (VKDPOS0, location 20), which the GLSL geometry shader reads: the
+ * Adreno 6xx Vulkan 1.1 driver hands a geometry shader garbage for an HLSL vertex shader's SV_Position (vk port
+ * part5.c s_vsh_gs_glsl; moto g 5G 2023, 2026-12-10) */
+#ifdef VKR_NO_D3D
+#define GPU_VSH_POS_VARYING " float4 vkdpos : VKDPOS;"
+#define GPU_VSH_POS_COPY "  o.vkdpos = o.p;\n"
+#else
+#define GPU_VSH_POS_VARYING ""
+#define GPU_VSH_POS_COPY ""
+#endif
 #define GPU_VSH_OUT \
-    "struct VSOut { float4 p : SV_Position; noperspective float4 d0 : COLOR0;\n" \
+    "struct VSOut { float4 p : SV_Position;" GPU_VSH_POS_VARYING " noperspective float4 d0 : COLOR0;\n" \
     "  noperspective float4 d1 : COLOR1; noperspective float fog : FOG;\n" \
     "  float4 tc0 : TEXCOORD0; float4 tc1 : TEXCOORD1;\n" \
     "  float4 tc2 : TEXCOORD2; float4 tc3 : TEXCOORD3; float fogp : FOG1;\n" \
@@ -188,6 +198,7 @@ const char gpu_vsh_gs_hlsl[] =
     "cbuffer V : register(b1) { float4 K[192]; float4 vsinfo; float4 foginfo; float4 zinfo;\n"
     "  float4 wideinfo; float4 viewinfo; float4 splitinfo; float4 splitinfo2; float4 splitinfo3; };\n"
     GPU_VSH_OUT
+    "// inputs take their outputs' interpolation (vk_hlsl.cpp gs_match_interpolation)\n"
     "[maxvertexcount(3)]\n"
     "void gs_main(triangle VSOut v[3], inout TriangleStream<VSOut> s) {\n"
     "  [unroll] for (int i = 0; i < 3; i++)\n"
@@ -498,7 +509,15 @@ size_t gpu_vsh_hlsl(const uint32_t (*prog)[4], uint32_t n, uint32_t input_mask,
         "  o.d0 = saturate(O3); o.d1 = saturate(O4); o.b0 = saturate(O7); o.b1 = saturate(O8);\n"
         "  o.fog = fogf(O5.x); o.fogp = o.fog;\n"
         "  o.tc0 = O9; o.tc1 = O10; o.tc2 = O11; o.tc3 = O12;\n"
+#ifdef VKR_NO_D3D
+        /* no geometry shader after it (Qualcomm, vk port ps_only): the w-buffer's clip range for the pixel shader,
+         * which then takes the pixel's own w (tC.w 0.25; the geometry shader's triangle setup gives 1) */
+        "  o.tA = float4(0, 0, 0, zinfo.z > 0.5 ? zinfo.x : -1.0); o.tB = float4(0, 0, 0, zinfo.z > 0.5 ? zinfo.y : viewinfo.z);\n"
+        "  o.tC = float4(0, 0, 0, zinfo.w > 0.5 ? 0.25 : 0.0);\n"
+#else
     "  o.tA = float4(0, 0, 0, 0); o.tB = float4(0, 0, 0, 0); o.tC = float4(0, 0, 0, 0);\n"
+#endif
+        GPU_VSH_POS_COPY
         "  return o;\n"
         "}\n");
     if (b.overflow)

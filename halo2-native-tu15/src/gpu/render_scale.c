@@ -324,7 +324,13 @@ int gpu_scale_surface_size_for(float scale, uint32_t width, uint32_t height,
         if (aa_sy > 1)
             sy /= aa_sy;
     }
-    sx *= s_wide_x;             /* widescreen: more pixels across (see above) */
+    {   /* VKR_NO_WIDE_SMALL=1 (test): targets up to 128 each way (effect textures, never the screen) keep their
+         * shape; the Mali hangs are in 64x64 and 128x128 targets widened to 77x64 and 154x128 (2026-12-10) */
+        static int small = -1;
+        if (small < 0) small = getenv("VKR_NO_WIDE_SMALL") && getenv("VKR_NO_WIDE_SMALL")[0] == '1';
+        if (!(small && width <= 128 && height <= 128))
+            sx *= s_wide_x;     /* widescreen: more pixels across (see above) */
+    }
     pw = floor(width * sx + 0.5);
     ph = floor(height * sy + 0.5);
     if (pw < 1.0 || ph < 1.0 || pw > 16384.0 || ph > 16384.0) {

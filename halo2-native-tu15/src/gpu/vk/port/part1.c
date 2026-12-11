@@ -672,6 +672,8 @@ static VkrShader *build_shader(const char *src, const char *name, const char *en
     if (!compile(src, strlen(src), name, entry, target, &b)) return NULL;
     s = shader_from_blob(b, BLOB_SIZE(b));
     free(b);
+    if (s && getenv("VKR_SHADER_NAMES")) fprintf(stderr, "[GPU-VK] built-in shader %llx = %s (%s)\n",
+                                                 (unsigned long long)s->id, name ? name : "?", entry ? entry : "?");
     return s;
 }
 

@@ -22,13 +22,18 @@ extern float g_h2_wide_fov;                     /* the 3D camera's widening (gen
 void halo2_gpu_set_ui_squeeze(float squeeze);   /* the 2D layer back into the middle 4:3 (the geometry shader) */
 void gpu_scale_set_widescreen(float picture_aspect);
 
-/* The PC's widescreen (settings.c widescreen_boot) at the screen's own shape: 4:3 up to 16:9 (wider screens get
- * 16:9 with bars), rendered at 1x (the Xbox resolution, made wider; render_scale.c). */
+/* The PC's widescreen (settings.c widescreen_boot) at the screen's own shape: 4:3 up to 21:9 (a phone is about 20:9;
+ * the user, 2026-12-10: "make the game display true widescreen on the motorola phone"; the PC stops at 16:9),
+ * rendered at 1x (the Xbox resolution, made wider; render_scale.c). RECOMP_MAX_ASPECT=<w/h> caps it (test). */
 static void widescreen_boot(int w, int h)
 {
     float aspect = w > 0 && h > 0 ? (float)(w > h ? w : h) / (float)(w > h ? h : w) : 4.0f / 3.0f;
     if (aspect < 4.0f / 3.0f) aspect = 4.0f / 3.0f;
-    if (aspect > 16.0f / 9.0f) aspect = 16.0f / 9.0f;
+    {
+        const char *m = getenv("RECOMP_MAX_ASPECT");
+        float cap = m && atof(m) > 1.3 ? (float)atof(m) : 64.0f / 27.0f;
+        if (aspect > cap) aspect = cap;
+    }
     if (getenv("RECOMP_VIDEO_WIDESCREEN") && getenv("RECOMP_VIDEO_WIDESCREEN")[0] == '0') aspect = 4.0f / 3.0f;
     if (aspect > 1.34f) {
         g_h2_wide_fov = aspect * 0.75f;
@@ -185,6 +190,12 @@ int SDL_main(int argc, char **argv)
                 give_window();
             break;
         default:
+            /* keys (a keyboard, or adb's input keyevent in tests) as player 1's pad when RECOMP_KEYBOARD=1
+             * (keyboard.c; the toolkit's default bindings) */
+            if (e.type == SDL_KEYDOWN || e.type == SDL_KEYUP) {
+                extern void xbox_InputSdlEvent(const SDL_Event *ev);
+                xbox_InputSdlEvent(&e);
+            }
             break;
         }
     }

@@ -9,6 +9,35 @@
 #include "vk_core.h"
 #include "vk_bc.h"
 
+/* Mali (the Android tablet, 2026-12-10): drawing into a small render target that has been drawn into before stalls
+ * the GPU about half the time (2.3 s, the driver's watchdog; the radar's 77x64 target in a match). Not the shaders,
+ * blending, pixel count, size, compression, tiling or format, and not how recently the image was used; a brand-new
+ * image never stalled (0 in 72 against 74 in 155). So a small colour-only pass (32..256 each way, no depth) draws
+ * into a new image -- the real target copied in first when its contents are kept -- and its pixels are copied back
+ * when the pass ends; the new image is freed once the GPU is done with it.
+ * OFF by default: in normal play (work queued back to back, not waited on draw by draw) it only cut the stalls from
+ * 87 to 68 in a 3-minute match, so it is not the fix. VKR_RT_FRESH=1: on (test). VKR_RT_FRESH=2: 20 passes each way in turn; with VKR_DRAW_TRACE, slow draws counted each way. */
+static int s_fresh_mode = -1;
+static int s_fresh = -1;                    /* this pass: -1 not small, 0 drawn in place, 1 into a new image */
+static unsigned s_fresh_passes, s_fresh_n[2], s_fresh_slow[2];
+static struct VkrImage *s_fresh_img, *s_fresh_dst;
+static int fresh_mode(void)
+{
+    if (s_fresh_mode < 0) {
+        const char *e = getenv("VKR_RT_FRESH");
+        s_fresh_mode = e && *e ? atoi(e) : 0;
+    }
+    return s_fresh_mode;
+}
+
+/* Drivers without dynamic rendering (Vulkan 1.1, e.g. Adreno 6xx): classic render passes and framebuffers instead
+ * (begin_pass/vkr_end_pass, pipelines built for a matching pass). VKR_RENDERPASS=1 forces it (test). */
+static int s_rp;
+/* vkResetQueryPool is Vulkan 1.2; on 1.1 it is VK_EXT_host_query_reset's vkResetQueryPoolEXT */
+static PFN_vkResetQueryPool s_reset_qpool;
+static void reset_qpool(VkDevice d, VkQueryPool p, uint32_t first, uint32_t n) { if (s_reset_qpool) s_reset_qpool(d, p, first, n); }
+#define vkResetQueryPool reset_qpool
+
 static unsigned s_pipes_made;   /* graphics pipelines created this run */
 /* <install>/data/shader-cache/vk_pipelines.bin (H2_DIR: the install folder; the shader cache's folder) */
 static int pcache_path(char *out, size_t n)
@@ -187,6 +216,25 @@ void vkr_submit_ex(VkSemaphore wait, VkPipelineStageFlags stage, VkSemaphore sig
         st.wait_ms += now_ms() - t0;
         trace_arm(now_ms() - t0);
     }
+    {   /* VKR_QUEUE_DEPTH=n (test, Mali stalls): at most n batches on the GPU; 1 = each batch done before the next */
+        static int depth = -1;
+        if (depth < 0) depth = getenv("VKR_QUEUE_DEPTH") ? atoi(getenv("VKR_QUEUE_DEPTH")) : 0;
+        if (depth > 0 && g.serial > (uint64_t)depth) {
+            uint64_t want = g.serial - (uint64_t)depth;
+            int i;
+            update_completed();
+            if (want > g.completed)
+                for (i = 0; i < RING; i++)
+                    if (g.slot_serial[i] == want) {
+                        double t0 = now_ms();
+                        vkWaitForFences(vkr.dev, 1, &g.fence[i], VK_TRUE, UINT64_MAX);
+                        st.waits++;
+                        st.wait_ms += now_ms() - t0;
+                        trace_arm(now_ms() - t0);
+                        break;
+                    }
+        }
+    }
     update_completed();
     ring_retire();
     begin_cmd();
@@ -291,8 +339,17 @@ void vkr_end_pass(void)
 {
     if (!pass.active) { flush_pending_clears(); return; }
     query_suspend();
-    g.end_rendering(g.cmd[g.slot]);
+    if (s_rp) vkCmdEndRenderPass(g.cmd[g.slot]);
+    else g.end_rendering(g.cmd[g.slot]);
     pass.active = 0;
+    if (s_fresh == 1 && s_fresh_img && s_fresh_dst) {     /* the pass's pixels into the real target */
+        VkrImage *tmp = s_fresh_img, *dst = s_fresh_dst;
+        s_fresh_img = s_fresh_dst = NULL;
+        s_fresh = -1;
+        vkr_image_copy(dst, 0, 0, 0, 0, tmp, 0, 0, 0, 0, dst->w, dst->h);
+        vkr_image_release(tmp);
+    }
+    s_fresh = -1;
 }
 
 int vkr_in_pass(void) { return pass.active; }
@@ -325,17 +382,164 @@ void vkr_set_targets(VkrImage *const *color, const VkImageView *color_views, uin
     pass.depth_view = depth ? (depth_view ? depth_view : depth->target) : VK_NULL_HANDLE;
 }
 
+/* ---- the render-pass fallback ---- */
+typedef struct RPKey { uint32_t ncolor, cfmt[4], dfmt, samples, cload, dload, sload; } RPKey;
+typedef struct RP { struct RP *next; RPKey k; VkRenderPass rp; } RP;
+typedef struct FB { struct FB *next; VkRenderPass rp; VkImageView v[5]; uint32_t n, w, h; VkFramebuffer fb; } FB;
+static RP *s_rps;
+static FB *s_fbs;
+static int has_stencil(VkFormat f);
+
+static VkRenderPass get_rp(const RPKey *k)
+{
+    RP *r;
+    VkAttachmentDescription ad[5];
+    VkAttachmentReference cr[4], dr;
+    VkSubpassDescription sp;
+    VkRenderPassCreateInfo ci = { VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO };
+    uint32_t i, n = 0;
+    for (r = s_rps; r; r = r->next) if (!memcmp(&r->k, k, sizeof *k)) return r->rp;
+    memset(ad, 0, sizeof ad);
+    memset(&sp, 0, sizeof sp);
+    for (i = 0; i < k->ncolor; i++) {
+        if (!k->cfmt[i]) { cr[i].attachment = VK_ATTACHMENT_UNUSED; cr[i].layout = VK_IMAGE_LAYOUT_GENERAL; continue; }
+        ad[n].format = (VkFormat)k->cfmt[i];
+        ad[n].samples = (VkSampleCountFlagBits)(k->samples ? k->samples : 1);
+        ad[n].loadOp = (k->cload >> i & 1) ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
+        ad[n].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        ad[n].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        ad[n].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        ad[n].initialLayout = ad[n].finalLayout = VK_IMAGE_LAYOUT_GENERAL;
+        cr[i].attachment = n++;
+        cr[i].layout = VK_IMAGE_LAYOUT_GENERAL;
+    }
+    if (k->dfmt) {
+        int st = has_stencil((VkFormat)k->dfmt);
+        ad[n].format = (VkFormat)k->dfmt;
+        ad[n].samples = (VkSampleCountFlagBits)(k->samples ? k->samples : 1);
+        ad[n].loadOp = k->dload ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
+        ad[n].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        ad[n].stencilLoadOp = !st ? VK_ATTACHMENT_LOAD_OP_DONT_CARE
+                            : k->sload ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
+        ad[n].stencilStoreOp = st ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        ad[n].initialLayout = ad[n].finalLayout = VK_IMAGE_LAYOUT_GENERAL;
+        dr.attachment = n++;
+        dr.layout = VK_IMAGE_LAYOUT_GENERAL;
+        sp.pDepthStencilAttachment = &dr;
+    }
+    sp.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    sp.colorAttachmentCount = k->ncolor;
+    sp.pColorAttachments = k->ncolor ? cr : NULL;
+    ci.attachmentCount = n;
+    ci.pAttachments = ad;
+    ci.subpassCount = 1;
+    ci.pSubpasses = &sp;
+    r = (RP *)calloc(1, sizeof *r);
+    if (!r) return VK_NULL_HANDLE;
+    r->k = *k;
+    if (vkCreateRenderPass(vkr.dev, &ci, NULL, &r->rp) != VK_SUCCESS) {
+        VKR_LOG("render pass creation failed (%u colour, depth format %u)\n", k->ncolor, k->dfmt);
+        free(r);
+        return VK_NULL_HANDLE;
+    }
+    r->next = s_rps;
+    s_rps = r;
+    return r->rp;
+}
+
+static VkFramebuffer get_fb(VkRenderPass rp, const VkImageView *v, uint32_t n, uint32_t w, uint32_t h)
+{
+    FB *f;
+    VkFramebufferCreateInfo ci = { VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO };
+    for (f = s_fbs; f; f = f->next)
+        if (f->rp == rp && f->n == n && f->w == w && f->h == h && !memcmp(f->v, v, n * sizeof *v)) return f->fb;
+    f = (FB *)calloc(1, sizeof *f);
+    if (!f) return VK_NULL_HANDLE;
+    f->rp = rp; f->n = n; f->w = w; f->h = h;
+    memcpy(f->v, v, n * sizeof *v);
+    ci.renderPass = rp;
+    ci.attachmentCount = n;
+    ci.pAttachments = v;
+    ci.width = w;
+    ci.height = h;
+    ci.layers = 1;
+    if (vkCreateFramebuffer(vkr.dev, &ci, NULL, &f->fb) != VK_SUCCESS) {
+        VKR_LOG("framebuffer creation failed (%u attachments, %ux%u)\n", n, w, h);
+        free(f);
+        return VK_NULL_HANDLE;
+    }
+    f->next = s_fbs;
+    s_fbs = f;
+    return f->fb;
+}
+
+/* a view is going away (its image is freed once the GPU is done with it): so are its framebuffers */
+static void fb_forget_view(VkImageView v)
+{
+    FB **pp = &s_fbs;
+    while (*pp) {
+        FB *f = *pp;
+        uint32_t i, hit = 0;
+        for (i = 0; i < f->n; i++) if (f->v[i] == v) hit = 1;
+        if (hit) { *pp = f->next; vkDestroyFramebuffer(vkr.dev, f->fb, NULL); free(f); }
+        else pp = &f->next;
+    }
+}
+
+/* the size of a view's mip level (subviews of a level are smaller than the image) */
+static void view_size(VkrImage *im, VkImageView v, uint32_t *w, uint32_t *h);
+
 static int begin_pass(void)
 {
     VkRenderingInfoKHR ri = { VK_STRUCTURE_TYPE_RENDERING_INFO_KHR };
     VkRenderingAttachmentInfoKHR ca[4], da, sa;
     uint32_t i, w = 0, h = 0;
     if (pass.active) return 1;
+    {   /* VKR_ISOLATE_SMALL=1 (test, Mali stalls): a small colour-only pass (32..256, no depth) runs alone on an
+         * idle GPU -- everything before it finished first, and it finished before the next pass starts */
+        static int iso = -1, after;
+        int small = pass.ncolor == 1 && pass.color[0] && !pass.depth && pass.color[0]->w >= 32 &&
+                    pass.color[0]->w <= 256 && pass.color[0]->h >= 32 && pass.color[0]->h <= 256;
+        if (iso < 0) iso = getenv("VKR_ISOLATE_SMALL") && getenv("VKR_ISOLATE_SMALL")[0] == '1';
+        if (iso && (small || after)) {
+            double t0;
+            uint32_t pend = pass.pending_color;
+            VkImageAspectFlags pds = pass.pending_ds;
+            pass.pending_color = 0; pass.pending_ds = 0;     /* the submit must not use up this pass's clears */
+            vkr_submit();
+            t0 = now_ms();
+            vkQueueWaitIdle(vkr.queue);
+            trace_arm(now_ms() - t0);
+            g.completed = g.serial - 1;
+            pass.pending_color = pend; pass.pending_ds = pds;
+        }
+        if (iso) after = small;
+    }
+    s_fresh = -1;
+    if (fresh_mode() && pass.ncolor == 1 && pass.color[0] && !pass.depth && pass.color[0]->w >= 32 &&
+        pass.color[0]->w <= 256 && pass.color[0]->h >= 32 && pass.color[0]->h <= 256) {
+        VkrImage *dst = pass.color[0];
+        s_fresh = fresh_mode() == 2 ? (int)((s_fresh_passes++ / 20) % 2) : 1;
+        if (s_fresh == 1) {
+            uint32_t pend = pass.pending_color;
+            s_fresh_img = vkr_image_create(dst->w, dst->h, 1, 1, dst->format, dst->flags, 1);
+            if (!s_fresh_img) s_fresh = 0;
+            else if (!(pend & 1u)) {    /* the contents are kept: copy them in (the copy keeps this pass's clears) */
+                pass.pending_color = 0;
+                vkr_image_copy(s_fresh_img, 0, 0, 0, 0, dst, 0, 0, 0, 0, dst->w, dst->h);
+                pass.pending_color = pend;
+            }
+            s_fresh_dst = dst;
+        }
+        if (s_fresh >= 0 && s_fresh_n[s_fresh]++ % 2000 == 0)
+            VKR_LOG("fresh targets: passes/slow draws in place %u/%u, new image %u/%u (%ux%u)\n", s_fresh_n[0],
+                    s_fresh_slow[0], s_fresh_n[1], s_fresh_slow[1], dst->w, dst->h);
+    }
     for (i = 0; i < pass.ncolor; i++) {
         memset(&ca[i], 0, sizeof ca[i]);
         ca[i].sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO_KHR;
         if (!pass.color[i]) continue;
-        ca[i].imageView = pass.color_view[i];
+        ca[i].imageView = s_fresh == 1 && i == 0 ? s_fresh_img->target : pass.color_view[i];
         ca[i].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
         ca[i].loadOp = (pass.pending_color & (1u << i)) ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
         memcpy(ca[i].clearValue.color.float32, pass.pending_rgba[i], 16);
@@ -371,7 +575,45 @@ static int begin_pass(void)
     ri.pColorAttachments = ca;
     ri.pDepthAttachment = pass.depth ? &da : NULL;
     ri.pStencilAttachment = pass.depth && (pass.depth->aspect & VK_IMAGE_ASPECT_STENCIL_BIT) ? &sa : NULL;
-    g.begin_rendering(vkr_cmd(), &ri);
+    if (s_rp) {
+        RPKey rk;
+        VkImageView v[5];
+        VkClearValue cv[5];
+        VkRenderPassBeginInfo bi = { VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO };
+        uint32_t nv = 0, vw, vh;
+        memset(&rk, 0, sizeof rk);
+        rk.ncolor = pass.ncolor;
+        rk.samples = pass.ncolor && pass.color[0] ? pass.color[0]->samples : pass.depth ? pass.depth->samples : 1;
+        for (i = 0; i < pass.ncolor; i++) {
+            if (!pass.color[i]) continue;
+            rk.cfmt[i] = pass.color[i]->format;
+            if (ca[i].loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) rk.cload |= 1u << i;
+            view_size(pass.color[i], pass.color_view[i], &vw, &vh);
+            if (vw < w) w = vw;
+            if (vh < h) h = vh;
+            cv[nv].color = ca[i].clearValue.color;
+            v[nv++] = ca[i].imageView;
+        }
+        if (pass.depth) {
+            rk.dfmt = pass.depth->format;
+            rk.dload = da.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR;
+            rk.sload = sa.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR;
+            view_size(pass.depth, pass.depth_view, &vw, &vh);
+            if (vw < w) w = vw;
+            if (vh < h) h = vh;
+            cv[nv].depthStencil = da.clearValue.depthStencil;
+            v[nv++] = da.imageView;
+        }
+        bi.renderPass = get_rp(&rk);
+        bi.framebuffer = bi.renderPass ? get_fb(bi.renderPass, v, nv, w, h) : VK_NULL_HANDLE;
+        if (!bi.framebuffer) return 0;
+        bi.renderArea.extent.width = w;
+        bi.renderArea.extent.height = h;
+        bi.clearValueCount = nv;
+        bi.pClearValues = cv;
+        vkCmdBeginRenderPass(vkr_cmd(), &bi, VK_SUBPASS_CONTENTS_INLINE);
+    } else
+        g.begin_rendering(vkr_cmd(), &ri);
     pass.active = 1;
     pass.w = w;
     pass.h = h;
@@ -785,6 +1027,11 @@ static void image_free_fn(void *p)
     ImageX *x = (ImageX *)p;
     int i;
     live_remove(x);
+    if (s_rp) {
+        for (i = 0; i < x->nsub; i++) fb_forget_view(x->sub[i].view);
+        if (x->im.target) fb_forget_view(x->im.target);
+        if (x->im.view) fb_forget_view(x->im.view);
+    }
     for (i = 0; i < x->nsub; i++) vkDestroyImageView(vkr.dev, x->sub[i].view, NULL);
     if (x->im.view) vkDestroyImageView(vkr.dev, x->im.view, NULL);
     if (x->im.target) vkDestroyImageView(vkr.dev, x->im.target, NULL);
@@ -840,7 +1087,22 @@ VkImageView vkr_image_subview(VkrImage *im, VkImageViewType type, VkFormat forma
     x->nsub++;
     return v;
 }
-void vkr_view_free_fn(void *p) { vkDestroyImageView(vkr.dev, *(VkImageView *)p, NULL); free(p); }
+void vkr_view_free_fn(void *p)
+{
+    if (s_rp) fb_forget_view(*(VkImageView *)p);
+    vkDestroyImageView(vkr.dev, *(VkImageView *)p, NULL);
+    free(p);
+}
+
+static void view_size(VkrImage *im, VkImageView v, uint32_t *w, uint32_t *h)
+{
+    ImageX *x = (ImageX *)im;
+    uint32_t level = 0;
+    int i;
+    for (i = 0; i < x->nsub; i++) if (x->sub[i].view == v) level = x->sub[i].level;
+    *w = im->w >> level ? im->w >> level : 1;
+    *h = im->h >> level ? im->h >> level : 1;
+}
 
 /* is this view one of the image's own (its default views or a subview)? */
 static int image_has_view(VkrImage *im, VkImageView v)
@@ -1407,6 +1669,17 @@ static VkPipeline get_pipeline(const VkrPipeKey *k, VkrShader *const sh[3], Layo
     rci.depthAttachmentFormat = (VkFormat)k->depth_format;
     rci.stencilAttachmentFormat = has_stencil((VkFormat)k->depth_format) ? (VkFormat)k->depth_format : VK_FORMAT_UNDEFINED;
     pci.pNext = &rci;
+    if (s_rp) {     /* built for a render pass of the same formats (load and store choices do not matter) */
+        RPKey rk;
+        memset(&rk, 0, sizeof rk);
+        rk.ncolor = k->ncolor;
+        for (i = 0; i < k->ncolor && i < 4; i++) rk.cfmt[i] = k->color_format[i];
+        rk.dfmt = k->depth_format;
+        rk.samples = k->samples ? k->samples : 1;
+        pci.pNext = NULL;
+        pci.renderPass = get_rp(&rk);
+        pci.subpass = 0;
+    }
     pci.stageCount = nst;
     pci.pStages = stg;
     pci.pVertexInputState = &vi;
@@ -1418,10 +1691,15 @@ static VkPipeline get_pipeline(const VkrPipeKey *k, VkrShader *const sh[3], Layo
     pci.pColorBlendState = &cb;
     pci.pDynamicState = &dy;
     pci.layout = l->layout;
-    if (vkCreateGraphicsPipelines(vkr.dev, g.pcache, 1, &pci, NULL, &p->pipe) != VK_SUCCESS) {
+    {
+    VkResult pr = vkCreateGraphicsPipelines(vkr.dev, g.pcache, 1, &pci, NULL, &p->pipe);
+    if (pr != VK_SUCCESS) {
         static int reported;
-        if (reported++ < 8) VKR_LOG("pipeline creation failed (%u stages, %u inputs, %u colour)\n", nst, k->nattr, k->ncolor);
+        if (reported++ < 8)
+            VKR_LOG("pipeline creation failed (VkResult %d; %u stages, %u inputs, %u colour)\n", (int)pr, nst, k->nattr,
+                    k->ncolor);
         p->pipe = VK_NULL_HANDLE;
+    }
     }
     st.pipes++;
     s_pipes_made++;
@@ -1555,7 +1833,8 @@ static int hang_test(VkrDraw *d)
     if (!on || !hang_target(d, s_hang_count)) return 1;
     if (count == 0) VKR_LOG("hang test: first target vs %llu ps %llu pass %ux%u\n", (unsigned long long)d->vs->id,
                             (unsigned long long)(d->ps ? d->ps->id : 0), pass.w, pass.h);
-    s_hang_mode = (int)((count++ / 30) % 4);
+    s_hang_mode = fresh_mode() == 2 ? 0 : (int)((count++ / 30) % 4);
+    if (fresh_mode() == 2) count++;
     s_hang_n[s_hang_mode]++;
     if (count % 120 == 0)
         VKR_LOG("hang test: mode draws/slow 0 unchanged %u/%u, 1 flat ps %u/%u, 2 flat ps no gs %u/%u, 3 all trivial %u/%u\n",
@@ -1635,12 +1914,21 @@ static int prepare(VkrDraw *d)
 
 /* VKR_DRAW_TRACE=1 (debug): every draw is its own batch, waited on; a draw the GPU spends over 300 ms on is
  * logged with its shaders and counts (finds a draw that hangs the GPU, e.g. one the Mali watchdog cancels).
- * VKR_DRAW_TRACE=auto: off until a GPU wait passes a second, then on for the next 3000 draws. */
+ * VKR_DRAW_TRACE=auto: off until a GPU wait passes a second, then on for the next 3000 draws.
+ * VKR_TRACE_MS=n: a draw over n ms is logged (default 300), and auto starts at a wait over 3n (default 1000). */
 static int s_trace = -1;
 static int s_trace_auto, s_trace_left;
+static double trace_ms(void)
+{
+    static double ms = -1.0;
+    if (ms < 0.0) ms = getenv("VKR_TRACE_MS") ? atof(getenv("VKR_TRACE_MS")) : 0.0;
+    return ms > 0.0 ? ms : 300.0;
+}
 static void trace_arm(double wait_ms)
 {
-    if (s_trace_auto && wait_ms > 1000.0 && !s_trace_left) {
+    static unsigned stalls;     /* the Mali watchdog's 2.3 s, counted in every run */
+    if (wait_ms > 2000.0) VKR_LOG("GPU stall %u: a wait took %.0f ms\n", ++stalls, wait_ms);
+    if (s_trace_auto && wait_ms > (getenv("VKR_TRACE_MS") ? 3.0 * trace_ms() : 1000.0) && !s_trace_left) {
         s_trace_left = 3000;
         VKR_LOG("a GPU wait took %.0f ms: timing the next %d draws one by one\n", wait_ms, s_trace_left);
     }
@@ -1662,7 +1950,8 @@ static void trace_draw(const VkrDraw *d, const char *kind, uint32_t n, uint32_t 
     ms = now_ms() - t0;
     update_completed();
     if (ms > 300.0 && s_hang_mode >= 0) s_hang_slow[s_hang_mode]++;
-    if (ms > 300.0 && logged < 200) {
+    if (ms > trace_ms() && s_fresh >= 0) s_fresh_slow[s_fresh]++;
+    if (ms > trace_ms() && logged < 200) {
         logged++;
         VKR_LOG("SLOW DRAW %.0f ms: %s n=%u first=%u base=%d vs=%016llx gs=%016llx ps=%016llx topo=%u ib_off=%llu "
                 "vb0=%p+%llu pass %ux%u test mode %d\n", ms, kind, n, first, base,
@@ -1765,7 +2054,7 @@ static void trace_before(void)
     vkQueueWaitIdle(vkr.queue);
     ms = now_ms() - t0;
     update_completed();
-    if (ms > 300.0 && logged < 100) {
+    if (ms > trace_ms() && logged < 100) {
         logged++;
         VKR_LOG("SLOW BEFORE A DRAW %.0f ms: since the last draw uploads %llu readbacks %llu passes %llu barriers %llu\n", ms,
                 (unsigned long long)(st.uploads - up), (unsigned long long)(st.readbacks - rb),
@@ -2100,27 +2389,64 @@ int vkr_init(void)
         vkGetPhysicalDeviceFormatProperties(vkr.phys, VK_FORMAT_D24_UNORM_S8_UINT, &fp);
         vkr.has_d24s8 = (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) != 0;
     }
-    exts[next++] = VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME;
-    if (s_want_window) exts[next++] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
-    vkr.has_window = s_want_window;
-    if (vkr.props.apiVersion < VK_API_VERSION_1_3 || app.apiVersion < VK_API_VERSION_1_3) {
-        exts[next++] = VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME;
-        exts[next++] = VK_KHR_DEPTH_STENCIL_RESOLVE_EXTENSION_NAME;
-        exts[next++] = VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME;
+    {
+        static VkExtensionProperties have_ext[512];
+        uint32_t ne = 512, j;
+        int core13 = vkr.props.apiVersion >= VK_API_VERSION_1_3 && app.apiVersion >= VK_API_VERSION_1_3;
+        int has_dyn = core13, has_hqr_ext = 0;
+        vkEnumerateDeviceExtensionProperties(vkr.phys, NULL, &ne, have_ext);
+        for (j = 0; j < ne; j++) {
+            if (!strcmp(have_ext[j].extensionName, VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME)) has_dyn = 1;
+            if (!strcmp(have_ext[j].extensionName, VK_EXT_HOST_QUERY_RESET_EXTENSION_NAME)) has_hqr_ext = 1;
+        }
+        s_rp = !has_dyn || (getenv("VKR_RENDERPASS") && getenv("VKR_RENDERPASS")[0] == '1');
+        exts[next++] = VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME;
+        if (s_want_window) exts[next++] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
+        vkr.has_window = s_want_window;
+        if (!s_rp && !core13) {
+            exts[next++] = VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME;
+            exts[next++] = VK_KHR_DEPTH_STENCIL_RESOLVE_EXTENSION_NAME;
+            exts[next++] = VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME;
+        }
+        if (!core13 && has_hqr_ext) exts[next++] = VK_EXT_HOST_QUERY_RESET_EXTENSION_NAME;
+        dyn.dynamicRendering = VK_TRUE;
+        hqr.hostQueryReset = VK_TRUE;
+        dyn.pNext = (core13 || has_hqr_ext) ? &hqr : NULL;
+        dci.pNext = s_rp ? dyn.pNext : (void *)&dyn;
+        if (s_rp) VKR_LOG("no dynamic rendering%s: classic render passes\n", has_dyn ? " (VKR_RENDERPASS=1)" : "");
+        if (!core13 && !has_hqr_ext) VKR_LOG("no host query reset: occlusion queries are not reset (results may be off)\n");
     }
-    dyn.dynamicRendering = VK_TRUE;
-    hqr.hostQueryReset = VK_TRUE;
-    dyn.pNext = &hqr;
     qci.queueFamilyIndex = vkr.qfam;
     qci.queueCount = 1;
     qci.pQueuePriorities = &prio;
-    dci.pNext = &dyn;
     dci.queueCreateInfoCount = 1;
     dci.pQueueCreateInfos = &qci;
     dci.enabledExtensionCount = next;
     dci.ppEnabledExtensionNames = exts;
     dci.pEnabledFeatures = &want;
-    if (vkCreateDevice(vkr.phys, &dci, NULL, &vkr.dev) != VK_SUCCESS) { VKR_LOG("cannot create the device\n"); return 0; }
+    {   /* which requested extensions the driver lacks (an older driver, e.g. Adreno 6xx on Vulkan 1.1) */
+        static VkExtensionProperties have_ext[512];
+        uint32_t ne = 512, k, j;
+        vkEnumerateDeviceExtensionProperties(vkr.phys, NULL, &ne, have_ext);
+        VKR_LOG("%s: Vulkan %u.%u.%u, driver %08x, %u device extensions\n", vkr.props.deviceName,
+                VK_VERSION_MAJOR(vkr.props.apiVersion), VK_VERSION_MINOR(vkr.props.apiVersion),
+                VK_VERSION_PATCH(vkr.props.apiVersion), vkr.props.driverVersion, ne);
+        for (k = 0; k < next; k++) {
+            for (j = 0; j < ne; j++) if (!strcmp(have_ext[j].extensionName, exts[k])) break;
+            if (j == ne) VKR_LOG("  missing extension %s\n", exts[k]);
+        }
+        VKR_LOG("limits: VS out %u, GS in %u out %u total %u verts %u invocations %u, FS in %u\n",
+                vkr.props.limits.maxVertexOutputComponents, vkr.props.limits.maxGeometryInputComponents,
+                vkr.props.limits.maxGeometryOutputComponents, vkr.props.limits.maxGeometryTotalOutputComponents,
+                vkr.props.limits.maxGeometryOutputVertices, vkr.props.limits.maxGeometryShaderInvocations,
+                vkr.props.limits.maxFragmentInputComponents);
+        if (getenv("VKR_LIST_EXT"))
+            for (j = 0; j < ne; j++) VKR_LOG("  ext %s\n", have_ext[j].extensionName);
+    }
+    {
+        VkResult r = vkCreateDevice(vkr.phys, &dci, NULL, &vkr.dev);
+        if (r != VK_SUCCESS) { VKR_LOG("cannot create the device (VkResult %d)\n", (int)r); return 0; }
+    }
     vkGetDeviceQueue(vkr.dev, vkr.qfam, 0, &vkr.queue);
     g.push_desc = (PFN_vkCmdPushDescriptorSetKHR)vkGetDeviceProcAddr(vkr.dev, "vkCmdPushDescriptorSetKHR");
     g.begin_rendering = (PFN_vkCmdBeginRenderingKHR)vkGetDeviceProcAddr(vkr.dev, "vkCmdBeginRenderingKHR");
@@ -2129,7 +2455,9 @@ int vkr_init(void)
         g.begin_rendering = (PFN_vkCmdBeginRenderingKHR)vkGetDeviceProcAddr(vkr.dev, "vkCmdBeginRendering");
         g.end_rendering = (PFN_vkCmdEndRenderingKHR)vkGetDeviceProcAddr(vkr.dev, "vkCmdEndRendering");
     }
-    if (!g.push_desc || !g.begin_rendering) {
+    s_reset_qpool = (PFN_vkResetQueryPool)vkGetDeviceProcAddr(vkr.dev, "vkResetQueryPool");
+    if (!s_reset_qpool) s_reset_qpool = (PFN_vkResetQueryPool)vkGetDeviceProcAddr(vkr.dev, "vkResetQueryPoolEXT");
+    if (!g.push_desc || (!g.begin_rendering && !s_rp)) {
         VKR_LOG("the device lacks push descriptors or dynamic rendering\n");
         vkDestroyDevice(vkr.dev, NULL);
         vkr.dev = VK_NULL_HANDLE;

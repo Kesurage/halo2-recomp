@@ -52,7 +52,7 @@ int g_clip_emulate = -1;    /* set by the device: 1 when it has no shaderClipDis
 std::vector<std::string> g_semantics = {
     "COLOR0", "COLOR1", "FOG0", "FOG1", "TEXCOORD0", "TEXCOORD1", "TEXCOORD2", "TEXCOORD3", "TEXCOORD4",
     "TEXCOORD5", "TEXCOORD6", "TEXCOORD7", "TRIA0", "TRIB0", "TRIC0", "BCOLOR0", "BCOLOR1", "VKDCLIP0",
-    "POSITION0", "NORMAL0",
+    "POSITION0", "NORMAL0", "VKDPOS0",
 };
 
 int semantic_location(const char *name)
@@ -171,8 +171,50 @@ static void strip_google_hlsl(std::vector<uint32_t> &w)
     w.swap(out);
 }
 
+/* A geometry shader's inputs take the interpolation (Flat, NoPerspective, Centroid, Sample) of its output with the
+ * same semantic, which is what the vertex shader before it writes. glslang drops it from geometry-shader inputs (it
+ * means nothing there), but the Adreno 6xx Vulkan 1.1 driver links stages as OpenGL ES does, where it must match
+ * across each boundary: without it every pipeline with a geometry shader failed ("Failed to link shaders",
+ * VK_ERROR_UNKNOWN; moto g 5G 2023, 2026-12-10). Run before the semantic strings are stripped. */
+void gs_match_interpolation(std::vector<uint32_t> &w)
+{
+    Spv spv(w);
+    uint32_t bound = w[3];
+    std::vector<const char *> sem(bound, nullptr);
+    std::vector<uint32_t> sc(bound, 0xFFFFFFFFu), interp(bound, 0);   /* bit per decoration */
+    size_t last_dec = 0;
+    static const uint32_t decs[4] = { 13 /* NoPerspective */, 14 /* Flat */, 16 /* Centroid */, 17 /* Sample */ };
+    spv.each([&](size_t i, uint32_t op, uint32_t n) {
+        (void)n;
+        if (op == OpDecorate || op == OpDecorateString || op == 72 /* OpMemberDecorate */ || op == 5633) last_dec = i + n;
+        if (op == OpDecorate) {
+            for (int k = 0; k < 4; k++) if (w[i + 2] == decs[k]) interp[w[i + 1]] |= 1u << k;
+        } else if (op == OpDecorateString && w[i + 2] == DecUserSemantic) {
+            sem[w[i + 1]] = spv_string(w, i + 3);
+        } else if (op == OpVariable) {
+            sc[w[i + 2]] = w[i + 3];
+        }
+    });
+    if (!last_dec) return;
+    std::vector<uint32_t> add;
+    for (uint32_t in = 0; in < bound; in++) {
+        if (sc[in] != SCInput || !sem[in]) continue;
+        for (uint32_t out = 0; out < bound; out++) {
+            if (sc[out] != SCOutput || !sem[out] || strcmp(sem[in], sem[out])) continue;
+            for (int k = 0; k < 4; k++)
+                if ((interp[out] >> k & 1) && !(interp[in] >> k & 1)) {
+                    add.push_back(3u << 16 | OpDecorate);
+                    add.push_back(in);
+                    add.push_back(decs[k]);
+                }
+            break;
+        }
+    }
+    if (!add.empty()) w.insert(w.begin() + last_dec, add.begin(), add.end());
+}
+
 /* Gives every varying the location of its semantic; records vertex inputs and descriptor bindings. */
-bool fix_and_reflect(std::vector<uint32_t> &w, uint32_t stage, VkdShaderInfo *info, std::string &err)
+bool fix_and_reflect(std::vector<uint32_t> &w, uint32_t stage, VkdShaderInfo *info, std::string &err, bool glsl)
 {
     Spv spv(w);
     struct Var { uint32_t type = 0, sc = 0; int builtin = 0, binding = -1; const char *sem = nullptr;
@@ -229,6 +271,7 @@ bool fix_and_reflect(std::vector<uint32_t> &w, uint32_t stage, VkdShaderInfo *in
         Var &x = v[id];
         if (!x.is_var) continue;
         if ((x.sc == SCInput || x.sc == SCOutput) && !x.builtin && x.loc_word) {
+            if (!x.sem && glsl) continue;          /* GLSL: its own locations, written to the shared table */
             if (!x.sem) { err = "a varying without a semantic"; return false; }
             if (stage == VKD_STAGE_VS && x.sc == SCInput) {
                 if (info->ninputs >= VKD_MAX_INPUTS) { err = "too many vertex inputs"; return false; }
@@ -286,7 +329,9 @@ extern "C" VkdShaderBlob *vkd_hlsl_compile(const char *src, size_t len, const ch
         glslang::InitializeProcess();
         g_init = true;
     }
-    if (g_clip_emulate > 0)
+    /* GLSL (a source starting "#version"): explicit locations and bindings, no semantics */
+    const bool glsl = text.compare(0, 8, "#version") == 0;
+    if (g_clip_emulate > 0 && !glsl)
         emulate_clip(text, stage);
 
     glslang::TShader sh(lang);
@@ -295,18 +340,20 @@ extern "C" VkdShaderBlob *vkd_hlsl_compile(const char *src, size_t len, const ch
     const char *names[1] = { name ? name : "hlsl" };
     sh.setStringsWithLengthsAndNames(strs, lens, names, 1);
     sh.setEntryPoint("main");          /* the SPIR-V entry point; the pipeline asks for "main" */
-    sh.setSourceEntryPoint(entry);
-    sh.setEnvInput(glslang::EShSourceHlsl, lang, glslang::EShClientVulkan, 100);
+    if (!glsl) sh.setSourceEntryPoint(entry);
+    sh.setEnvInput(glsl ? glslang::EShSourceGlsl : glslang::EShSourceHlsl, lang, glslang::EShClientVulkan, 100);
     sh.setEnvClient(glslang::EShClientVulkan, glslang::EShTargetVulkan_1_1);
     sh.setEnvTarget(glslang::EShTargetSpv, glslang::EShTargetSpv_1_3);
     /* The semantic names (SPV_GOOGLE_hlsl_functionality1) are needed by fix_and_reflect, which matches stages by them;
      * strip_google_hlsl removes them afterwards, since the device does not enable VK_GOOGLE_hlsl_functionality1
      * (without the names, every shader failed with "a varying without a semantic": black screen, 2026-12-10). */
+    if (!glsl) {
     sh.setEnvTargetHlslFunctionality1();
     sh.setHlslIoMapping(true);
     sh.setAutoMapBindings(true);
     sh.setAutoMapLocations(true);
-    {
+    }
+    if (!glsl) {
         uint32_t base = vkd_stage_binding_base(stage);
         sh.setShiftBinding(glslang::EResUbo, base + VKD_BIND_B);
         sh.setShiftBinding(glslang::EResSampler, base + VKD_BIND_S);
@@ -315,8 +362,9 @@ extern "C" VkdShaderBlob *vkd_hlsl_compile(const char *src, size_t len, const ch
         sh.setShiftBinding(glslang::EResUav, base + VKD_BIND_U);
         sh.setShiftBinding(glslang::EResImage, base + VKD_BIND_U);
     }
-    EShMessages msg = (EShMessages)(EShMsgSpvRules | EShMsgVulkanRules | EShMsgReadHlsl |
-                                    EShMsgHlslOffsets | EShMsgHlslLegalization);
+    EShMessages msg = glsl ? (EShMessages)(EShMsgSpvRules | EShMsgVulkanRules)
+                           : (EShMessages)(EShMsgSpvRules | EShMsgVulkanRules | EShMsgReadHlsl |
+                                           EShMsgHlslOffsets | EShMsgHlslLegalization);
     if (!sh.parse(GetDefaultResources(), 100, false, msg)) {
         err = std::string("parse: ") + sh.getInfoLog();
     } else {
@@ -334,7 +382,8 @@ extern "C" VkdShaderBlob *vkd_hlsl_compile(const char *src, size_t len, const ch
             memset(&info, 0, sizeof info);
             info.stage = stage;
             if (spirv.size() < 5) err = "no SPIR-V";
-            else if (fix_and_reflect(spirv, stage, &info, err)) {
+            else if (fix_and_reflect(spirv, stage, &info, err, glsl)) {
+                if (stage == VKD_STAGE_GS && !glsl) gs_match_interpolation(spirv);
                 strip_google_hlsl(spirv);
                 size_t bytes = sizeof(VkdShaderBlob) + spirv.size() * 4;
                 VkdShaderBlob *b = (VkdShaderBlob *)calloc(1, bytes);
