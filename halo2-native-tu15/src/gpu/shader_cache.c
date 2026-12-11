@@ -239,7 +239,7 @@ int gpu_pscache_init(void)
      * or old entries would load. */
     (void)module; (void)length; (void)compiler;
     {
-        static const char tag[] = "vkr-glslang-spirv-2026-12-10b";
+        static const char tag[] = "vkr-glslang-spirv-2026-12-10c";
         if (!digest_bytes(tag, sizeof tag - 1, s_compiler_hash) || !configure_directory())
             goto unavailable;
     }

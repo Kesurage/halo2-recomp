@@ -46,7 +46,14 @@ bool g_init;
 int g_clip_emulate = -1;    /* set by the device: 1 when it has no shaderClipDistance */
 
 /* One location per varying semantic, shared by every shader. */
-std::vector<std::string> g_semantics;
+/* Fixed locations for every varying the renderer's shaders use, so a shader compiled in one run (the shader
+ * cache, data/shader-cache) agrees with one compiled in another. Handed out first-come, a cached vertex shader
+ * and a fresh pixel shader disagreed and the screen stayed grey (2026-12-10). Others are added after these. */
+std::vector<std::string> g_semantics = {
+    "COLOR0", "COLOR1", "FOG0", "FOG1", "TEXCOORD0", "TEXCOORD1", "TEXCOORD2", "TEXCOORD3", "TEXCOORD4",
+    "TEXCOORD5", "TEXCOORD6", "TEXCOORD7", "TRIA0", "TRIB0", "TRIC0", "BCOLOR0", "BCOLOR1", "VKDCLIP0",
+    "POSITION0", "NORMAL0",
+};
 
 int semantic_location(const char *name)
 {
