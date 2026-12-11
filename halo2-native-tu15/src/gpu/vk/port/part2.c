@@ -506,7 +506,23 @@ static GuestCopyResult checked_guest_copy(uint32_t va, size_t bytes, void *dest,
     }
     if (perf)
         read_start = bruteforce_perf_clock();
+#ifdef __ANDROID__
+    {   /* Android: the span is mapped guest RAM (guest_data_span), which the title itself reads directly, so a
+         * plain copy; the self process_vm_readv was ~1/3 of the command thread on the Moto G (2026-12-11).
+         * VKR_RPM_SYSCALL=1 goes back to the checked syscall. */
+        static int sys = -1;
+        if (sys < 0) sys = getenv("VKR_RPM_SYSCALL") && getenv("VKR_RPM_SYSCALL")[0] == '1';
+        if (sys) {
+            readable = ReadProcessMemory(GetCurrentProcess(), (const void *)host, dest, bytes, &copied);
+        } else {
+            memcpy(dest, (const void *)host, bytes);
+            copied = bytes;
+            readable = TRUE;
+        }
+    }
+#else
     readable = ReadProcessMemory(GetCurrentProcess(), (const void *)host, dest, bytes, &copied);
+#endif
     if (perf) {
         s_st.guest_reads[kind].calls++;
         s_st.guest_reads[kind].bytes += copied;

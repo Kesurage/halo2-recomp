@@ -181,6 +181,54 @@ static void update_completed(void)
     collect();
 }
 
+/* VKR_WAIT_TRACE=1 (profiling): each CPU wait for the GPU is counted by its call stack (4 frames, as offsets
+ * in libmain.so); every 2000 waits the top stacks are logged. Resolve with llvm-addr2line -f -e libmain.so. */
+#include <unwind.h>
+#include <dlfcn.h>
+typedef struct { uintptr_t pc[6]; int n; } WtStack;
+static _Unwind_Reason_Code wt_cb(struct _Unwind_Context *c, void *arg)
+{
+    WtStack *s = (WtStack *)arg;
+    if (s->n >= 6) return _URC_END_OF_STACK;
+    s->pc[s->n++] = (uintptr_t)_Unwind_GetIP(c);
+    return _URC_NO_REASON;
+}
+static void wait_trace(double ms)
+{
+    static int on = -1;
+    static struct { uintptr_t pc[4]; unsigned n; double ms; } tab[64];
+    static unsigned total;
+    static uintptr_t base;
+    WtStack s;
+    int i, j;
+    if (on < 0) {
+        Dl_info di;
+        on = getenv("VKR_WAIT_TRACE") && getenv("VKR_WAIT_TRACE")[0] == '1';
+        if (dladdr((void *)wait_trace, &di)) base = (uintptr_t)di.dli_fbase;
+    }
+    if (!on) return;
+    s.n = 0;
+    _Unwind_Backtrace(wt_cb, &s);
+    for (i = 0; i < 64; i++) {
+        int same = tab[i].n != 0;
+        for (j = 0; j < 4 && same; j++) same = tab[i].pc[j] == (j + 2 < s.n ? s.pc[j + 2] : 0);
+        if (same || !tab[i].n) break;
+    }
+    if (i < 64) {
+        if (!tab[i].n) for (j = 0; j < 4; j++) tab[i].pc[j] = j + 2 < s.n ? s.pc[j + 2] : 0;
+        tab[i].n++;
+        tab[i].ms += ms;
+    }
+    if (++total % 2000 == 0) {
+        VKR_LOG("wait trace: %u waits\n", total);
+        for (i = 0; i < 64; i++) if (tab[i].n)
+            VKR_LOG("  %5u waits %8.0f ms  %lx %lx %lx %lx\n", tab[i].n, tab[i].ms,
+                    (unsigned long)(tab[i].pc[0] - base), (unsigned long)(tab[i].pc[1] - base),
+                    (unsigned long)(tab[i].pc[2] - base), (unsigned long)(tab[i].pc[3] - base));
+        memset(tab, 0, sizeof tab);
+    }
+}
+
 VkCommandBuffer vkr_cmd(void) { g.recorded = 1; return g.cmd[g.slot]; }
 uint64_t vkr_serial(void) { return g.serial; }
 int vkr_recorded(void) { return g.recorded; }
@@ -215,6 +263,7 @@ void vkr_submit_ex(VkSemaphore wait, VkPipelineStageFlags stage, VkSemaphore sig
         st.waits++;
         st.wait_ms += now_ms() - t0;
         trace_arm(now_ms() - t0);
+        wait_trace(now_ms() - t0);
     }
     {   /* VKR_QUEUE_DEPTH=n (test, Mali stalls): at most n batches on the GPU; 1 = each batch done before the next */
         static int depth = -1;
@@ -266,6 +315,7 @@ void vkr_wait(uint64_t serial)
     st.waits++;
     st.wait_ms += now_ms() - t0;
     trace_arm(now_ms() - t0);
+    wait_trace(now_ms() - t0);
 }
 
 void vkr_wait_idle(void)

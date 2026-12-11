@@ -1563,6 +1563,21 @@ static uint32_t arbdbg_sum(uint32_t va, uint32_t pitch, uint32_t h)
  * readback (a small render target the title samples as a texture) only copies:
  * presenting it showed a cutscene's 320x240 blur target on every other frame,
  * stretched past the letterbox (Arbiter intro on a GTX 1650, 2026-11-24). */
+/* VKR_FLIP_LAZY: on by default on Android (2026-12-11), see d3d_readback_ex and d3d_flip_readback */
+static int flip_lazy(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("VKR_FLIP_LAZY");
+#ifdef __ANDROID__
+        on = !(e && e[0] == '0');
+#else
+        on = e && e[0] == '1';
+#endif
+    }
+    return on;
+}
+
 static int d3d_readback_ex(uint32_t color_va, int present)
 {
     Surf *sf = find_surf(color_va);
@@ -1582,12 +1597,32 @@ static int d3d_readback_ex(uint32_t color_va, int present)
         update_native_output(sf);
     }
     counting = query_suspend_clear();
-    if (!sync_guest_surface(sf, 1))
+    /* Android (flip_lazy): a GPU-drawn frame keeps the GPU's pixels whatever the guest wrote (sync_guest_surface
+     * returns "preserving the GPU frame"), so the full-frame guest compare, and the relayout wait it can
+     * trigger, is skipped. VKR_FLIP_LAZY=0 restores it. */
+    if (!(present && sf->gpu_dirty && flip_lazy()) && !sync_guest_surface(sf, 1))
         goto done;
     if (present)
         publish_shared_present(sf);
     else
         s_shared_ok = 0;                            /* no async readback: the title reads it now */
+    {   /* A frame the window shows from the GPU is not copied back into guest memory: the Android
+         * presenter only shows GPU images, and the per-flip copy and its waits cost the Moto G ~10 ms a
+         * frame (17.0 -> 20.6 fps, 2026-12-11). VKR_NO_FLIP_READBACK=0 copies it again. */
+        static int skip = -1;
+        if (skip < 0) {
+            const char *e = getenv("VKR_NO_FLIP_READBACK");
+#ifdef __ANDROID__
+            skip = !(e && e[0] == '0');
+#else
+            skip = e && e[0] == '1';
+#endif
+        }
+        if (skip && present && s_shared_ok) {
+            ok = 1;
+            goto done;
+        }
+    }
 #ifdef H2_BUGCAPTURE
     if (present)
         capstats_frame();
@@ -1718,7 +1753,11 @@ static int d3d_flip_readback(uint32_t color_va)
     }
     int tracked = find_surf(color_va) != NULL;
     int ok = d3d_readback_ex(color_va, 1);
-    rla_complete();         /* queued relayout bytes: the GPU is past them by now */
+    /* queued relayout bytes: the GPU is past them by now (on the PC). On Android the GPU often is not, and
+     * waiting here held the CPU to the GPU every frame; with flip_lazy they are taken once the copy is done,
+     * or when something needs them (rla_touch, the next relayout). */
+    if (!flip_lazy() || !s_rla.pending || !s_rla.st || vkr_done(s_rla.st->serial))
+        rla_complete();
     if (tracked && !ok) {
         fprintf(stderr, "[GPU-VK] cannot make tracked color surface %08X guest-visible;"
                         " stopping before presentation, dumps or frame statistics\n", color_va);
