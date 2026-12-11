@@ -40,6 +40,9 @@ static void widescreen_boot(int w, int h)
         halo2_gpu_set_ui_squeeze(4.0f / 3.0f / aspect);
     }
     gpu_scale_set_widescreen(aspect);
+    /* The PC's texture shortcuts (main.c sets this for RECOMP_GPU=d3d11, which the app does not go through):
+     * without it every texture was copied and compared in full at every use, ~40% of the render thread. */
+    setenv("RECOMP_GPU_PHYSICAL_TEXTURE_READS", "1", 0);
     setenv("RECOMP_GPU_SCALE", "1", 0);           /* 1x: the Xbox resolution, widened to the shape (user, 2026-12-10) */
     fprintf(stderr, "[APP] screen %dx%d: picture %.3f, rendered at 1x\n", w, h, aspect);
 }

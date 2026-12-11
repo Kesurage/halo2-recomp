@@ -193,20 +193,35 @@ static _Unwind_Reason_Code wt_cb(struct _Unwind_Context *c, void *arg)
     s->pc[s->n++] = (uintptr_t)_Unwind_GetIP(c);
     return _URC_NO_REASON;
 }
+typedef struct { uintptr_t pc[4]; unsigned n; double ms; } WtEntry;
+static void stack_trace(const char *what, WtEntry *tab, unsigned *total, unsigned every, double ms);
+/* VKR_SPLIT_TRACE=1 (profiling): the same, for work that ended a render pass (outside(): copies, uploads,
+ * readbacks, barriers); each split stores the targets and loads them again on a tiled GPU. */
+static void split_trace(void)
+{
+    static int on = -1;
+    static WtEntry tab[64];
+    static unsigned total;
+    if (on < 0) on = getenv("VKR_SPLIT_TRACE") && getenv("VKR_SPLIT_TRACE")[0] == '1';
+    if (on) stack_trace("pass split", tab, &total, 20000, 0.0);
+}
 static void wait_trace(double ms)
 {
     static int on = -1;
-    static struct { uintptr_t pc[4]; unsigned n; double ms; } tab[64];
+    static WtEntry tab[64];
     static unsigned total;
+    if (on < 0) on = getenv("VKR_WAIT_TRACE") && getenv("VKR_WAIT_TRACE")[0] == '1';
+    if (on) stack_trace("wait trace", tab, &total, 2000, ms);
+}
+static void stack_trace(const char *what, WtEntry *tab, unsigned *total, unsigned every, double ms)
+{
     static uintptr_t base;
     WtStack s;
     int i, j;
-    if (on < 0) {
+    if (!base) {
         Dl_info di;
-        on = getenv("VKR_WAIT_TRACE") && getenv("VKR_WAIT_TRACE")[0] == '1';
-        if (dladdr((void *)wait_trace, &di)) base = (uintptr_t)di.dli_fbase;
+        if (dladdr((void *)stack_trace, &di)) base = (uintptr_t)di.dli_fbase;
     }
-    if (!on) return;
     s.n = 0;
     _Unwind_Backtrace(wt_cb, &s);
     for (i = 0; i < 64; i++) {
@@ -219,13 +234,13 @@ static void wait_trace(double ms)
         tab[i].n++;
         tab[i].ms += ms;
     }
-    if (++total % 2000 == 0) {
-        VKR_LOG("wait trace: %u waits\n", total);
+    if (++*total % every == 0) {
+        VKR_LOG("%s: %u\n", what, *total);
         for (i = 0; i < 64; i++) if (tab[i].n)
-            VKR_LOG("  %5u waits %8.0f ms  %lx %lx %lx %lx\n", tab[i].n, tab[i].ms,
+            VKR_LOG("  %5u x %8.0f ms  %lx %lx %lx %lx\n", tab[i].n, tab[i].ms,
                     (unsigned long)(tab[i].pc[0] - base), (unsigned long)(tab[i].pc[1] - base),
                     (unsigned long)(tab[i].pc[2] - base), (unsigned long)(tab[i].pc[3] - base));
-        memset(tab, 0, sizeof tab);
+        memset(tab, 0, sizeof(WtEntry) * 64);
     }
 }
 
@@ -388,6 +403,7 @@ static void flush_pending_clears(void);
 void vkr_end_pass(void)
 {
     if (!pass.active) { flush_pending_clears(); return; }
+    split_trace();
     query_suspend();
     if (s_rp) vkCmdEndRenderPass(g.cmd[g.slot]);
     else g.end_rendering(g.cmd[g.slot]);

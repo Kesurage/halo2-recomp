@@ -268,6 +268,12 @@ static VkImageView get_texture(const Nv2aTexture *t, int cube, unsigned stage,
             }
         }
         LONG epoch = s_tex_epoch;
+        tex_trace_tick();
+        if (s_tt_on == 1) {
+            if (!cached) s_tt[11]++;
+            else if (cached->snapshot_bytes != layout.span) s_tt[12]++;
+            else if (t->color == 0x1D && t->width == 256 && t->height == 256 && !cube) s_tt[13]++;
+        }
         /* Halo 2's glyph cache (LIN_A4R4G4B4 256x256) takes no shortcut: the game writes a letter into it
          * right before drawing that letter, so it is compared in full at every use. Settled, a new letter was
          * missed by the sampled compare until the next full one 16-31 frames later, and checked once a frame,
@@ -1362,6 +1368,22 @@ static int ps_only(void)
     return on;
 }
 
+/* VKR_WBUF_VS (default on with ps_only, i.e. Qualcomm and Mali; =0 off): a w-buffered draw takes the depth the vertex program already gives each corner (the w-buffer
+ * value, interpolated across the triangle by the rasterizer) instead of the pixel shader writing the pixel's exact
+ * w. A shader depth write turns off early depth rejection on tiled mobile GPUs, so every hidden pixel is shaded.
+ * The clip range is the vertex program's clip distances either way. Mali-G57 (2026-12-11): the 2.3 s GPU stalls
+ * (54-69 a match) went to 0 with it, median frame 64 -> 51 ms. */
+static int wbuf_vs(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("VKR_WBUF_VS");
+        on = !(e && e[0] == '0');
+        if (on) fprintf(stderr, "[GPU-VK] w-buffer depth from the vertices (no shader depth write)\n");
+    }
+    return on;
+}
+
 static void zclip_info(float out[4])
 {
     static int zclip_on = -1, wbuf_on = -1;
@@ -1799,6 +1821,8 @@ static int xdraw_prepare_impl(const Nv2aSurface *s, const Nv2aXBatch *b)
              * FRONT_FACE winding is not the pipeline's) */
             if (twoside) key.wbuffer |= 2u | (((rs->front_face == 0x901u) != (rst->front_ccw != 0)) ? 4u : 0u);
         }
+        if (ps_only() && wbuf_vs())     /* the w-buffer depth from the vertices: no shader depth write */
+            key.wbuffer &= ~1u;
     }
     memset(&c, 0, sizeof c);
     {

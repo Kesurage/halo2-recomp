@@ -1033,6 +1033,21 @@ static int tex_mark_verified(Tex *e, LONG epoch)
  * (a video frame, a glyph cache): it is compared in full every frame from then on.
  * RECOMP_GPU_TEX_SETTLE=0 compares everything in full (test). */
 static int s_tex_settle = -1;
+/* VKR_TEX_TRACE=1 (profiling): why textures take the full compare. [0] calls [1] sampled ok [2] dynamic
+ * [3] not yet clean [4] full-compare due [5] no allocation id [6] host write [7] not contiguous memory
+ * [8] sample mismatch/identity [9] full compare equal [10] full compare changed [11] no cache entry
+ * [12] size differs [13] glyph cache */
+static unsigned s_tt[16];
+static int s_tt_on = -1;
+static void tex_trace_tick(void)
+{
+    if (s_tt_on < 0) s_tt_on = getenv("VKR_TEX_TRACE") && getenv("VKR_TEX_TRACE")[0] == '1';
+    if (s_tt_on && ++s_tt[15] % 50000 == 0)
+        fprintf(stderr, "[TEXTRACE] settled-calls %u sampled %u | dynamic %u unclean %u due %u noalloc %u hostwrite %u"
+                        " notcontig %u sample-miss %u | full equal %u changed %u | nocache %u size %u glyph %u\n",
+                s_tt[0], s_tt[1], s_tt[2], s_tt[3], s_tt[4], s_tt[5], s_tt[6], s_tt[7], s_tt[8], s_tt[9],
+                s_tt[10], s_tt[11], s_tt[12], s_tt[13]);
+}
 static int tex_verify_settled(Tex *e, uint32_t va, size_t bytes)
 {
     uint64_t physical;
@@ -1040,6 +1055,14 @@ static int tex_verify_settled(Tex *e, uint32_t va, size_t bytes)
     if (s_tex_settle < 0) {
         const char *v = getenv("RECOMP_GPU_TEX_SETTLE");
         s_tex_settle = !(v && v[0] == '0');
+    }
+    if (s_tt_on == 1) {
+        s_tt[0]++;
+        if (e->sv_dynamic) s_tt[2]++;
+        else if (e->sv_clean < 3 || e->sv_snap != e->snapshot) s_tt[3]++;
+        else if (!(s_gen - e->sv_gen < 16u + ((va >> 12) & 15u))) s_tt[4]++;
+        else if (!e->source_identity.allocation) s_tt[5]++;
+        else if (xbox_GuestWrittenSince(va, (uint32_t)bytes, e->sv_seq)) s_tt[6]++;
     }
     if (s_tex_settle && !e->sv_dynamic && e->sv_clean >= 3 && e->sv_snap == e->snapshot &&
         s_gen - e->sv_gen < 16u + ((va >> 12) & 15u) && s_tex_physical_read && !s_tex_strict_bounds &&
@@ -1050,11 +1073,14 @@ static int tex_verify_settled(Tex *e, uint32_t va, size_t bytes)
             guest_identity_still_valid(va, bytes, GUEST_BOUNDS_IGNORE, &e->source_identity) &&
             xbox_ContiguousGpuBytesSampleEqual((uint32_t)physical, e->snapshot, bytes)) {
             s_tv_sampled++;
+            if (s_tt_on == 1) s_tt[1]++;
             return 1;
         }
+        if (s_tt_on == 1) s_tt[8]++;
     }
     seq = xbox_GuestWriteSeq();         /* before the compare: a write during it is seen next time */
     if (tex_verify_bytes(va, e->snapshot, bytes, &e->source_identity, s_gen)) {
+        if (s_tt_on == 1) s_tt[9]++;
         if (e->sv_snap != e->snapshot) {
             e->sv_snap = e->snapshot;
             e->sv_clean = 0;
@@ -1066,6 +1092,7 @@ static int tex_verify_settled(Tex *e, uint32_t va, size_t bytes)
         e->sv_seq = seq;
         return 1;
     }
+    if (s_tt_on == 1) s_tt[10]++;
     if (e->sv_clean >= 3 && !xbox_GuestWrittenSince(va, (uint32_t)bytes, e->sv_seq))
         e->sv_dynamic = 1;
     e->sv_clean = 0;

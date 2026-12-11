@@ -193,10 +193,11 @@ static void *g_flash_memory = NULL;
  * twice. See the tiled aperture below for why that matters.
  */
 static HANDLE g_contig_mapping = NULL;
-#ifdef _WIN32
+/* A read-only second view of the contiguous section, for the GPU back end's texture compares (still readable
+ * where the guest decommitted pages). POSIX too since 2026-12-11: without it every compare reported a change and
+ * the renderer re-copied and compared each texture in full at every use (~40% of the Android render thread). */
 static const uint8_t *g_contig_gpu_view;
 static SRWLOCK g_contig_gpu_view_lock = SRWLOCK_INIT;
-#endif
 
 /* Windows: one reservation for the whole guest address space.
  *
@@ -3451,15 +3452,26 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
             ? layout_map_view(g_contig_mapping, XBOX_CONTIG_SIZE,
                               (LPVOID)contig_native)
             : NULL;
-#ifdef _WIN32
         const char *gpu_read = getenv("RECOMP_GPU_PHYSICAL_TEXTURE_READS");
         if (g_contig_memory && gpu_read && strcmp(gpu_read, "1") == 0) {
             AcquireSRWLockExclusive(&g_contig_gpu_view_lock);
             g_contig_gpu_view = MapViewOfFile(g_contig_mapping, FILE_MAP_READ, 0, 0,
                                               XBOX_CONTIG_SIZE);
             ReleaseSRWLockExclusive(&g_contig_gpu_view_lock);
+            fprintf(stderr, "  GPU texture view: %s\n", g_contig_gpu_view ? "mapped" : "not mapped");
+            if (g_contig_gpu_view) {    /* the view must show the window's bytes (a shared mapping), else no view */
+                volatile uint8_t *w = (volatile uint8_t *)g_contig_memory + XBOX_CONTIG_SIZE - 1;
+                uint8_t was = *w, ok;
+                *w = (uint8_t)(was ^ 0x5A);
+                ok = g_contig_gpu_view[XBOX_CONTIG_SIZE - 1] == (uint8_t)(was ^ 0x5A);
+                *w = was;
+                if (!ok) {
+                    fprintf(stderr, "  GPU texture view does not share the window's bytes: not used\n");
+                    UnmapViewOfFile(g_contig_gpu_view);
+                    g_contig_gpu_view = NULL;
+                }
+            }
         }
-#endif
         if (!g_contig_memory)
             g_contig_memory = layout_commit_at((LPVOID)contig_native,
                                                XBOX_CONTIG_SIZE);
@@ -4688,7 +4700,6 @@ uint32_t xbox_ContiguousBlockSize(uint32_t va)
 
 int xbox_ContiguousGpuBytesEqual(uint32_t physical, const void *snapshot, size_t bytes)
 {
-#ifdef _WIN32
     int equal = 0;
     if (!snapshot || !bytes || physical >= XBOX_CONTIG_SIZE ||
         bytes > XBOX_CONTIG_SIZE - physical)
@@ -4698,19 +4709,12 @@ int xbox_ContiguousGpuBytesEqual(uint32_t physical, const void *snapshot, size_t
         equal = memcmp(g_contig_gpu_view + physical, snapshot, bytes) == 0;
     ReleaseSRWLockShared(&g_contig_gpu_view_lock);
     return equal;
-#else
-    (void)physical;
-    (void)snapshot;
-    (void)bytes;
-    return 0;
-#endif
 }
 
 /* Like xbox_ContiguousGpuBytesEqual, but compares only 16 spread 32-byte pieces and the last
  * 32 bytes: a cheap per-frame check for a texture that has stayed unchanged (2026-11-26). */
 int xbox_ContiguousGpuBytesSampleEqual(uint32_t physical, const void *snapshot, size_t bytes)
 {
-#ifdef _WIN32
     int equal = 1, i;
     const uint8_t *s = (const uint8_t *)snapshot;
     if (!snapshot || !bytes || physical >= XBOX_CONTIG_SIZE ||
@@ -4730,12 +4734,6 @@ int xbox_ContiguousGpuBytesSampleEqual(uint32_t physical, const void *snapshot, 
     }
     ReleaseSRWLockShared(&g_contig_gpu_view_lock);
     return equal;
-#else
-    (void)physical;
-    (void)snapshot;
-    (void)bytes;
-    return 0;
-#endif
 }
 
 /* Writes the host side makes into guest RAM (file reads, the GPU back end's clears and
