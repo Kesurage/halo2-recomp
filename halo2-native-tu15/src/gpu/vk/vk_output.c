@@ -129,6 +129,23 @@ static int create_swapchain(void)
 #endif
     }
     if (!s_sc_extent.width || !s_sc_extent.height) return 0;   /* minimised */
+#ifdef __ANDROID__
+    {   /* VKR_SC_HEIGHT (default 480 x RECOMP_GPU_SCALE; 0 = the window's own size): the swapchain at the game's
+         * height, the window's shape. The display hardware scales it to the window, so the frame is copied as it
+         * is instead of drawn up to the screen size first (that pass was 13-24% of the GPU's frame on the
+         * Adreno 619 and Mali-G57, 2026-12-11). */
+        const char *e = getenv("VKR_SC_HEIGHT"), *sc = getenv("RECOMP_GPU_SCALE");
+        long want = e ? strtol(e, NULL, 10) : 480L * (sc && atoi(sc) > 1 ? atoi(sc) : 1);
+        if (want > 0 && (uint32_t)want < s_sc_extent.height) {
+            uint32_t w = (uint32_t)(((uint64_t)s_sc_extent.width * (uint64_t)want + s_sc_extent.height / 2) /
+                                    s_sc_extent.height);
+            uint32_t h = (uint32_t)want;
+            if (w < caps.minImageExtent.width) w = caps.minImageExtent.width;
+            if (h < caps.minImageExtent.height) h = caps.minImageExtent.height;
+            if (w && h) { s_sc_extent.width = w; s_sc_extent.height = h; }
+        }
+    }
+#endif
     ci.surface = s_surface;
     ci.minImageCount = caps.minImageCount + 1 < 3 ? 3 : caps.minImageCount + 1;
     if (caps.maxImageCount && ci.minImageCount > caps.maxImageCount) ci.minImageCount = caps.maxImageCount;
