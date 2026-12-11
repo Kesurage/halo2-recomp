@@ -86,6 +86,13 @@ void *GetProcAddress(HMODULE m, const char *name);
 HANDLE GetCurrentProcess(void);
 BOOL ReadProcessMemory(HANDLE p, const void *from, void *to, SIZE_T n, SIZE_T *done);
 NTSTATUS BCryptHash(void *alg, PUCHAR secret, ULONG nsecret, PUCHAR in, ULONG nin, PUCHAR out, ULONG nout);
+/* The toolkit's MultiByteToWideChar writes 16-bit units (Windows WCHAR); wchar_t here is 32-bit, so the renderer's
+ * paths came out garbled (shader cache off: "cache directory path is too long"). This one writes wchar_t. */
+int vkw_mb2wc(unsigned cp, unsigned long flags, const char *mb, int n, wchar_t *out, int nout);
+#define MultiByteToWideChar vkw_mb2wc
+/* and CreateFileW, which reads its path as 16-bit units too */
+HANDLE vkw_CreateFileW(const wchar_t *name, DWORD access, DWORD share, void *sa, DWORD disp, DWORD flags, HANDLE tmpl);
+#define CreateFileW vkw_CreateFileW
 
 /* d3d11_backend.c calls these before it defines them (MSVC allows that). */
 #ifdef VKD_BACKEND_TU

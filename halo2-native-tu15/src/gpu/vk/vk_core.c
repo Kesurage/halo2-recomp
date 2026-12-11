@@ -9,6 +9,17 @@
 #include "vk_core.h"
 #include "vk_bc.h"
 
+static unsigned s_pipes_made;   /* graphics pipelines created this run */
+/* <install>/data/shader-cache/vk_pipelines.bin (H2_DIR: the install folder; the shader cache's folder) */
+static int pcache_path(char *out, size_t n)
+{
+    const char *d = getenv("H2_DIR");
+    int w;
+    if (!d || !*d || getenv("VKR_NO_PCACHE")) return 0;
+    w = snprintf(out, n, "%s/data/shader-cache/vk_pipelines.bin", d);
+    return w > 0 && (size_t)w < n;
+}
+
 #define VKR_LOG(...) fprintf(stderr, "[VKR] " __VA_ARGS__)
 #define RING 4
 
@@ -1413,6 +1424,7 @@ static VkPipeline get_pipeline(const VkrPipeKey *k, VkrShader *const sh[3], Layo
         p->pipe = VK_NULL_HANDLE;
     }
     st.pipes++;
+    s_pipes_made++;
     p->next = s_pipes[h];
     s_pipes[h] = p;
     return p->pipe;
@@ -1502,7 +1514,7 @@ static void push_descriptors(VkPipelineBindPoint point, Layout *l, const VkrDraw
     if (n) g.push_desc(vkr_cmd(), point, l->layout, 0, n, w);
 }
 
-/* VKR_HANG_TEST=1 (bisecting the Mali hang): draws of vertex shader 6 into a target up to 128x128 take turns,
+/* VKR_HANG_TEST=1 (bisecting the Mali hang): 6-index draws into a target 32..128 px square take turns,
  * 30 each: 0 unchanged, 1 a solid-colour pixel shader, 2 that and no geometry shader, 3 trivial vertex and pixel
  * shaders and no geometry shader.
  * trace_draw counts the slow ones. */
@@ -1528,13 +1540,21 @@ static void log_sampler(uint32_t slot, VkSampler v)
 
 static int s_hang_mode = -1;
 static unsigned s_hang_n[4], s_hang_slow[4];
+static uint32_t s_hang_count;  /* index count of the draw being prepared; the tracker quad is 6 */
+/* the hang draw is matched by shape: shader ids change with compile order */
+static int hang_target(const VkrDraw *d, uint32_t n)
+{
+    return d->vs && n == 6 && pass.w <= 128 && pass.h <= 128 && pass.w >= 32 && pass.h >= 32;
+}
 static int hang_test(VkrDraw *d)
 {
     static int on = -1;
     static unsigned count;
     if (on < 0) on = getenv("VKR_HANG_TEST") && getenv("VKR_HANG_TEST")[0] == '1';
     s_hang_mode = -1;
-    if (!on || !d->vs || d->vs->id != 6 || pass.w > 128 || pass.h > 128) return 1;
+    if (!on || !hang_target(d, s_hang_count)) return 1;
+    if (count == 0) VKR_LOG("hang test: first target vs %llu ps %llu pass %ux%u\n", (unsigned long long)d->vs->id,
+                            (unsigned long long)(d->ps ? d->ps->id : 0), pass.w, pass.h);
     s_hang_mode = (int)((count++ / 30) % 4);
     s_hang_n[s_hang_mode]++;
     if (count % 120 == 0)
@@ -1756,6 +1776,7 @@ static void trace_before(void)
 
 int vkr_draw(VkrDraw *d, uint32_t n, uint32_t first)
 {
+    s_hang_count = 0;   /* the hang test only changes indexed draws */
     trace_before();
     if (!n || !prepare(d)) return 0;
     vkCmdDraw(vkr_cmd(), n, 1, first, 0);
@@ -1766,7 +1787,8 @@ int vkr_draw(VkrDraw *d, uint32_t n, uint32_t first)
 int vkr_draw_indexed(VkrDraw *d, uint32_t n, uint32_t first, int32_t base)
 {
     static VkrDraw tmp;     /* the hang test changes a copy, never the caller's state */
-    if (d->vs && d->vs->id == 6 && getenv("VKR_HANG_TEST")) { tmp = *d; d = &tmp; }
+    if (getenv("VKR_HANG_TEST") && hang_target(d, n)) { tmp = *d; d = &tmp; }
+    s_hang_count = n;
     trace_before();
     if (!n || !d->ib || !prepare(d)) return 0;
     vkCmdBindIndexBuffer(vkr_cmd(), d->ib, d->ib_off, d->ib_type);
@@ -2125,7 +2147,34 @@ int vkr_init(void)
         fci.flags = VK_FENCE_CREATE_SIGNALED_BIT;
         vkCreateFence(vkr.dev, &fci, NULL, &g.fence[i]);
     }
-    vkCreatePipelineCache(vkr.dev, &pcci, NULL, &g.pcache);
+    {   /* the pipeline cache from the last run (the driver checks the header and ignores data of another
+         * device or driver version) */
+        char p[1024];
+        void *data = NULL;
+        size_t n = 0;
+        if (pcache_path(p, sizeof p)) {
+            FILE *f = fopen(p, "rb");
+            if (f) {
+                if (!fseek(f, 0, SEEK_END)) {
+                    long sz = ftell(f);
+                    if (sz > 0 && sz < (64L << 20) && !fseek(f, 0, SEEK_SET) && (data = malloc((size_t)sz)) &&
+                        fread(data, 1, (size_t)sz, f) == (size_t)sz)
+                        n = (size_t)sz;
+                }
+                fclose(f);
+            }
+        }
+        pcci.initialDataSize = n;
+        pcci.pInitialData = n ? data : NULL;
+        if (vkCreatePipelineCache(vkr.dev, &pcci, NULL, &g.pcache) != VK_SUCCESS && n) {
+            pcci.initialDataSize = 0;
+            pcci.pInitialData = NULL;
+            vkCreatePipelineCache(vkr.dev, &pcci, NULL, &g.pcache);
+            n = 0;
+        }
+        VKR_LOG("pipeline cache: %zu KB from the last run\n", n / 1024);
+        free(data);
+    }
     g.serial = 1;
     g.completed = 0;
     begin_cmd();
@@ -2169,11 +2218,40 @@ void vkr_buffer_copy(VkrBuffer *dst, VkDeviceSize doff, VkrBuffer *src, VkDevice
 /* ======================================================================== */
 /* counters                                                                 */
 /* ======================================================================== */
+/* Saves the pipeline cache when new pipelines were made, at most every 15 s (a temporary file, then renamed:
+ * an app killed mid-write keeps the old one). */
+static void pcache_save_tick(void)
+{
+    static unsigned saved_at;
+    static double last;
+    double t = now_ms();
+    char p[1024], tmp[1100];
+    size_t n = 0;
+    void *data;
+    FILE *f;
+    if (s_pipes_made == saved_at || t - last < 15000.0 || !g.pcache) return;
+    last = t;
+    saved_at = s_pipes_made;
+    if (!pcache_path(p, sizeof p) || vkGetPipelineCacheData(vkr.dev, g.pcache, &n, NULL) != VK_SUCCESS || !n) return;
+    if (!(data = malloc(n))) return;
+    if (vkGetPipelineCacheData(vkr.dev, g.pcache, &n, data) == VK_SUCCESS) {
+        snprintf(tmp, sizeof tmp, "%s.tmp", p);
+        if ((f = fopen(tmp, "wb")) != NULL) {
+            int ok = fwrite(data, 1, n, f) == n;
+            ok = !fclose(f) && ok;
+            if (ok && !rename(tmp, p)) VKR_LOG("pipeline cache saved: %zu KB, %u pipelines made\n", n / 1024, s_pipes_made);
+            else remove(tmp);
+        }
+    }
+    free(data);
+}
+
 void vkr_stats_frame(void)
 {
     static int on = -1;
     static unsigned frames;
     static double t0;
+    pcache_save_tick();
     if (on < 0) { on = getenv("VKR_STATS") && !strcmp(getenv("VKR_STATS"), "1"); t0 = now_ms(); }
     if (!on || ++frames < 120) return;
     {

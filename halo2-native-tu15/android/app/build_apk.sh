@@ -21,13 +21,17 @@ javac -nowarn --release 11 -cp $JAR -d $O/classes \
 $BT/d8 --release --min-api 33 --lib $JAR --output $O/stage $(find $O/classes -name '*.class')
 $NDKBIN/llvm-strip --strip-debug -o $O/stage/lib/arm64-v8a/libmain.so $LIB
 
-python3 - "$O" <<'PY'
+python3 - "$O" "$APP/build_apk.sh" <<'PY'
 import sys, zipfile, shutil, os
 o = sys.argv[1]
 shutil.copy(f"{o}/base.apk", f"{o}/unsigned.apk")
 with zipfile.ZipFile(f"{o}/unsigned.apk", "a", zipfile.ZIP_DEFLATED) as z:
     z.write(f"{o}/stage/classes.dex", "classes.dex")
     z.write(f"{o}/stage/lib/arm64-v8a/libmain.so", "lib/arm64-v8a/libmain.so")
+    # the starter list of combiner shaders the app builds at launch (copied beside the game files, app_android.c)
+    keys = os.path.join(os.path.dirname(os.path.abspath(sys.argv[2])), "../../installer/shader_keys.bin")
+    if os.path.exists(keys):
+        z.write(keys, "assets/shader_keys.bin")
 PY
 $BT/zipalign -p -f 4 $O/unsigned.apk $O/aligned.apk
 [ -f /root/h2a/debug.keystore ] || keytool -genkeypair -keystore /root/h2a/debug.keystore -storepass android \

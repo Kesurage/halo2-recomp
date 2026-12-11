@@ -47,6 +47,25 @@ static size_t from_utf8(const char *s, wchar_t *out, size_t n)
     return o;
 }
 
+/* MultiByteToWideChar for 32-bit wchar_t (vk_prelude.h); the code page is taken as UTF-8. Returns the characters
+ * written including the terminator, 0 when they do not fit (as Windows); n other than -1 is not used here. */
+int vkw_mb2wc(unsigned cp, unsigned long flags, const char *mb, int n, wchar_t *out, int nout)
+{
+    size_t len;
+    (void)cp; (void)flags; (void)n;
+    if (!mb || !out || nout <= 0) return 0;
+    len = from_utf8(mb, out, (size_t)nout);
+    if (strlen(mb) && len == 0) return 0;
+    return (int)len + 1;
+}
+
+HANDLE vkw_CreateFileW(const wchar_t *name, DWORD access, DWORD share, void *sa, DWORD disp, DWORD flags, HANDLE tmpl)
+{
+    char p[4096];
+    to_utf8(name, p, sizeof p);
+    return CreateFileA(p, access, share, sa, disp, flags, tmpl);
+}
+
 FILE *_wfopen(const wchar_t *path, const wchar_t *mode)
 {
     char p[4096], m[16];
@@ -98,7 +117,9 @@ BOOL CreateDirectoryW(const wchar_t *path, void *sa)
     char p[4096];
     (void)sa;
     to_utf8(path, p, sizeof p);
-    return mkdir(p, 0755) == 0;
+    if (mkdir(p, 0755) == 0) return TRUE;
+    SetLastError(errno == EEXIST ? 183u /* ERROR_ALREADY_EXISTS */ : errno == ENOENT ? 3u /* ERROR_PATH_NOT_FOUND */ : 5u);
+    return FALSE;
 }
 
 BOOL DeleteFileW(const wchar_t *path)

@@ -233,6 +233,17 @@ int gpu_pscache_init(void)
                 (unsigned long)status);
         goto unavailable;
     }
+#ifdef VKR_NO_D3D
+    /* Vulkan (Android): the compiler is glslang inside this program and the entries are SPIR-V blobs
+     * (vk_hlsl.cpp), so the identity is a tag. Change the tag whenever vk_hlsl.cpp changes what it emits,
+     * or old entries would load. */
+    (void)module; (void)length; (void)compiler;
+    {
+        static const char tag[] = "vkr-glslang-spirv-2026-12-10b";
+        if (!digest_bytes(tag, sizeof tag - 1, s_compiler_hash) || !configure_directory())
+            goto unavailable;
+    }
+#else
     module = GetModuleHandleW(L"d3dcompiler_47.dll");
     length = module ? GetModuleFileNameW(module, compiler, CACHE_PATH_CAP) : 0;
     if (!length || length >= CACHE_PATH_CAP) {
@@ -241,6 +252,7 @@ int gpu_pscache_init(void)
     }
     if (!hash_file(compiler, s_compiler_hash) || !configure_directory())
         goto unavailable;
+#endif
     s_enabled = 1;
     fprintf(stderr, "[GPU-PSCACHE] persistent combiner cache enabled\n");
     return 1;

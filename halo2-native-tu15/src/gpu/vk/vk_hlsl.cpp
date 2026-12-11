@@ -138,6 +138,32 @@ const char *spv_string(const std::vector<uint32_t> &w, size_t at)
     return (const char *)&w[at];
 }
 
+/* Removes the SPV_GOOGLE_hlsl_functionality1 / SPV_GOOGLE_user_type extensions and their decorations (semantic
+ * names, user types, counter buffers) once fix_and_reflect has read them: the device does not enable the
+ * matching Vulkan extensions, so they must not reach it. */
+static void strip_google_hlsl(std::vector<uint32_t> &w)
+{
+    std::vector<uint32_t> out(w.begin(), w.begin() + 5);
+    for (size_t i = 5; i < w.size();) {
+        uint32_t n = w[i] >> 16, op = w[i] & 0xFFFF;
+        if (!n || i + n > w.size()) { out.insert(out.end(), w.begin() + i, w.end()); break; }
+        bool drop = false;
+        if (op == 10 /* OpExtension */) {
+            const char *e = (const char *)&w[i + 1];
+            drop = !strcmp(e, "SPV_GOOGLE_hlsl_functionality1") || !strcmp(e, "SPV_GOOGLE_user_type");
+        } else if (op == 5632 /* OpDecorateString */ && n >= 3) {
+            drop = w[i + 2] == 5635 || w[i + 2] == 5636;            /* UserSemantic, UserTypeGOOGLE */
+        } else if (op == 5633 /* OpMemberDecorateString */ && n >= 4) {
+            drop = w[i + 3] == 5635 || w[i + 3] == 5636;
+        } else if (op == 332 /* OpDecorateId */ && n >= 3) {
+            drop = w[i + 2] == 5634;                                /* HlslCounterBufferGOOGLE */
+        }
+        if (!drop) out.insert(out.end(), w.begin() + i, w.begin() + i + n);
+        i += n;
+    }
+    w.swap(out);
+}
+
 /* Gives every varying the location of its semantic; records vertex inputs and descriptor bindings. */
 bool fix_and_reflect(std::vector<uint32_t> &w, uint32_t stage, VkdShaderInfo *info, std::string &err)
 {
@@ -266,8 +292,10 @@ extern "C" VkdShaderBlob *vkd_hlsl_compile(const char *src, size_t len, const ch
     sh.setEnvInput(glslang::EShSourceHlsl, lang, glslang::EShClientVulkan, 100);
     sh.setEnvClient(glslang::EShClientVulkan, glslang::EShTargetVulkan_1_1);
     sh.setEnvTarget(glslang::EShTargetSpv, glslang::EShTargetSpv_1_3);
-    /* (no setEnvTargetHlslFunctionality1: its semantic-name decorations need VK_GOOGLE_hlsl_functionality1, which
-     * the device does not enable -- invalid SPIR-V for it; stages match by location) */
+    /* The semantic names (SPV_GOOGLE_hlsl_functionality1) are needed by fix_and_reflect, which matches stages by them;
+     * strip_google_hlsl removes them afterwards, since the device does not enable VK_GOOGLE_hlsl_functionality1
+     * (without the names, every shader failed with "a varying without a semantic": black screen, 2026-12-10). */
+    sh.setEnvTargetHlslFunctionality1();
     sh.setHlslIoMapping(true);
     sh.setAutoMapBindings(true);
     sh.setAutoMapLocations(true);
@@ -300,6 +328,7 @@ extern "C" VkdShaderBlob *vkd_hlsl_compile(const char *src, size_t len, const ch
             info.stage = stage;
             if (spirv.size() < 5) err = "no SPIR-V";
             else if (fix_and_reflect(spirv, stage, &info, err)) {
+                strip_google_hlsl(spirv);
                 size_t bytes = sizeof(VkdShaderBlob) + spirv.size() * 4;
                 VkdShaderBlob *b = (VkdShaderBlob *)calloc(1, bytes);
                 if (!b) return nullptr;

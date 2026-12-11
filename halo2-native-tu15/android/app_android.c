@@ -110,6 +110,34 @@ int SDL_main(int argc, char **argv)
             fclose(f);
         }
     }
+    {   /* the APK's starter list of combiner shaders (assets/shader_keys.bin): beside the game files, where the
+         * renderer's shader builder reads it at launch (rc_prebuild_start), copied when missing or changed */
+        char path[1024];
+        SDL_RWops *in = SDL_RWFromFile("shader_keys.bin", "rb");
+        snprintf(path, sizeof path, "%s/shader_keys.bin", ext);
+        if (in) {
+            Sint64 n = SDL_RWsize(in);
+            struct stat sb;
+            if (n > 0 && n < (16 << 20) && !(stat(path, &sb) == 0 && sb.st_size == n)) {
+                char *buf = (char *)malloc((size_t)n);
+                if (buf && SDL_RWread(in, buf, 1, (size_t)n) == (size_t)n) {
+                    char tmpp[1100];
+                    FILE *f;
+                    snprintf(tmpp, sizeof tmpp, "%s.tmp", path);
+                    if ((f = fopen(tmpp, "wb")) != NULL) {
+                        int ok = fwrite(buf, 1, (size_t)n, f) == (size_t)n;
+                        ok = !fclose(f) && ok;
+                        if (ok && !rename(tmpp, path))
+                            fprintf(stderr, "[APP] shader_keys.bin: %lld bytes from the APK\n", (long long)n);
+                        else
+                            remove(tmpp);
+                    }
+                }
+                free(buf);
+            }
+            SDL_RWclose(in);
+        }
+    }
 
     SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
     SDL_SetHint(SDL_HINT_ANDROID_TRAP_BACK_BUTTON, "1");
