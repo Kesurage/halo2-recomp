@@ -2842,8 +2842,8 @@ static void pcache_save_tick(void)
 /* VKR_AUTO_SCALE (default on, 0 = off): a GPU that cannot draw the game's 30 fps frame in time (over 30 ms of
  * GPU work per frame, ~2 windows of 60 frames) renders the 3D a step smaller: 7/8, 3/4, 2/3 of the scale it
  * started at (the player's setting), never below 0.5. It steps back up once the larger size is predicted
- * (GPU time x area ratio) to fit in 26 ms for ~5 windows; a step down right after a step up holds the next
- * step up 6x longer. HUD and text are drawn at the output size either way. VKR_AUTO_SCALE_MS sets the budget. */
+ * (GPU time x area ratio) to fit in 26 ms for the busiest of 30 windows (~1 min) at the current size; a step down
+ * within 15 windows of a step up doubles that wait (up to 120 windows), so the size does not bounce in a match. HUD and text are drawn at the output size either way. VKR_AUTO_SCALE_MS sets the budget. */
 static int auto_scale_on(void)
 {
     static int on = -1;
@@ -2854,7 +2854,8 @@ static void auto_scale_frame(void)
 {
     static const float lv[] = { 1.0f, 0.875f, 0.75f, 0.6667f };
     static unsigned frames, since_up = 1000;
-    static int level, over, under, hold = 5;
+    static int level, over, under, hold = 30, nwin;
+    static double peak;
     static float top, mine;
     static double budget = -1;
     double avg;
@@ -2867,9 +2868,12 @@ static void auto_scale_frame(void)
     now = gpu_scale_value();
     if (!top || fabsf(now - mine) > 0.001f) {  /* first frame, or the player changed the scale */
         top = mine = now;
-        level = over = under = 0;
+        level = over = under = nwin = 0;
+        peak = 0;
     }
     since_up++;
+    nwin++;                             /* windows at this size, and the busiest of them */
+    if (avg > peak) peak = avg;
     {   /* VKR_AUTO_SCALE_LOG=1: every window */
         static int lg = -1;
         if (lg < 0) lg = getenv("VKR_AUTO_SCALE_LOG") && getenv("VKR_AUTO_SCALE_LOG")[0] == '1';
@@ -2877,19 +2881,26 @@ static void auto_scale_frame(void)
                         avg, budget, now, top, level, over, under);
     }
     if (avg > budget) { over++; under = 0; }
-    else if (level > 0 && avg * (lv[level - 1] / lv[level]) * (lv[level - 1] / lv[level]) < budget - 4.0) { under++; over = 0; }
-    else over = under = 0;
+    else over = 0;
+    /* up only when the busiest window of the last `hold` (~1 min) would fit at the larger size: quiet moments
+     * (respawn, a wall) alone do not count */
+    under = level > 0 && nwin >= hold && peak * (lv[level - 1] / lv[level]) * (lv[level - 1] / lv[level]) < budget - 4.0
+            ? hold : 0;
+    if (nwin >= hold && !under) { nwin = 0; peak = 0; }   /* that block did not fit: judge the next one afresh */
     if (over >= 2 && level < 3 && top * lv[level + 1] >= 0.5f) {
         level++;
-        if (since_up <= 3) hold = 30;   /* it went straight back up and over: wait longer before trying again */
-        over = under = 0;
+        /* it went back up and over again soon after: wait twice as long before the next step up (up to ~4 min) */
+        if (since_up <= 15 && hold < 120) hold *= 2;
+        over = under = nwin = 0;
+        peak = 0;
         mine = top * lv[level];
         VKR_LOG("auto scale: GPU %.1f ms/frame over %.0f ms -> %.3fx\n", avg, budget, mine);
         gpu_scale_set_value(mine);
     } else if (under >= hold && level > 0) {
         level--;
         since_up = 0;
-        over = under = 0;
+        over = under = nwin = 0;
+        peak = 0;
         mine = top * lv[level];
         VKR_LOG("auto scale: GPU %.1f ms/frame, room for more -> %.3fx\n", avg, mine);
         gpu_scale_set_value(mine);
