@@ -1381,7 +1381,7 @@ static int ps_only(void)
     return on;
 }
 
-/* VKR_WBUF_VS (default on with ps_only, i.e. Qualcomm and Mali; =0 off): a w-buffered draw takes the depth the vertex program already gives each corner (the w-buffer
+/* VKR_WBUF_VS=1 (off by default since 2026-12-12; test): a w-buffered draw takes the depth the vertex program already gives each corner (the w-buffer
  * value, interpolated across the triangle by the rasterizer) instead of the pixel shader writing the pixel's exact
  * w. A shader depth write turns off early depth rejection on tiled mobile GPUs, so every hidden pixel is shaded.
  * The clip range is the vertex program's clip distances either way. Mali-G57 (2026-12-11): the 2.3 s GPU stalls
@@ -1390,8 +1390,11 @@ static int wbuf_vs(void)
 {
     static int on = -1;
     if (on < 0) {
+        /* Off: the rasterizer blends the corners' w-buffer values straight across the screen, while w is not
+         * linear there, so a big triangle near the camera (the ground at the player's feet in campaign, onn
+         * 2026-12-12) came out too deep and was drawn over. No stalls on the onn without it now. */
         const char *e = getenv("VKR_WBUF_VS");
-        on = !(e && e[0] == '0');
+        on = e && e[0] == '1';
         if (on) fprintf(stderr, "[GPU-VK] w-buffer depth from the vertices (no shader depth write)\n");
     }
     return on;
@@ -1690,7 +1693,13 @@ static const RRaster *batch_rs(const Nv2aXBatch *b)
         const char *e = getenv("RECOMP_GPU_SHADOW_CULL");
         shadow_cull = !(e && e[0] == '0');
     }
-    if (!(b->cull || (shadow_cull && s_prep_vsh && rs->color_mask == 0 && rs->depth_write)) ||
+    /* Every vertex-program draw culls as the title asks (GitHub issue #26, Windows 7de4855). Drawn with both faces,
+     * the back of Cairo Station's window-wall panels painted the window grey and wrote depth there, so the sky drawn
+     * last never showed, and the floor grate's undersides filled its gaps. cull_off (toggle dir): both faces again. */
+    static unsigned cpoll;
+    static int coff;
+    int vsh_cull = s_prep_vsh && !toggle_off("cull_off", &cpoll, &coff);
+    if (!(b->cull || vsh_cull || (shadow_cull && s_prep_vsh && rs->color_mask == 0 && rs->depth_write)) ||
         !rs->cull_enable)
         return bias ? s_rs_bias : s_rs;
     if (rs->cull_face == 0x408u)

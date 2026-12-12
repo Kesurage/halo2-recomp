@@ -2900,6 +2900,37 @@ static int auto_scale_on(void)
     if (on < 0) { const char *e = getenv("VKR_AUTO_SCALE"); on = !(e && e[0] == '0'); }
     return on;
 }
+/* <install>/data/auto_scale.txt: the sizes the menu and the maps settled at, so the next start begins there instead
+ * of at full size and stepping down over the first ~10 s of each (choppy). Kept for the player's scale it was made at. */
+static int as_path(char *out, size_t n)
+{
+    const char *d = getenv("H2_DIR");
+    int w;
+    if (!d || !*d) return 0;
+    w = snprintf(out, n, "%s/data/auto_scale.txt", d);
+    return w > 0 && (size_t)w < n;
+}
+static int as_load(float top, int lvl[2])
+{
+    char p[1024];
+    float t;
+    int a, b, ok = 0;
+    FILE *f;
+    if (!as_path(p, sizeof p) || !(f = fopen(p, "r"))) return 0;
+    if (fscanf(f, "%f %d %d", &t, &a, &b) == 3 && fabsf(t - top) < 0.001f && a >= 0 && a <= 3 && b >= 0 && b <= 3) {
+        lvl[0] = a; lvl[1] = b; ok = 1;
+    }
+    fclose(f);
+    return ok;
+}
+static void as_save(float top, int menu, int map)
+{
+    char p[1024];
+    FILE *f;
+    if (!as_path(p, sizeof p) || !(f = fopen(p, "w"))) return;
+    fprintf(f, "%.4f %d %d\n", top, menu, map);
+    fclose(f);
+}
 /* h2_diag.c: 1 while a map other than the main menu is loaded (weak: tools without the game have none) */
 extern int h2_game_in_map(void) __attribute__((weak));
 static void auto_scale_frame(void)
@@ -2927,9 +2958,20 @@ static void auto_scale_frame(void)
     in_map = h2_game_in_map ? h2_game_in_map() != 0 : 0;
     if (!top || fabsf(now - mine) > 0.001f) {  /* first frame, or the player changed the scale: both start over */
         AsCtx fresh = { 1000, 0, 0, 0, 30, 0, 0 };
+        int first = !top, lvl[2];
         top = mine = now;
         cx[0] = cx[1] = fresh;
         cur = in_map;
+        if (first && as_load(top, lvl)) {   /* where the last run settled; each still steps up or down from there */
+            cx[0].level = lvl[0];
+            cx[1].level = lvl[1];
+            if (cx[cur].level) {
+                mine = top * lv[cx[cur].level];
+                gpu_scale_set_value(mine);
+            }
+            VKR_LOG("auto scale: last run's sizes, menu %.3fx map %.3fx\n", top * lv[lvl[0]], top * lv[lvl[1]]);
+            return;
+        }
     }
     if (in_map != cur) {                /* into a map or back to the menu: that one's own size */
         cur = in_map;
@@ -2970,6 +3012,7 @@ static void auto_scale_frame(void)
         mine = top * lv[c->level];
         VKR_LOG("auto scale: %s GPU %.1f ms/frame over %.0f ms -> %.3fx\n", cur ? "map" : "menu", avg, budget, mine);
         gpu_scale_set_value(mine);
+        as_save(top, cx[0].level, cx[1].level);
     } else if (c->under >= c->hold && c->level > 0) {
         c->level--;
         c->since_up = 0;
@@ -2978,6 +3021,7 @@ static void auto_scale_frame(void)
         mine = top * lv[c->level];
         VKR_LOG("auto scale: %s GPU %.1f ms/frame, room for more -> %.3fx\n", cur ? "map" : "menu", avg, mine);
         gpu_scale_set_value(mine);
+        as_save(top, cx[0].level, cx[1].level);
     }
 }
 
