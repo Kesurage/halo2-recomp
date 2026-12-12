@@ -595,10 +595,10 @@ static void stats_flip(void)
             extern unsigned rla_stat(int);
             fprintf(stderr, "[GPU-D3D11] relayout readbacks %u, failed %u, write-order wins %u;"
                             " delayed readbacks %u done %u dropped %u; msaa-resolve samples %u;"
-                            " queued relayouts %u landed %u dropped %u early %u sync %u covered %u\n",
+                            " queued relayouts %u landed %u dropped %u early %u sync %u covered %u deferred %u behind %u\n",
                     s_relayout_rb_n(), s_relayout_rb_fail_n(), s_order_wins,
                     arb_stat(0), arb_stat(1), arb_stat(2), s_st.msaa_resolve_samples,
-                    rla_stat(0), rla_stat(1), rla_stat(2), rla_stat(3), rla_stat(4), rla_stat(5));
+                    rla_stat(0), rla_stat(1), rla_stat(2), rla_stat(3), rla_stat(4), rla_stat(5), rla_stat(7), rla_stat(8));
         }
         fprintf(stderr, "[GPU-D3D11] %u flips: %u draws (%u extended, %u vertex programs"
                         " [%u raw], %u back to the CPU), %u triangles, %u uploads,"

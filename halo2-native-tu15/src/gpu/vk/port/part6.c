@@ -208,11 +208,15 @@ static void gpu_work_begin(void)
 {
     if (s_flush_draws < 0) {
         const char *e = getenv("RECOMP_GPU_FLUSH_DRAWS");
-        s_flush_draws = e && *e ? atoi(e) : 128;
+        uint32_t v = vkr.props.vendorID;
+        /* Tile-based GPUs (ARM Mali, Qualcomm Adreno, Imagination PowerVR, Apple): off by default. */
+        int tiled = v == 0x13B5 || v == 0x5143 || v == 0x1010 || v == 0x106B;
+        s_flush_draws = e && *e ? atoi(e) : tiled ? 0 : 128;
     }
     /* Every N draws the batch goes to the GPU so it starts early (D3D11 Flush). In Vulkan this
-     * also ends the render pass in progress (a tile store and reload on tiled GPUs):
-     * RECOMP_GPU_FLUSH_DRAWS=0 turns it off. */
+     * also ends the render pass in progress: on a tile-based GPU each one stores the whole target to
+     * memory and loads it back, ~6 a frame in a match (the onn's Mali, 2026-12-11), so it is off there.
+     * RECOMP_GPU_FLUSH_DRAWS=n sets it (0 = off). */
     if (s_flush_draws > 0 && ++s_flush_count >= (unsigned)s_flush_draws) {
         s_flush_count = 0;
         if (!rpz_ab_off(32) && vkr_recorded())
@@ -1756,8 +1760,10 @@ static int d3d_flip_readback(uint32_t color_va)
     /* queued relayout bytes: the GPU is past them by now (on the PC). On Android the GPU often is not, and
      * waiting here held the CPU to the GPU every frame; with flip_lazy they are taken once the copy is done,
      * or when something needs them (rla_touch, the next relayout). */
-    if (!flip_lazy() || !s_rla.pending || !s_rla.st || vkr_done(s_rla.st->serial))
+    if (!flip_lazy())
         rla_complete();
+    else
+        rla_poll();
     if (tracked && !ok) {
         fprintf(stderr, "[GPU-VK] cannot make tracked color surface %08X guest-visible;"
                         " stopping before presentation, dumps or frame statistics\n", color_va);

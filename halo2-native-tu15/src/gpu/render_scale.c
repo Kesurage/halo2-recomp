@@ -771,3 +771,23 @@ int gpu_scale_set_integer(int scale)
     fprintf(stderr, "[GPU-SCALE] live scale set to %dx (epoch %u)\n", scale, s_epoch);
     return 1;
 }
+
+/* Live fractional scale, 0.5 to 10 (the automatic resolution step on a GPU that cannot keep up,
+ * vk_core.c): as gpu_scale_set_integer, surfaces rebuild at the next epoch. Not in native mode. */
+int gpu_scale_set_value(float scale)
+{
+    if (!s_configured || s_native || s_fixed_output || !isfinite(scale) || scale < 0.5f || scale > 10.0f)
+        return 0;
+    if (fabsf(scale - s_scale) < 0.001f)
+        return 1;
+    if (s_epoch == (unsigned)-1)
+        return 0;
+    s_output_width = 0;
+    s_output_height = 0;
+    s_requested = fabsf(scale - 1.0f) > 0.001f;
+    s_scale = scale;
+    s_epoch++;
+    ++s_revision;
+    fprintf(stderr, "[GPU-SCALE] live scale set to %.3fx (epoch %u)\n", scale, s_epoch);
+    return 1;
+}

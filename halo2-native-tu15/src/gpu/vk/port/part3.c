@@ -716,7 +716,13 @@ static int sync_guest_surface(Surf *s, int force)
 
     if (!force && s->guest_check_gen == s_gen)
         return 1;
+    /* A surface the GPU has drawn keeps the GPU's picture whether or not guest memory changed (below):
+     * the answer only counts conflicts, so a pending relayout readback overlapping it need not land
+     * first (rla_defer_for). Halo 2's 160x120 layout of 82B1B000 runs 11 KB into 82B2B000's 128x128
+     * target, which waited for the whole GPU queue at its first draw of every frame. */
+    s_rla_dirty_check = s->gpu_dirty;
     changed = guest_surface_changed(s);
+    s_rla_dirty_check = 0;
     if (changed < 0)
         return 0;
     s->guest_check_gen = s_gen;

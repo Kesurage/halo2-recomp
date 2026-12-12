@@ -8,6 +8,8 @@
 
 #include "vk_core.h"
 #include "vk_bc.h"
+#include "../render_scale.h"
+#include <math.h>
 
 /* Mali (the Android tablet, 2026-12-10): drawing into a small render target that has been drawn into before stalls
  * the GPU about half the time (2.3 s, the driver's watchdog; the radar's 77x64 target in a match). Not the shaders,
@@ -66,7 +68,7 @@ static struct {
     int recorded;
     Garbage *garbage;
     pthread_mutex_t lock;
-    PFN_vkCmdPushDescriptorSetKHR push_desc;
+    PFN_vkCmdPushDescriptorSetKHR push_desc;   /* NULL: no VK_KHR_push_descriptor, sets from dpool[] instead */
     PFN_vkCmdBeginRenderingKHR begin_rendering;
     PFN_vkCmdEndRenderingKHR end_rendering;
     VkPipelineCache pcache;
@@ -79,20 +81,78 @@ static struct {
     uint64_t next_id;
 } g;
 
+/* Without push descriptors (Mali-G57 MC2 driver 08001000, the onn G99 tablet, 2026-12-11): each draw takes a
+ * set from its batch slot's pools, written and bound like a push; a slot's pools are reset when the slot is
+ * begun again (its batch is done then). VKR_NO_PUSH_DESC=1 forces it (testing). */
+#define DPOOL_MAX 64
+static VkDescriptorPool s_dpool[RING][DPOOL_MAX];
+static int s_dpool_n[RING], s_dpool_cur[RING];
+static int s_no_push = -1;
+
+static VkDescriptorPool dpool_new(void)
+{
+    VkDescriptorPoolSize ps[] = {
+        { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1024 * 8 }, { VK_DESCRIPTOR_TYPE_SAMPLER, 1024 * 16 },
+        { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1024 * 16 }, { VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 1024 * 8 },
+        { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1024 * 8 }, { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1024 * 4 },
+        { VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, 1024 * 2 },
+    };
+    VkDescriptorPoolCreateInfo ci = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
+    VkDescriptorPool p = VK_NULL_HANDLE;
+    ci.maxSets = 1024;
+    ci.poolSizeCount = sizeof ps / sizeof ps[0];
+    ci.pPoolSizes = ps;
+    if (vkCreateDescriptorPool(vkr.dev, &ci, NULL, &p) != VK_SUCCESS) return VK_NULL_HANDLE;
+    return p;
+}
+
+/* a set of layout dsl for this batch, or VK_NULL_HANDLE */
+static VkDescriptorSet dpool_alloc(VkDescriptorSetLayout dsl)
+{
+    int sl = g.slot;
+    VkDescriptorSetAllocateInfo ai = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+    VkDescriptorSet set = VK_NULL_HANDLE;
+    ai.descriptorSetCount = 1;
+    ai.pSetLayouts = &dsl;
+    for (;;) {
+        if (s_dpool_cur[sl] >= s_dpool_n[sl]) {
+            static int said;
+            if (s_dpool_n[sl] >= DPOOL_MAX || !(s_dpool[sl][s_dpool_n[sl]] = dpool_new())) {
+                if (!said++) VKR_LOG("descriptor pools exhausted: draws skipped\n");
+                return VK_NULL_HANDLE;
+            }
+            s_dpool_n[sl]++;
+        }
+        ai.descriptorPool = s_dpool[sl][s_dpool_cur[sl]];
+        if (vkAllocateDescriptorSets(vkr.dev, &ai, &set) == VK_SUCCESS) return set;
+        s_dpool_cur[sl]++;      /* full (or fragmented): the next pool */
+    }
+}
+
+static void dpool_reset_slot(int sl)
+{
+    int i;
+    for (i = 0; i < s_dpool_n[sl] && i <= s_dpool_cur[sl]; i++) vkResetDescriptorPool(vkr.dev, s_dpool[sl][i], 0);
+    s_dpool_cur[sl] = 0;
+}
+
 static struct {
     uint64_t passes, draws, submits, waits, pipes, barriers, uploads, upload_bytes, readbacks, feedback;
     double wait_ms, gpu_ms;
 } st;
 
-/* VKR_STATS=1: each batch's GPU time from two timestamps (read back when its slot is reused) */
+/* VKR_STATS=1: each batch's GPU time from two timestamps (read back when its slot is reused). Also timed
+ * while the automatic resolution step runs (s_auto_gpu, auto_scale_frame). */
 static int s_stats = -1;
+static double s_auto_gpu;
+static int auto_scale_on(void);
 static VkQueryPool s_tpool;
 static int s_tpending[RING];
 
 static void gpu_time_begin(void)
 {
     VkCommandBuffer c = g.cmd[g.slot];
-    if (s_stats < 0) s_stats = getenv("VKR_STATS") && !strcmp(getenv("VKR_STATS"), "1");
+    if (s_stats < 0) s_stats = (getenv("VKR_STATS") && !strcmp(getenv("VKR_STATS"), "1")) || auto_scale_on();
     if (!s_stats || !vkr.dev) return;
     if (!s_tpool) {
         VkQueryPoolCreateInfo ci = { VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO };
@@ -104,8 +164,11 @@ static void gpu_time_begin(void)
     if (s_tpending[g.slot]) {   /* this slot's last batch is done (begin_cmd runs after its fence) */
         uint64_t t[2];
         if (vkGetQueryPoolResults(vkr.dev, s_tpool, 2 * g.slot, 2, sizeof t, t, 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS
-            && t[1] > t[0])
-            st.gpu_ms += (double)(t[1] - t[0]) * vkr.props.limits.timestampPeriod / 1e6;
+            && t[1] > t[0]) {
+            double ms = (double)(t[1] - t[0]) * vkr.props.limits.timestampPeriod / 1e6;
+            st.gpu_ms += ms;
+            s_auto_gpu += ms;
+        }
         s_tpending[g.slot] = 0;
     }
     vkCmdResetQueryPool(c, s_tpool, 2 * g.slot, 2);
@@ -117,6 +180,117 @@ static void gpu_time_end(void)
     if (!s_stats || !s_tpool) return;
     vkCmdWriteTimestamp(g.cmd[g.slot], VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s_tpool, 2 * g.slot + 1);
     s_tpending[g.slot] = 1;
+}
+
+/* VKR_PASS_TIME=1 (debug): GPU time of each render pass from timestamps around it, summed by the pass's shape
+ * (size, formats, attachments) and printed every 10 s as [PASSTIME]: which passes hold the GPU's frame time.
+ * The time between passes (copies, blits, clears outside a pass) is the "between" line. */
+#define PT_MAX 256      /* passes timed per batch */
+typedef struct { uint32_t w, h, cfmt, dfmt, nc, draws; } PtRec;
+typedef struct { PtRec k; double ms; uint64_t n, draws; } PtSum;
+static int s_pt = -1;
+static VkQueryPool s_ppool;
+static PtRec s_prec[RING][PT_MAX];
+static uint32_t s_pn[RING];
+static int s_pcur = -1;
+static uint64_t s_pdraw0;
+static PtSum s_psum[48];
+static int s_npsum;
+static double s_pbetween, s_ptotal, s_pt_t0;
+static uint64_t s_pbatches;
+static double now_ms(void);
+static void pass_time_report(void)
+{
+    int i, j;
+    double t = now_ms();
+    if (!s_pt_t0) { s_pt_t0 = t; return; }
+    if (t - s_pt_t0 < 10000) return;
+    for (i = 1; i < s_npsum; i++)
+        for (j = i; j > 0 && s_psum[j].ms > s_psum[j - 1].ms; j--) { PtSum x = s_psum[j]; s_psum[j] = s_psum[j - 1]; s_psum[j - 1] = x; }
+    fprintf(stderr, "[PASSTIME] %.1f s: GPU %.0f ms in %llu batches, passes %.0f ms, between passes %.0f ms\n",
+            (t - s_pt_t0) / 1000, s_ptotal, (unsigned long long)s_pbatches, s_ptotal - s_pbetween, s_pbetween);
+    for (i = 0; i < s_npsum && i < 14; i++)
+        fprintf(stderr, "[PASSTIME]   %5.1f%% %7.0f ms  %6llu passes %7llu draws  %ux%u colour %u fmt %u depth %u\n",
+                s_ptotal > 0 ? 100 * s_psum[i].ms / s_ptotal : 0, s_psum[i].ms, (unsigned long long)s_psum[i].n,
+                (unsigned long long)s_psum[i].draws, s_psum[i].k.w, s_psum[i].k.h, s_psum[i].k.nc, s_psum[i].k.cfmt,
+                s_psum[i].k.dfmt);
+    s_npsum = 0; s_pbetween = s_ptotal = 0; s_pbatches = 0; s_pt_t0 = t;
+}
+static void pass_time_collect(void)
+{
+    VkCommandBuffer c = g.cmd[g.slot];
+    uint32_t n = s_pn[g.slot], i;
+    if (s_pt < 0) s_pt = getenv("VKR_PASS_TIME") && getenv("VKR_PASS_TIME")[0] == '1';
+    if (!s_pt || !vkr.dev) return;
+    if (!s_ppool) {
+        VkQueryPoolCreateInfo ci = { VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO };
+        ci.queryType = VK_QUERY_TYPE_TIMESTAMP;
+        ci.queryCount = 2 * PT_MAX * RING + 2 * RING;
+        if (vkCreateQueryPool(vkr.dev, &ci, NULL, &s_ppool) != VK_SUCCESS) { s_pt = 0; return; }
+        vkResetQueryPool(vkr.dev, s_ppool, 0, ci.queryCount);
+    }
+    if (n) {    /* this slot's last batch is done: its passes' times */
+        static uint64_t t[2 * PT_MAX + 2];
+        uint32_t base = g.slot * (2 * PT_MAX + 2);
+        double per = vkr.props.limits.timestampPeriod / 1e6, inpass = 0, whole = 0;
+        if (vkGetQueryPoolResults(vkr.dev, s_ppool, base, 2 * n + 2, sizeof t, t, 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+            for (i = 0; i < n; i++) {
+                double ms = t[2 + 2 * i + 1] > t[2 + 2 * i] ? (t[2 + 2 * i + 1] - t[2 + 2 * i]) * per : 0;
+                PtRec *r = &s_prec[g.slot][i];
+                int k;
+                inpass += ms;
+                for (k = 0; k < s_npsum; k++)
+                    if (s_psum[k].k.w == r->w && s_psum[k].k.h == r->h && s_psum[k].k.cfmt == r->cfmt &&
+                        s_psum[k].k.dfmt == r->dfmt && s_psum[k].k.nc == r->nc) break;
+                if (k == s_npsum) {
+                    if (s_npsum == 48) continue;
+                    memset(&s_psum[k], 0, sizeof s_psum[k]);
+                    s_psum[k].k = *r;
+                    s_npsum++;
+                }
+                s_psum[k].ms += ms; s_psum[k].n++; s_psum[k].draws += r->draws;
+            }
+            if (t[1] > t[0]) whole = (t[1] - t[0]) * per;
+            s_ptotal += whole;
+            s_pbetween += whole > inpass ? whole - inpass : 0;
+            s_pbatches++;
+        }
+    }
+    s_pn[g.slot] = 0;
+    s_pcur = -1;
+    vkCmdResetQueryPool(c, s_ppool, g.slot * (2 * PT_MAX + 2), 2 * PT_MAX + 2);
+    vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, s_ppool, g.slot * (2 * PT_MAX + 2));
+    s_pn[g.slot] = 0;
+    pass_time_report();
+}
+static void pass_time_mark(int end, uint32_t w, uint32_t h, uint32_t nc, uint32_t cfmt, uint32_t dfmt)
+{
+    uint32_t base = g.slot * (2 * PT_MAX + 2);
+    if (s_pt <= 0 || !s_ppool) return;
+    if (!end) {
+        uint32_t n = s_pn[g.slot];
+        PtRec *r;
+        if (n >= PT_MAX) { s_pcur = -1; return; }
+        r = &s_prec[g.slot][n];
+        r->w = w; r->h = h; r->nc = nc; r->cfmt = cfmt; r->dfmt = dfmt;
+        r->draws = 0;
+        s_pdraw0 = st.draws;
+        vkCmdWriteTimestamp(g.cmd[g.slot], VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, s_ppool, base + 2 + 2 * n);
+        s_pcur = (int)n;
+    } else if (s_pcur >= 0) {
+        s_prec[g.slot][s_pcur].draws = (uint32_t)(st.draws - s_pdraw0);
+        vkCmdWriteTimestamp(g.cmd[g.slot], VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s_ppool, base + 2 + 2 * s_pcur + 1);
+        s_pn[g.slot] = s_pcur + 1;
+        s_pcur = -1;
+    }
+}
+static void pass_time_batch_end(void)
+{
+    if (s_pt <= 0 || !s_ppool) return;
+    if (!s_pn[g.slot]) {    /* no pass: nothing to read back (the start stamp stays unread) */
+        return;
+    }
+    vkCmdWriteTimestamp(g.cmd[g.slot], VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s_ppool, g.slot * (2 * PT_MAX + 2) + 1);
 }
 
 static double now_ms(void)
@@ -165,9 +339,11 @@ static void begin_cmd(void)
     VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     vkResetCommandBuffer(g.cmd[g.slot], 0);
+    if (s_no_push > 0) dpool_reset_slot(g.slot);
     vkBeginCommandBuffer(g.cmd[g.slot], &bi);
     g.recorded = 0;
     gpu_time_begin();
+    pass_time_collect();
 }
 
 static void update_completed(void)
@@ -185,11 +361,12 @@ static void update_completed(void)
  * in libmain.so); every 2000 waits the top stacks are logged. Resolve with llvm-addr2line -f -e libmain.so. */
 #include <unwind.h>
 #include <dlfcn.h>
-typedef struct { uintptr_t pc[6]; int n; } WtStack;
+typedef struct { uintptr_t pc[8]; int n; } WtStack;
+static int s_wt_skip = -1;  /* VKR_WAIT_TRACE_SKIP=n: n more frames skipped (deeper callers); default 0 */
 static _Unwind_Reason_Code wt_cb(struct _Unwind_Context *c, void *arg)
 {
     WtStack *s = (WtStack *)arg;
-    if (s->n >= 6) return _URC_END_OF_STACK;
+    if (s->n >= 8) return _URC_END_OF_STACK;
     s->pc[s->n++] = (uintptr_t)_Unwind_GetIP(c);
     return _URC_NO_REASON;
 }
@@ -224,6 +401,8 @@ static void stack_trace(const char *what, WtEntry *tab, unsigned *total, unsigne
     }
     s.n = 0;
     _Unwind_Backtrace(wt_cb, &s);
+    if (s_wt_skip < 0) { const char *e = getenv("VKR_WAIT_TRACE_SKIP"); s_wt_skip = e ? atoi(e) : 0; if (s_wt_skip < 0 || s_wt_skip > 4) s_wt_skip = 0; }
+    if (s_wt_skip && s.n > s_wt_skip) { memmove(s.pc, s.pc + s_wt_skip, (size_t)(s.n - s_wt_skip) * sizeof s.pc[0]); s.n -= s_wt_skip; }
     for (i = 0; i < 64; i++) {
         int same = tab[i].n != 0;
         for (j = 0; j < 4 && same; j++) same = tab[i].pc[j] == (j + 2 < s.n ? s.pc[j + 2] : 0);
@@ -262,6 +441,7 @@ void vkr_submit_ex(VkSemaphore wait, VkPipelineStageFlags stage, VkSemaphore sig
     vkr_end_pass();
     query_batch_end();
     gpu_time_end();
+    pass_time_batch_end();
     vkEndCommandBuffer(g.cmd[g.slot]);
     si.commandBufferCount = 1;
     si.pCommandBuffers = &g.cmd[g.slot];
@@ -407,6 +587,7 @@ void vkr_end_pass(void)
     query_suspend();
     if (s_rp) vkCmdEndRenderPass(g.cmd[g.slot]);
     else g.end_rendering(g.cmd[g.slot]);
+    pass_time_mark(1, 0, 0, 0, 0, 0);
     pass.active = 0;
     if (s_fresh == 1 && s_fresh_img && s_fresh_dst) {     /* the pass's pixels into the real target */
         VkrImage *tmp = s_fresh_img, *dst = s_fresh_dst;
@@ -677,9 +858,14 @@ static int begin_pass(void)
         bi.renderArea.extent.height = h;
         bi.clearValueCount = nv;
         bi.pClearValues = cv;
+        pass_time_mark(0, w, h, pass.ncolor, pass.ncolor && pass.color[0] ? (uint32_t)pass.color[0]->format : 0,
+                       pass.depth ? (uint32_t)pass.depth->format : 0);
         vkCmdBeginRenderPass(vkr_cmd(), &bi, VK_SUBPASS_CONTENTS_INLINE);
-    } else
+    } else {
+        pass_time_mark(0, w, h, pass.ncolor, pass.ncolor && pass.color[0] ? (uint32_t)pass.color[0]->format : 0,
+                       pass.depth ? (uint32_t)pass.depth->format : 0);
         g.begin_rendering(vkr_cmd(), &ri);
+    }
     pass.active = 1;
     pass.w = w;
     pass.h = h;
@@ -1631,7 +1817,7 @@ static Layout *get_layout(VkrShader *const sh[3], VkShaderStageFlags stages)
         b[i].descriptorCount = l->bind[i].count;
         b[i].stageFlags = stages;
     }
-    dci.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
+    dci.flags = s_no_push > 0 ? 0 : VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
     dci.bindingCount = l->nbind;
     dci.pBindings = b;
     if (vkCreateDescriptorSetLayout(vkr.dev, &dci, NULL, &l->dsl) != VK_SUCCESS) { free(l); return NULL; }
@@ -1855,7 +2041,16 @@ static void push_descriptors(VkPipelineBindPoint point, Layout *l, const VkrDraw
         }
         n++;
     }
-    if (n) g.push_desc(vkr_cmd(), point, l->layout, 0, n, w);
+    if (!n) return;
+    if (s_no_push > 0) {
+        VkDescriptorSet set = dpool_alloc(l->dsl);
+        if (!set) return;
+        for (i = 0; i < n; i++) w[i].dstSet = set;
+        vkUpdateDescriptorSets(vkr.dev, n, w, 0, NULL);
+        vkCmdBindDescriptorSets(vkr_cmd(), point, l->layout, 0, 1, &set, 0, NULL);
+        return;
+    }
+    g.push_desc(vkr_cmd(), point, l->layout, 0, n, w);
 }
 
 /* VKR_HANG_TEST=1 (bisecting the Mali hang): 6-index draws into a target 32..128 px square take turns,
@@ -2459,14 +2654,17 @@ int vkr_init(void)
         static VkExtensionProperties have_ext[512];
         uint32_t ne = 512, j;
         int core13 = vkr.props.apiVersion >= VK_API_VERSION_1_3 && app.apiVersion >= VK_API_VERSION_1_3;
-        int has_dyn = core13, has_hqr_ext = 0;
+        int has_dyn = core13, has_hqr_ext = 0, has_push = 0;
         vkEnumerateDeviceExtensionProperties(vkr.phys, NULL, &ne, have_ext);
         for (j = 0; j < ne; j++) {
             if (!strcmp(have_ext[j].extensionName, VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME)) has_dyn = 1;
             if (!strcmp(have_ext[j].extensionName, VK_EXT_HOST_QUERY_RESET_EXTENSION_NAME)) has_hqr_ext = 1;
+            if (!strcmp(have_ext[j].extensionName, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME)) has_push = 1;
         }
+        s_no_push = !has_push || (getenv("VKR_NO_PUSH_DESC") && getenv("VKR_NO_PUSH_DESC")[0] == '1');
+        if (s_no_push) VKR_LOG("no push descriptors%s: descriptor sets from pools\n", has_push ? " (VKR_NO_PUSH_DESC=1)" : "");
         s_rp = !has_dyn || (getenv("VKR_RENDERPASS") && getenv("VKR_RENDERPASS")[0] == '1');
-        exts[next++] = VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME;
+        if (!s_no_push) exts[next++] = VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME;
         if (s_want_window) exts[next++] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
         vkr.has_window = s_want_window;
         if (!s_rp && !core13) {
@@ -2523,7 +2721,8 @@ int vkr_init(void)
     }
     s_reset_qpool = (PFN_vkResetQueryPool)vkGetDeviceProcAddr(vkr.dev, "vkResetQueryPool");
     if (!s_reset_qpool) s_reset_qpool = (PFN_vkResetQueryPool)vkGetDeviceProcAddr(vkr.dev, "vkResetQueryPoolEXT");
-    if (!g.push_desc || (!g.begin_rendering && !s_rp)) {
+    if (s_no_push) g.push_desc = NULL;
+    if ((!g.push_desc && !s_no_push) || (!g.begin_rendering && !s_rp)) {
         VKR_LOG("the device lacks push descriptors or dynamic rendering\n");
         vkDestroyDevice(vkr.dev, NULL);
         vkr.dev = VK_NULL_HANDLE;
@@ -2640,12 +2839,70 @@ static void pcache_save_tick(void)
     free(data);
 }
 
+/* VKR_AUTO_SCALE (default on, 0 = off): a GPU that cannot draw the game's 30 fps frame in time (over 30 ms of
+ * GPU work per frame, ~2 windows of 60 frames) renders the 3D a step smaller: 7/8, 3/4, 2/3 of the scale it
+ * started at (the player's setting), never below 0.5. It steps back up once the larger size is predicted
+ * (GPU time x area ratio) to fit in 26 ms for ~5 windows; a step down right after a step up holds the next
+ * step up 6x longer. HUD and text are drawn at the output size either way. VKR_AUTO_SCALE_MS sets the budget. */
+static int auto_scale_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("VKR_AUTO_SCALE"); on = !(e && e[0] == '0'); }
+    return on;
+}
+static void auto_scale_frame(void)
+{
+    static const float lv[] = { 1.0f, 0.875f, 0.75f, 0.6667f };
+    static unsigned frames, since_up = 1000;
+    static int level, over, under, hold = 5;
+    static float top, mine;
+    static double budget = -1;
+    double avg;
+    float now;
+    if (!auto_scale_on() || ++frames < 60) return;
+    avg = s_auto_gpu / frames;
+    frames = 0;
+    s_auto_gpu = 0;
+    if (budget < 0) budget = getenv("VKR_AUTO_SCALE_MS") ? atof(getenv("VKR_AUTO_SCALE_MS")) : 30.0;
+    now = gpu_scale_value();
+    if (!top || fabsf(now - mine) > 0.001f) {  /* first frame, or the player changed the scale */
+        top = mine = now;
+        level = over = under = 0;
+    }
+    since_up++;
+    {   /* VKR_AUTO_SCALE_LOG=1: every window */
+        static int lg = -1;
+        if (lg < 0) lg = getenv("VKR_AUTO_SCALE_LOG") && getenv("VKR_AUTO_SCALE_LOG")[0] == '1';
+        if (lg) VKR_LOG("auto scale window: GPU %.1f budget %.1f scale %.3f top %.3f level %d over %d under %d\n",
+                        avg, budget, now, top, level, over, under);
+    }
+    if (avg > budget) { over++; under = 0; }
+    else if (level > 0 && avg * (lv[level - 1] / lv[level]) * (lv[level - 1] / lv[level]) < budget - 4.0) { under++; over = 0; }
+    else over = under = 0;
+    if (over >= 2 && level < 3 && top * lv[level + 1] >= 0.5f) {
+        level++;
+        if (since_up <= 3) hold = 30;   /* it went straight back up and over: wait longer before trying again */
+        over = under = 0;
+        mine = top * lv[level];
+        VKR_LOG("auto scale: GPU %.1f ms/frame over %.0f ms -> %.3fx\n", avg, budget, mine);
+        gpu_scale_set_value(mine);
+    } else if (under >= hold && level > 0) {
+        level--;
+        since_up = 0;
+        over = under = 0;
+        mine = top * lv[level];
+        VKR_LOG("auto scale: GPU %.1f ms/frame, room for more -> %.3fx\n", avg, mine);
+        gpu_scale_set_value(mine);
+    }
+}
+
 void vkr_stats_frame(void)
 {
     static int on = -1;
     static unsigned frames;
     static double t0;
     pcache_save_tick();
+    auto_scale_frame();
     if (on < 0) { on = getenv("VKR_STATS") && !strcmp(getenv("VKR_STATS"), "1"); t0 = now_ms(); }
     if (!on || ++frames < 120) return;
     {

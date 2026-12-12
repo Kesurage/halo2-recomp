@@ -97,10 +97,19 @@ static float clampf(float v, float mn, float mx)
     return v;
 }
 
+/* the same powf values, worked out once: 8 a voice every 1.5 kHz frame were
+ * a share of the APU thread on phones (2026-12-11) */
 static float attenuate(uint16_t vol)
 {
+    static float tab[0x1000];
+    static int ready;
     vol &= 0xFFF;
-    return (vol == 0xFFF) ? 0.0f : powf(10.0f, vol / (64.0f * -20.0f));
+    if (!ready) {
+        for (int i = 0; i < 0x1000; i++)
+            tab[i] = (i == 0xFFF) ? 0.0f : powf(10.0f, i / (64.0f * -20.0f));
+        ready = 1;
+    }
+    return tab[vol];
 }
 
 /* ============================================================

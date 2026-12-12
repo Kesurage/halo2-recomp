@@ -16,6 +16,16 @@
 #include <sys/stat.h>
 #include <SDL.h>
 #include <SDL_syswm.h>
+#include <stdint.h>
+
+/* Hooks the generated code (H2_RECOMP_DIR, the main work tree's gen/) may call before this tree's sources define
+ * them: 0 is "as the original code". Weak, so a real definition wins. */
+__attribute__((weak)) int h2_coop_fx_linger(uint32_t handle) { (void)handle; return 0; }
+__attribute__((weak)) int h2_widget_guard(uint32_t object, uint32_t next, uint32_t walked)
+{
+    (void)object; (void)next; (void)walked;
+    return 0;
+}
 
 int h2_game_main(int argc, char **argv);
 extern float g_h2_wide_fov;                     /* the 3D camera's widening (gen patch 7; settings.c on the PC) */

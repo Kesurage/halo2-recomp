@@ -21,11 +21,24 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 /* Reading this needs no lock. Each entry is written only by the window's
  * thread and read only by the game's poll, one byte at a time, and a press
  * seen a poll late is indistinguishable from one made a poll later. */
 static volatile unsigned char s_key_down[256];
+/* A tap: a key down and up again within a frame or two (adb's `input keyevent`, a quick tap on an on-screen
+ * keyboard) stays down for KEY_TAP_MS after the press, as long as a quick finger on a pad, so the title's
+ * menus see it. 0 = no press pending. */
+#define KEY_TAP_MS 100
+static volatile uint64_t s_key_tap[256];
+
+static uint64_t key_now_ms(void)
+{
+    struct timespec ts;
+    timespec_get(&ts, TIME_UTC);
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+}
 static volatile int s_mouse_keys;       /* xbox_InputSetMouseKeys */
 
 void xbox_InputSetMouseKeys(int on) { s_mouse_keys = on != 0; }
@@ -39,13 +52,17 @@ static int is_mouse_vk(int vk)
 
 void xbox_InputKeySet(int vk, int down)
 {
-    if ((unsigned)vk < 256)
+    if ((unsigned)vk < 256) {
         s_key_down[vk] = down ? 1 : 0;
+        if (down)
+            s_key_tap[vk] = key_now_ms();
+    }
 }
 
 void xbox_InputKeysClear(void)
 {
     memset((void *)s_key_down, 0, sizeof s_key_down);
+    memset((void *)s_key_tap, 0, sizeof s_key_tap);
 }
 
 int xbox_InputWin32SideVk(int vk, uint32_t lparam)
@@ -259,8 +276,14 @@ void xbox_InputKeyboardState(XBOX_INPUT_STATE *out)
     uint8_t down[INPUT_KEY_COUNT];
 
     /* One snapshot of the table, so a poll sees one set of keys. */
-    for (int vk = 0; vk < INPUT_KEY_COUNT; vk++)
-        down[vk] = (s_mouse_keys || !is_mouse_vk(vk)) ? s_key_down[vk] : 0;
+    uint64_t now = key_now_ms();
+    for (int vk = 0; vk < INPUT_KEY_COUNT; vk++) {
+        uint64_t t = s_key_tap[vk];
+        int on = s_key_down[vk] || (t && now - t < KEY_TAP_MS);
+        if (t && now - t >= KEY_TAP_MS)
+            s_key_tap[vk] = 0;
+        down[vk] = (s_mouse_keys || !is_mouse_vk(vk)) ? on : 0;
+    }
     xbox_InputKeyboardBindings(&b);
 
     memset(out, 0, sizeof *out);

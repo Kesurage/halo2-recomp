@@ -1072,7 +1072,30 @@ static int snapshot_guest_surface(Surf *s)
     return 1;
 }
 
+static int rla_defer_for(const Surf *s);   /* async relayout, below */
+static int s_rla_dirty_check;              /* sync_guest_surface on a GPU-drawn surface: the answer cannot change the draw */
+static int guest_surface_changed_impl(const Surf *s);
+
+/* Did guest memory change under the surface? A pending relayout readback overlapping it lands first
+ * (rla_touch), which waits for the GPU to finish everything queued before the copy: on a slow GPU most
+ * of a frame, every frame (Halo 2 relayouts one buffer twice a frame). The relayout's successor -- that
+ * buffer in its new layout -- is compared as it is instead: its shadow and guest memory both still hold
+ * the bytes from before the readback, and the landing updates both together (rla_successor_shadow), so
+ * the answer is the one the landed bytes would give. RECOMP_GPU_RLA_DEFER=0 restores the wait. */
+static const Surf *s_rla_checking;     /* debug: the surface guest_surface_changed is checking */
 static int guest_surface_changed(const Surf *s)
+{
+    int r, hold = s_rla_hold;
+    s_rla_checking = s;
+    if (!hold && rla_defer_for(s))
+        s_rla_hold = 1;
+    r = guest_surface_changed_impl(s);
+    s_rla_hold = hold;
+    s_rla_checking = NULL;
+    return r;
+}
+
+static int guest_surface_changed_impl(const Surf *s)
 {
     size_t row = surf_guest_row(s);
     uint32_t y;
@@ -1370,18 +1393,26 @@ static void relayout_fail(Surf *s, int why)
     }
 }
 
-/* Readback buffers for relayout readbacks, by guest size. Both users complete the
- * pending relayout (rla_complete) before asking for one, so none is in use when it
- * is reused or replaced; a replaced buffer is freed once the GPU is done with it. */
+/* Readback buffers for relayout readbacks, by guest size. A buffer a queued readback
+ * still holds (pending or in the backlog) is never handed out again; a replaced buffer
+ * is freed once the GPU is done with it. */
+static int rla_buffer_busy(const VkrReadback *rb);
+static void rla_complete(void);
 static VkrReadback *relayout_staging(uint32_t w, uint32_t h, uint32_t bpp)
 {
-    static struct { uint32_t w, h, bpp; VkrReadback rb; } cache[4];
+    /* 12: the backlog keeps up to RLA_BACKLOG_MAX + 1 in use (rla_buffer_busy), two sizes in turn. */
+    static struct { uint32_t w, h, bpp; VkrReadback rb; } cache[12];
     static int next;
     VkrReadback *st;
     int i;
-    for (i = 0; i < 4; ++i)
-        if (cache[i].rb.buf && cache[i].w == w && cache[i].h == h && cache[i].bpp == bpp)
+    for (i = 0; i < 12; ++i)
+        if (cache[i].rb.buf && cache[i].w == w && cache[i].h == h && cache[i].bpp == bpp &&
+            !rla_buffer_busy(&cache[i].rb))
             return &cache[i].rb;
+    for (i = 0; i < 12 && rla_buffer_busy(&cache[next].rb); ++i)
+        next = (next + 1) % 12;
+    if (i == 12)
+        rla_complete();             /* every buffer in use: land them all */
     st = &cache[next].rb;
     if (st->buf)
         vkr_readback_free(st);
@@ -1391,7 +1422,7 @@ static VkrReadback *relayout_staging(uint32_t w, uint32_t h, uint32_t bpp)
     cache[next].w = w;
     cache[next].h = h;
     cache[next].bpp = bpp;
-    next = (next + 1) % 4;
+    next = (next + 1) % 12;
     return st;
 }
 
@@ -1488,7 +1519,7 @@ static int relayout_readback_timed(Surf *s)
  * overlaps them. The successor surface's shadow gets the same bytes then, as
  * the synchronous path's snapshot would have given it.
  * RECOMP_GPU_RELAYOUT_ASYNC=0 restores the synchronous readback. */
-static struct {
+typedef struct {
     int pending;
     uint32_t va, w, h, pitch, bpp;
     GuestSpanIdentity identity;
@@ -1498,10 +1529,21 @@ static struct {
     int succ;                       /* successor surface slot, or -1 */
     uint32_t succ_w, succ_h, succ_pitch, succ_bpp;
     uint32_t skip;                  /* leading guest bytes written since (rla_touch_mode): kept as they are */
-} s_rla;
+} RlaPending;
+static RlaPending s_rla;
+/* Older relayout readbacks still on the GPU, oldest first (RECOMP_GPU_RLA_BACKLOG, default 4, 0 = off).
+ * Halo 2 relayouts 82B1B000 twice a frame; with one pending readback the second relayout waited for the
+ * first's copy, which on a slow GPU is most of a frame behind: the CPU then waited for the GPU every frame.
+ * Now a relayout queues the previous readback behind it; they land in order once their copies are done
+ * (rla_poll: each relayout and flip, no waiting), and all of them before anything touches their bytes
+ * (rla_touch) or any caller of rla_complete. */
+#define RLA_BACKLOG_MAX 4
+static RlaPending s_rla_back[RLA_BACKLOG_MAX];
+static int s_rla_nback, s_rla_landing;
+static unsigned s_rla_queued_behind;
 static uint8_t *s_rla_buf;
 static size_t s_rla_buf_cap;
-static unsigned s_rla_issued, s_rla_done, s_rla_dropped, s_rla_early, s_rla_sync, s_rla_covered, s_rla_trimmed;
+static unsigned s_rla_issued, s_rla_done, s_rla_dropped, s_rla_early, s_rla_sync, s_rla_covered, s_rla_trimmed, s_rla_deferred;
 
 /* RECOMP_GPU_RELAYOUT_TRIM=0: a write over the start of staged bytes completes them first (test) */
 static int rla_trim_enabled(void)
@@ -1516,7 +1558,7 @@ static int rla_trim_enabled(void)
 unsigned rla_stat(int i)
 {
     return i == 0 ? s_rla_issued : i == 1 ? s_rla_done : i == 2 ? s_rla_dropped :
-           i == 3 ? s_rla_early : i == 4 ? s_rla_sync : s_rla_covered;
+           i == 3 ? s_rla_early : i == 4 ? s_rla_sync : i == 7 ? s_rla_deferred : i == 8 ? s_rla_queued_behind : s_rla_covered;
 }
 
 static int relayout_async_enabled(void)
@@ -1564,7 +1606,7 @@ static void rla_successor_shadow(const uint8_t *data, size_t data_pitch)
     }
 }
 
-static void rla_complete(void)
+static void rla_complete_one(void)
 {
     const uint8_t *data;
     size_t pitch;
@@ -1630,34 +1672,154 @@ unmap:
     }
 }
 
+static int rla_backlog_max(void)
+{
+    static int n = -1;
+    if (n < 0) {
+        const char *e = getenv("RECOMP_GPU_RLA_BACKLOG");
+        n = e ? atoi(e) : 4;
+        if (n < 0) n = 0;
+        if (n > RLA_BACKLOG_MAX) n = RLA_BACKLOG_MAX;
+    }
+    return n;
+}
+
+/* Land the backlog, oldest first: all of it (wait), or only the copies the GPU has finished. */
+static void rla_land_backlog(int wait)
+{
+    RlaPending cur;
+    int i, n = 0;
+    if (s_rla_landing)
+        return;
+    s_rla_landing = 1;
+    cur = s_rla;
+    for (i = 0; i < s_rla_nback; i++) {
+        if (!wait && s_rla_back[i].st && !vkr_done(s_rla_back[i].st->serial))
+            break;
+        s_rla = s_rla_back[i];
+        rla_complete_one();
+        n++;
+    }
+    s_rla = cur;
+    if (n) {
+        memmove(s_rla_back, s_rla_back + n, (size_t)(s_rla_nback - n) * sizeof s_rla_back[0]);
+        s_rla_nback -= n;
+    }
+    s_rla_landing = 0;
+}
+
+/* Everything queued lands now, in order (waits for the GPU if it must). */
+static void rla_complete(void)
+{
+    rla_land_backlog(1);
+    if (!s_rla_landing)
+        rla_complete_one();
+}
+
+/* Whatever the GPU has finished lands, in order; nothing waits. */
+static void rla_poll(void)
+{
+    rla_land_backlog(0);
+    if (!s_rla_nback && s_rla.pending && (!s_rla.st || vkr_done(s_rla.st->serial)))
+        rla_complete_one();
+}
+
+/* Make room for a new relayout readback: the pending one lands if its copy is done and nothing older
+ * waits, else it joins the backlog; a full backlog lands everything (wait). */
+static void rla_make_room(void)
+{
+    rla_poll();
+    if (!s_rla.pending)
+        return;
+    if (s_rla_nback < rla_backlog_max()) {
+        s_rla_back[s_rla_nback++] = s_rla;
+        s_rla.pending = 0;
+        s_rla.st = NULL;
+        s_rla_queued_behind++;
+        return;
+    }
+    rla_complete();
+}
+
+static int rla_buffer_busy(const VkrReadback *rb)
+{
+    int i;
+    if (s_rla.pending && s_rla.st == rb)
+        return 1;
+    for (i = 0; i < s_rla_nback; i++)
+        if (s_rla_back[i].st == rb)
+            return 1;
+    return 0;
+}
+
 /* Before the backend touches guest bytes [va, va+bytes): staged bytes there go
  * first. A write that covers all of them (a full clear of the successor) makes
  * them moot: they are dropped instead, with no wait. A write that covers their
  * start (2026-11-26: the 128x128 clear after the 160x120 pass, every frame) trims
  * them: no wait, and those bytes are left as written (s_rla.skip). */
+/* A backend write over [lo, hi) and a queued readback it overlaps: a write covering all of its bytes makes
+ * them moot (dropped: pending 0); one covering their start trims them (those bytes stay as written). 1: so
+ * handled, nothing to land; 0: the readback must land before the write. */
+static int rla_write_absorb(RlaPending *e, uint32_t lo, uint64_t hi)
+{
+    if (hi <= TEX_WR_MASK + 1ull && lo <= e->lo && hi >= e->hi) {
+        e->pending = 0;
+        e->st = NULL;                   /* the buffer stays in relayout_staging's cache */
+        s_rla_covered++;
+        return 1;
+    }
+    if (rla_trim_enabled() && hi <= TEX_WR_MASK + 1ull && lo <= e->lo && hi > e->lo &&
+        e->lo >= (e->va & TEX_WR_MASK) && e->hi - (e->va & TEX_WR_MASK) <= UINT32_MAX) {
+        e->skip = (uint32_t)(hi - (e->va & TEX_WR_MASK));
+        e->lo = (uint32_t)hi;
+        s_rla_trimmed++;
+        return 1;
+    }
+    return 0;
+}
+
 static void rla_touch_mode(uint32_t va, uint64_t bytes, int write)
 {
     uint32_t lo;
     uint64_t hi;
+    if (s_rla_nback && bytes && !s_rla_landing) {
+        int i, j, land = 0;
+        uint32_t l = va & TEX_WR_MASK;
+        uint64_t h = (uint64_t)l + bytes;
+        for (i = 0; i < s_rla_nback; i++)
+            if (h > TEX_WR_MASK + 1ull || (l < s_rla_back[i].hi && s_rla_back[i].lo < h))
+                if (!write || !rla_write_absorb(&s_rla_back[i], l, h))
+                    land = 1;
+        for (i = j = 0; i < s_rla_nback; i++)       /* dropped entries leave the backlog */
+            if (s_rla_back[i].pending)
+                s_rla_back[j++] = s_rla_back[i];
+        s_rla_nback = j;
+        if (land) {
+            s_rla_early++;
+            rla_land_backlog(1);
+        }
+    }
     if (!s_rla.pending || !bytes)
         return;
     lo = va & TEX_WR_MASK;
     hi = (uint64_t)lo + bytes;
     if (hi > TEX_WR_MASK + 1ull || (lo < s_rla.hi && s_rla.lo < hi)) {
-        if (write && hi <= TEX_WR_MASK + 1ull && lo <= s_rla.lo && hi >= s_rla.hi) {
-            s_rla.pending = 0;
-            s_rla.st = NULL;            /* the buffer stays in relayout_staging's cache */
-            s_rla_covered++;
+        if (write && rla_write_absorb(&s_rla, lo, (uint64_t)hi))
             return;
-        }
-        if (write && rla_trim_enabled() && hi <= TEX_WR_MASK + 1ull && lo <= s_rla.lo && hi > s_rla.lo &&
-            s_rla.lo >= (s_rla.va & TEX_WR_MASK) && s_rla.hi - (s_rla.va & TEX_WR_MASK) <= UINT32_MAX) {
-            s_rla.skip = (uint32_t)(hi - (s_rla.va & TEX_WR_MASK));
-            s_rla.lo = (uint32_t)hi;
-            s_rla_trimmed++;
-            return;
-        }
         s_rla_early++;
+        {   /* debug: RECOMP_GPU_RLA_LOG=<n> logs the first n early landings */
+            static int lim = -1, logged;
+            if (lim < 0) { const char *e = getenv("RECOMP_GPU_RLA_LOG"); lim = e ? atoi(e) : 0; }
+            if (logged < lim) {
+                const Surf *c = s_rla_checking;
+                ++logged;
+                fprintf(stderr, "[RLA-LOG] g%u early: touch %08X+%llu w%d; pending %08X %ux%u p%u (range %08X..%08llX) succ %d;"
+                                " checking %s %08X %ux%u p%u slot %d\n", s_gen, va, (unsigned long long)bytes, write,
+                        s_rla.va, s_rla.w, s_rla.h, s_rla.pitch, s_rla.lo, (unsigned long long)s_rla.hi, s_rla.succ,
+                        c ? "surface" : "-", c ? c->va : 0, c ? c->w : 0, c ? c->h : 0, c ? c->pitch : 0,
+                        c ? (int)(c - s_surf) : -1);
+            }
+        }
         rla_complete();
     }
 }
@@ -1667,6 +1829,27 @@ static void rla_touch(uint32_t va, uint64_t bytes)
     rla_touch_mode(va, bytes, 0);
 }
 
+static int rla_defer_for(const Surf *s)
+{
+    static int on = -1;
+    const Surf *b;
+    if (on < 0) { const char *e = getenv("RECOMP_GPU_RLA_DEFER"); on = !(e && e[0] == '0'); }
+    if (!on || !s_rla.pending)
+        return 0;
+    if (s_rla_dirty_check) {
+        s_rla_deferred++;
+        return 1;
+    }
+    if (s_rla.succ < 0 || s_rla.succ >= s_nsurf)
+        return 0;
+    b = &s_surf[s_rla.succ];
+    if (s != b || b->va != s_rla.va || b->w != s_rla.succ_w || b->h != s_rla.succ_h ||
+        b->pitch != s_rla.succ_pitch || b->bpp != s_rla.succ_bpp)
+        return 0;
+    s_rla_deferred++;
+    return 1;
+}
+
 /* Queue the old layout's readback. 1: queued (at 1x the caller then seeds the
  * successor on the GPU); 0: use the synchronous readback. */
 static int relayout_issue(Surf *s, int need_gpu_seed)
@@ -1674,7 +1857,7 @@ static int relayout_issue(Surf *s, int need_gpu_seed)
     VkrReadback *st;
     VkrImage *src;
     size_t span;
-    rla_complete();
+    rla_make_room();
     if (need_gpu_seed && (s->bpp != 4 || s->pitch % 4 || s->pw != s->w || s->ph != s->h))
         return 0;
     if (!relayout_checks(s) || !surface_guest_span(s, &span) ||

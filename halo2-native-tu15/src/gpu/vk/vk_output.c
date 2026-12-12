@@ -18,6 +18,7 @@
 #ifdef __ANDROID__
 #define VK_USE_PLATFORM_ANDROID_KHR 1
 #include <android/native_window.h>
+#include <dlfcn.h>
 #endif
 #include "vk_core.h"
 #include "vk_output.h"
@@ -86,6 +87,22 @@ static int create_surface(void *win)
         return 0;
     }
     s_win = win;
+    {   /* VKR_FRAME_RATE (default 120, 0 = leave it to the system): the refresh rate asked of the display. At 60 Hz a
+         * frame just past the game's 33.3 ms waits to 50 ms; a faster panel shows it at the next 8.3 ms step. The
+         * Moto G sat at 60 Hz of its 60-120 (2026-12-11). */
+        const char *e = getenv("VKR_FRAME_RATE");
+        float hz = e ? (float)atof(e) : 120.0f;
+        if (hz > 0.0f) {
+            /* looked up: it lives in libnativewindow, which the build does not link */
+            typedef int32_t (*SetRate)(ANativeWindow *, float, int8_t);
+            void *lib = dlopen("libnativewindow.so", RTLD_NOW);
+            SetRate set = lib ? (SetRate)dlsym(lib, "ANativeWindow_setFrameRate") : NULL;
+            if (!set && (lib = dlopen("libandroid.so", RTLD_NOW)) != NULL)
+                set = (SetRate)dlsym(lib, "ANativeWindow_setFrameRate");
+            int r = set ? set((ANativeWindow *)win, hz, 0 /* ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT */) : -1;
+            OUT_LOG("asked the display for %.0f Hz (%d)\n", hz, r);
+        }
+    }
     return 1;
 #else
     (void)win;
