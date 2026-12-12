@@ -2843,66 +2843,92 @@ static void pcache_save_tick(void)
  * GPU work per frame, ~2 windows of 60 frames) renders the 3D a step smaller: 7/8, 3/4, 2/3 of the scale it
  * started at (the player's setting), never below 0.5. It steps back up once the larger size is predicted
  * (GPU time x area ratio) to fit in 26 ms for the busiest of 30 windows (~1 min) at the current size; a step down
- * within 15 windows of a step up doubles that wait (up to 120 windows), so the size does not bounce in a match. HUD and text are drawn at the output size either way. VKR_AUTO_SCALE_MS sets the budget. */
+ * within 15 windows of a step up doubles that wait (up to 120 windows), so the size does not bounce in a match. The
+ * main menu and the maps have separate sizes (see auto_scale_frame). HUD and text are drawn at the output size
+ * either way. VKR_AUTO_SCALE_MS sets the budget. */
 static int auto_scale_on(void)
 {
     static int on = -1;
     if (on < 0) { const char *e = getenv("VKR_AUTO_SCALE"); on = !(e && e[0] == '0'); }
     return on;
 }
+/* h2_diag.c: 1 while a map other than the main menu is loaded (weak: tools without the game have none) */
+extern int h2_game_in_map(void) __attribute__((weak));
 static void auto_scale_frame(void)
 {
     static const float lv[] = { 1.0f, 0.875f, 0.75f, 0.6667f };
-    static unsigned frames, since_up = 1000;
-    static int level, over, under, hold = 30, nwin;
-    static double peak;
+    /* The main menu's 3D background costs more GPU than a match on some tablets (the onn: 38-52 ms vs 21-27 ms),
+     * so the menus and the maps keep separate sizes: a step down in the menu does not carry into the match, and
+     * each comes back at its own size. */
+    typedef struct { unsigned since_up; int level, over, under, hold, nwin; double peak; } AsCtx;
+    static AsCtx cx[2] = { { 1000, 0, 0, 0, 30, 0, 0 }, { 1000, 0, 0, 0, 30, 0, 0 } };
+    static int cur = -1;
+    static unsigned frames;
     static float top, mine;
     static double budget = -1;
+    AsCtx *c;
     double avg;
     float now;
+    int in_map;
     if (!auto_scale_on() || ++frames < 60) return;
     avg = s_auto_gpu / frames;
     frames = 0;
     s_auto_gpu = 0;
     if (budget < 0) budget = getenv("VKR_AUTO_SCALE_MS") ? atof(getenv("VKR_AUTO_SCALE_MS")) : 30.0;
     now = gpu_scale_value();
-    if (!top || fabsf(now - mine) > 0.001f) {  /* first frame, or the player changed the scale */
+    in_map = h2_game_in_map ? h2_game_in_map() != 0 : 0;
+    if (!top || fabsf(now - mine) > 0.001f) {  /* first frame, or the player changed the scale: both start over */
+        AsCtx fresh = { 1000, 0, 0, 0, 30, 0, 0 };
         top = mine = now;
-        level = over = under = nwin = 0;
-        peak = 0;
+        cx[0] = cx[1] = fresh;
+        cur = in_map;
     }
-    since_up++;
-    nwin++;                             /* windows at this size, and the busiest of them */
-    if (avg > peak) peak = avg;
+    if (in_map != cur) {                /* into a map or back to the menu: that one's own size */
+        cur = in_map;
+        c = &cx[cur];
+        c->over = c->under = c->nwin = 0;
+        c->peak = 0;
+        if (fabsf(top * lv[c->level] - mine) > 0.001f) {
+            mine = top * lv[c->level];
+            VKR_LOG("auto scale: %s -> %.3fx\n", cur ? "map loaded" : "main menu", mine);
+            gpu_scale_set_value(mine);
+        }
+        return;                         /* this window straddled the switch */
+    }
+    c = &cx[cur];
+    c->since_up++;
+    c->nwin++;                          /* windows at this size, and the busiest of them */
+    if (avg > c->peak) c->peak = avg;
     {   /* VKR_AUTO_SCALE_LOG=1: every window */
         static int lg = -1;
         if (lg < 0) lg = getenv("VKR_AUTO_SCALE_LOG") && getenv("VKR_AUTO_SCALE_LOG")[0] == '1';
-        if (lg) VKR_LOG("auto scale window: GPU %.1f budget %.1f scale %.3f top %.3f level %d over %d under %d\n",
-                        avg, budget, now, top, level, over, under);
+        if (lg) VKR_LOG("auto scale window: %s GPU %.1f budget %.1f scale %.3f top %.3f level %d over %d under %d\n",
+                        cur ? "map" : "menu", avg, budget, now, top, c->level, c->over, c->under);
     }
-    if (avg > budget) { over++; under = 0; }
-    else over = 0;
+    if (avg > budget) { c->over++; c->under = 0; }
+    else c->over = 0;
     /* up only when the busiest window of the last `hold` (~1 min) would fit at the larger size: quiet moments
      * (respawn, a wall) alone do not count */
-    under = level > 0 && nwin >= hold && peak * (lv[level - 1] / lv[level]) * (lv[level - 1] / lv[level]) < budget - 4.0
-            ? hold : 0;
-    if (nwin >= hold && !under) { nwin = 0; peak = 0; }   /* that block did not fit: judge the next one afresh */
-    if (over >= 2 && level < 3 && top * lv[level + 1] >= 0.5f) {
-        level++;
+    c->under = c->level > 0 && c->nwin >= c->hold &&
+               c->peak * (lv[c->level - 1] / lv[c->level]) * (lv[c->level - 1] / lv[c->level]) < budget - 4.0
+               ? c->hold : 0;
+    if (c->nwin >= c->hold && !c->under) { c->nwin = 0; c->peak = 0; }   /* did not fit: judge the next block afresh */
+    if (c->over >= 2 && c->level < 3 && top * lv[c->level + 1] >= 0.5f) {
+        c->level++;
         /* it went back up and over again soon after: wait twice as long before the next step up (up to ~4 min) */
-        if (since_up <= 15 && hold < 120) hold *= 2;
-        over = under = nwin = 0;
-        peak = 0;
-        mine = top * lv[level];
-        VKR_LOG("auto scale: GPU %.1f ms/frame over %.0f ms -> %.3fx\n", avg, budget, mine);
+        if (c->since_up <= 15 && c->hold < 120) c->hold *= 2;
+        c->over = c->under = c->nwin = 0;
+        c->peak = 0;
+        mine = top * lv[c->level];
+        VKR_LOG("auto scale: %s GPU %.1f ms/frame over %.0f ms -> %.3fx\n", cur ? "map" : "menu", avg, budget, mine);
         gpu_scale_set_value(mine);
-    } else if (under >= hold && level > 0) {
-        level--;
-        since_up = 0;
-        over = under = nwin = 0;
-        peak = 0;
-        mine = top * lv[level];
-        VKR_LOG("auto scale: GPU %.1f ms/frame, room for more -> %.3fx\n", avg, mine);
+    } else if (c->under >= c->hold && c->level > 0) {
+        c->level--;
+        c->since_up = 0;
+        c->over = c->under = c->nwin = 0;
+        c->peak = 0;
+        mine = top * lv[c->level];
+        VKR_LOG("auto scale: %s GPU %.1f ms/frame, room for more -> %.3fx\n", cur ? "map" : "menu", avg, mine);
         gpu_scale_set_value(mine);
     }
 }
