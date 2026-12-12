@@ -2172,6 +2172,34 @@ LPVOID MapViewOfFileEx(HANDLE mapping, DWORD access, DWORD offHigh, DWORD offLow
     return p;
 }
 
+/* POSIX only, for the memory layout: map a view (or zeroed private memory, mapping NULL) over a range the
+ * caller already holds as its own reservation, in one mmap(MAP_FIXED). Freeing the slice first and mapping
+ * with MAP_FIXED_NOREPLACE left a gap another thread's mmap could take (the Moto G Stylus's driver threads
+ * did, about one start in two: "Mirror N: FAILED", then a fault in that mirror). MAP_FIXED replaces only
+ * what is there, and the caller guarantees that is its own reservation. */
+LPVOID xbox_MapOverReserved(HANDLE mapping, SIZE_T count, LPVOID baseAddr)
+{
+#if defined(__APPLE__)
+    if (mapping) return MapViewOfFileEx(mapping, FILE_MAP_ALL_ACCESS, 0, 0, count, baseAddr);
+    return VirtualAlloc(baseAddr, count, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+#else
+    void *p;
+    if (mapping) {
+        w32_object *o = obj_from_handle(mapping);
+        if (!o || o->kind != K_FILEMAP) { SetLastError(ERROR_INVALID_HANDLE); return NULL; }
+        p = mmap(baseAddr, count, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, o->fd, 0);
+    } else {
+        p = mmap(baseAddr, count, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    }
+    if (p == MAP_FAILED || p != baseAddr) {
+        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+        return NULL;
+    }
+    view_register(p, count);
+    return p;
+#endif
+}
+
 LPVOID MapViewOfFile(HANDLE mapping, DWORD access, DWORD offHigh, DWORD offLow, SIZE_T count)
 {
     return MapViewOfFileEx(mapping, access, offHigh, offLow, count, NULL);

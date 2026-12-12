@@ -139,6 +139,16 @@ static int g_span_whole_window = 0;
  * atomic: the slice is unmapped, then mapped again with MAP_FIXED_NOREPLACE,
  * and another thread's mmap could land in between. The window's map then fails
  * and says so, as it did before the span held it. */
+#if !defined(_WIN32)
+LPVOID xbox_MapOverReserved(HANDLE mapping, SIZE_T count, LPVOID baseAddr);   /* win32_compat.c */
+/* The span holds the whole window and this range lies inside it: the window can replace its slice in one step
+ * (xbox_MapOverReserved) instead of freeing it first. */
+static int span_holds(void *addr, size_t size)
+{
+    uintptr_t a = (uintptr_t)addr, lo = (uintptr_t)g_span_base;
+    return g_span_whole_window && a >= lo && a + size <= lo + g_span_size;
+}
+#endif
 static void span_release_for(void *addr, size_t size)
 {
 #if !defined(_WIN32)
@@ -338,6 +348,10 @@ static void *layout_map_view(HANDLE mapping, size_t size, void *addr)
                                 NULL, 0);
     }
 #endif
+#if !defined(_WIN32)
+    if (span_holds(addr, size))
+        return xbox_MapOverReserved(mapping, size, addr);
+#endif
     span_release_for(addr, size);
     return MapViewOfFileEx(mapping, FILE_MAP_ALL_ACCESS, 0, 0, size, addr);
 }
@@ -370,6 +384,10 @@ static void *layout_commit_at(void *addr, size_t size)
             return NULL;
         return VirtualAlloc(addr, size, MEM_COMMIT, PAGE_READWRITE);
     }
+#endif
+#if !defined(_WIN32)
+    if (span_holds(addr, size))
+        return xbox_MapOverReserved(NULL, size, addr);
 #endif
     span_release_for(addr, size);
     return VirtualAlloc(addr, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
@@ -2905,7 +2923,16 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
             g_span_whole_window = 1;
         }
         g_span_base = VirtualAlloc(NULL, g_span_size, MEM_RESERVE, PAGE_NOACCESS);
-        if (g_span_base) {
+        if (g_span_base && g_span_whole_window) {
+            /* RAM replaces the span's first slice in one step (see span_holds) */
+            g_memory_base = xbox_MapOverReserved(g_mapping_handle, g_memory_size, g_span_base);
+            if (!g_memory_base) {
+                VirtualFree(g_span_base, g_span_size, MEM_RELEASE);
+                g_span_base = NULL;
+                g_span_size = 0;
+                g_span_whole_window = 0;
+            }
+        } else if (g_span_base) {
             VirtualFree(g_span_base, g_memory_size, MEM_RELEASE);
             g_memory_base = MapViewOfFileEx(g_mapping_handle,
                                             FILE_MAP_ALL_ACCESS, 0, 0,
