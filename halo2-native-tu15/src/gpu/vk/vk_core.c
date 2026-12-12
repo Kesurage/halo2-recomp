@@ -2057,7 +2057,7 @@ static void push_descriptors(VkPipelineBindPoint point, Layout *l, const VkrDraw
  * 30 each: 0 unchanged, 1 a solid-colour pixel shader, 2 that and no geometry shader, 3 trivial vertex and pixel
  * shaders and no geometry shader.
  * trace_draw counts the slow ones. */
-typedef struct Samp { struct Samp *next; VkSamplerCreateInfo ci; VkSampler s; } Samp;
+typedef struct Samp { struct Samp *next; VkSamplerCreateInfo ci; float border[4]; VkSampler s; } Samp;
 static Samp *s_samps[256];
 static void log_sampler(uint32_t slot, VkSampler v)
 {
@@ -2385,26 +2385,48 @@ int vkr_dispatch(VkrShader *cs, VkrDraw *res, VkImageView storage[8], VkBuffer s
 /* ======================================================================== */
 /* samplers                                                                 */
 /* ======================================================================== */
-VkSampler vkr_sampler(const VkSamplerCreateInfo *in)
+static VkSampler sampler_get(const VkSamplerCreateInfo *in, const float *border)
 {
     VkSamplerCreateInfo ci = *in;
+    VkSamplerCustomBorderColorCreateInfoEXT cb;
+    float bc[4] = { 0, 0, 0, 0 };
     uint32_t h;
     Samp *s;
     ci.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
     ci.pNext = NULL;
+    if (border) {
+        memcpy(bc, border, sizeof bc);
+        ci.borderColor = VK_BORDER_COLOR_FLOAT_CUSTOM_EXT;
+    }
     if (!vkr.has_aniso) ci.anisotropyEnable = VK_FALSE;
     if (ci.maxAnisotropy > vkr.props.limits.maxSamplerAnisotropy) ci.maxAnisotropy = vkr.props.limits.maxSamplerAnisotropy;
-    h = key_hash(&ci, sizeof ci) & 255;
-    for (s = s_samps[h]; s; s = s->next) if (!memcmp(&s->ci, &ci, sizeof ci)) return s->s;
+    h = (key_hash(&ci, sizeof ci) ^ key_hash(bc, sizeof bc)) & 255;
+    for (s = s_samps[h]; s; s = s->next)
+        if (!memcmp(&s->ci, &ci, sizeof ci) && !memcmp(s->border, bc, sizeof bc)) return s->s;
     s = (Samp *)calloc(1, sizeof *s);
     if (!s) return g.dummy_sampler;
     s->ci = ci;
+    memcpy(s->border, bc, sizeof bc);
+    if (border) {
+        memset(&cb, 0, sizeof cb);
+        cb.sType = VK_STRUCTURE_TYPE_SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT;
+        memcpy(cb.customBorderColor.float32, bc, sizeof bc);
+        cb.format = VK_FORMAT_UNDEFINED;        /* customBorderColorWithoutFormat */
+        ci.pNext = &cb;
+    }
     pthread_mutex_lock(&g.lock);
     if (vkCreateSampler(vkr.dev, &ci, NULL, &s->s) != VK_SUCCESS) { pthread_mutex_unlock(&g.lock); free(s); return g.dummy_sampler; }
     pthread_mutex_unlock(&g.lock);
     s->next = s_samps[h];
     s_samps[h] = s;
     return s->s;
+}
+
+VkSampler vkr_sampler(const VkSamplerCreateInfo *in) { return sampler_get(in, NULL); }
+
+VkSampler vkr_sampler_border(const VkSamplerCreateInfo *in, const float rgba[4])
+{
+    return sampler_get(in, vkr.has_custom_border ? rgba : NULL);
 }
 
 /* ======================================================================== */
@@ -2654,13 +2676,31 @@ int vkr_init(void)
         static VkExtensionProperties have_ext[512];
         uint32_t ne = 512, j;
         int core13 = vkr.props.apiVersion >= VK_API_VERSION_1_3 && app.apiVersion >= VK_API_VERSION_1_3;
-        int has_dyn = core13, has_hqr_ext = 0, has_push = 0;
+        int has_dyn = core13, has_hqr_ext = 0, has_push = 0, has_cbc = 0;
+        static VkPhysicalDeviceCustomBorderColorFeaturesEXT cbc;
         vkEnumerateDeviceExtensionProperties(vkr.phys, NULL, &ne, have_ext);
         for (j = 0; j < ne; j++) {
             if (!strcmp(have_ext[j].extensionName, VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME)) has_dyn = 1;
             if (!strcmp(have_ext[j].extensionName, VK_EXT_HOST_QUERY_RESET_EXTENSION_NAME)) has_hqr_ext = 1;
             if (!strcmp(have_ext[j].extensionName, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME)) has_push = 1;
+            if (!strcmp(have_ext[j].extensionName, VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME)) has_cbc = 1;
         }
+        /* NV2A texture borders take any colour; core Vulkan has three. Halo 2's object shadows clear their
+         * texture to 00FFFFFF and border it with the same: as transparent black, the floor round every player
+         * went dark out to the edges of the shadow's triangles. Needs the format-free form (one sampler serves
+         * every texture format). VKR_NO_CUSTOM_BORDER=1: nearest of the three, as before. */
+        if (has_cbc && vkr.props.apiVersion >= VK_API_VERSION_1_1 &&
+            !(getenv("VKR_NO_CUSTOM_BORDER") && getenv("VKR_NO_CUSTOM_BORDER")[0] == '1')) {
+            VkPhysicalDeviceFeatures2 f2;
+            memset(&cbc, 0, sizeof cbc);
+            memset(&f2, 0, sizeof f2);
+            cbc.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT;
+            f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+            f2.pNext = &cbc;
+            vkGetPhysicalDeviceFeatures2(vkr.phys, &f2);
+            vkr.has_custom_border = cbc.customBorderColors && cbc.customBorderColorWithoutFormat;
+        }
+        VKR_LOG("custom border colours: %s\n", vkr.has_custom_border ? "yes" : has_cbc ? "no (not format-free, or off)" : "no extension");
         s_no_push = !has_push || (getenv("VKR_NO_PUSH_DESC") && getenv("VKR_NO_PUSH_DESC")[0] == '1');
         if (s_no_push) VKR_LOG("no push descriptors%s: descriptor sets from pools\n", has_push ? " (VKR_NO_PUSH_DESC=1)" : "");
         s_rp = !has_dyn || (getenv("VKR_RENDERPASS") && getenv("VKR_RENDERPASS")[0] == '1');
@@ -2677,6 +2717,14 @@ int vkr_init(void)
         hqr.hostQueryReset = VK_TRUE;
         dyn.pNext = (core13 || has_hqr_ext) ? &hqr : NULL;
         dci.pNext = s_rp ? dyn.pNext : (void *)&dyn;
+        if (vkr.has_custom_border) {
+            exts[next++] = VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME;
+            cbc.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT;
+            cbc.customBorderColors = VK_TRUE;
+            cbc.customBorderColorWithoutFormat = VK_TRUE;
+            cbc.pNext = (void *)dci.pNext;
+            dci.pNext = &cbc;
+        }
         if (s_rp) VKR_LOG("no dynamic rendering%s: classic render passes\n", has_dyn ? " (VKR_RENDERPASS=1)" : "");
         if (!core13 && !has_hqr_ext) VKR_LOG("no host query reset: occlusion queries are not reset (results may be off)\n");
     }

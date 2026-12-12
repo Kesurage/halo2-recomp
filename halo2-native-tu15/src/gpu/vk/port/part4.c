@@ -845,7 +845,7 @@ static void depth_written(Depth *depth)
  * "same pointer" still means "same state" for s_fragment's bind cache. */
 typedef struct { uint32_t key[5]; RBlend bs; } BlendEntry;
 typedef struct { uint32_t key[10]; RDepth ds; } DsEntry;
-typedef struct { VkSamplerCreateInfo key; VkSampler ss; } SampEntry;
+typedef struct { VkSamplerCreateInfo key; float border[4]; VkSampler ss; } SampEntry;
 static BlendEntry s_blend[MAX_STATE];
 static int s_nblend;
 static DsEntry s_ds[MAX_STATE];
@@ -955,7 +955,8 @@ static VkSampler get_sampler(uint32_t addr_u, uint32_t addr_v, uint32_t filter,
 {
     VkSamplerCreateInfo sd;
     unsigned warnings;
-    int i;
+    int i, custom = 0;
+    float bcol[4] = { 0, 0, 0, 0 };
 
     if (scale_test_failure("sampler-state"))
         return VK_NULL_HANDLE;
@@ -971,15 +972,25 @@ static VkSampler get_sampler(uint32_t addr_u, uint32_t addr_v, uint32_t filter,
         uint32_t bg = (border >> 8) & 0xFF, bb = border & 0xFF;
         if (addr_u == 4) sd.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
         if (addr_v == 4) sd.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
-        /* VK-TODO: core Vulkan has only transparent black, opaque black and opaque white borders; the exact
-         * SET_TEXTURE_BORDER_COLOR needs VK_EXT_custom_border_color (not in vk_core yet). Nearest of the three
-         * (projected lights use black or transparent borders). */
-        if (ba < 0x80)
-            sd.borderColor = VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
-        else if (br + bg + bb >= 3u * 0x80u)
-            sd.borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE;
-        else
-            sd.borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK;
+        /* The exact SET_TEXTURE_BORDER_COLOR where the GPU has VK_EXT_custom_border_color. Without it, core
+         * Vulkan's nearest over all four channels. Halo 2's object shadows border their texture with 00FFFFFF
+         * (white, alpha 0): picked by alpha alone that was transparent black, and the floor round every player
+         * went dark out to the edges of the shadow's triangles (the shadow reads colour, not alpha). */
+        if (vkr.has_custom_border) {
+            bcol[0] = br / 255.0f; bcol[1] = bg / 255.0f; bcol[2] = bb / 255.0f; bcol[3] = ba / 255.0f;
+            custom = 1;
+        } else {
+            unsigned rgb = br + bg + bb;
+            unsigned d_tb = rgb + ba;                           /* transparent black */
+            unsigned d_ob = rgb + (255u - ba);                  /* opaque black */
+            unsigned d_ow = (3u * 255u - rgb) + (255u - ba);    /* opaque white */
+            if (d_tb <= d_ob && d_tb <= d_ow)
+                sd.borderColor = VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
+            else if (d_ow < d_ob)
+                sd.borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE;
+            else
+                sd.borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK;
+        }
     }
     if (warnings) {
         static unsigned reports;
@@ -999,7 +1010,7 @@ static VkSampler get_sampler(uint32_t addr_u, uint32_t addr_v, uint32_t filter,
         }
     }
     for (i = 0; i < s_nsamp; i++)
-        if (!memcmp(&s_samp[i].key, &sd, sizeof sd))
+        if (!memcmp(&s_samp[i].key, &sd, sizeof sd) && !memcmp(s_samp[i].border, bcol, sizeof bcol))
             return s_samp[i].ss;
     if (s_nsamp == (s_tex_mips ? MAX_SAMP : MAX_STATE)) {
         static int reported;
@@ -1007,7 +1018,9 @@ static VkSampler get_sampler(uint32_t addr_u, uint32_t addr_v, uint32_t filter,
             fprintf(stderr, "[GPU-D3D11] sampler cache is full; cannot create sampler\n");
         return VK_NULL_HANDLE;
     }
-    s_samp[s_nsamp].ss = vkr_sampler(&sd);  /* vk_core falls back to a dummy sampler on failure */
+    s_samp[s_nsamp].ss = custom ? vkr_sampler_border(&sd, bcol)   /* vk_core falls back to a dummy sampler on failure */
+                                : vkr_sampler(&sd);
+    memcpy(s_samp[s_nsamp].border, bcol, sizeof bcol);
     if (!s_samp[s_nsamp].ss)
         return VK_NULL_HANDLE;
     s_samp[s_nsamp].key = sd;

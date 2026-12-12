@@ -37,6 +37,7 @@ typedef struct {
     VkPhysicalDeviceMemoryProperties mem;
     int has_window;             /* the surface/swapchain extensions are on */
     int has_bc, has_clip, has_aniso, has_depth_clamp, has_d24s8, has_geom, has_dual_src, has_independent_blend;
+    int has_custom_border;      /* VK_EXT_custom_border_color, format-free: any NV2A border colour exactly */
 } VkrDevice;
 extern VkrDevice vkr;
 
@@ -203,6 +204,8 @@ int  vkr_dispatch(VkrShader *cs, VkrDraw *res, VkImageView storage[8], VkBuffer 
 
 /* ---- samplers (cached by create info) ---- */
 VkSampler vkr_sampler(const VkSamplerCreateInfo *ci);
+/* The same with a border colour of its own (VK_BORDER_COLOR_FLOAT_CUSTOM_EXT); only when vkr.has_custom_border. */
+VkSampler vkr_sampler_border(const VkSamplerCreateInfo *ci, const float rgba[4]);
 
 /* ---- occlusion queries ---- */
 typedef struct VkrQuery VkrQuery;
