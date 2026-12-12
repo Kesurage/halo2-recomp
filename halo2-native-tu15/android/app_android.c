@@ -172,8 +172,21 @@ int SDL_main(int argc, char **argv)
     }
     vkr_want_window();
     {
-        int w = 0, h = 0;
-        SDL_GetWindowSizeInPixels(s_window, &w, &h);
+        /* The display's own size, not the window's: right after creation the window can still be the size
+         * left by the system bars (the onn, 1920x1200, sometimes came out 16:9 and the next start 16:10), and
+         * the picture shape is fixed for the whole run. The window size only if the display gives none. */
+        int w = 0, h = 0, ww = 0, wh = 0;
+        SDL_DisplayMode dm;
+        SDL_GetWindowSizeInPixels(s_window, &ww, &wh);
+        if (SDL_GetDesktopDisplayMode(SDL_GetWindowDisplayIndex(s_window) < 0 ? 0 : SDL_GetWindowDisplayIndex(s_window), &dm) == 0 &&
+            dm.w > 0 && dm.h > 0) {
+            w = dm.w;
+            h = dm.h;
+        } else {
+            w = ww;
+            h = wh;
+        }
+        fprintf(stderr, "[APP] display %dx%d, window %dx%d\n", w, h, ww, wh);
         widescreen_boot(w, h);
     }
     give_window();
