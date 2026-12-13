@@ -2861,7 +2861,7 @@ void vkr_buffer_copy(VkrBuffer *dst, VkDeviceSize doff, VkrBuffer *src, VkDevice
 /* ======================================================================== */
 /* Saves the pipeline cache when new pipelines were made, at most every 15 s (a temporary file, then renamed:
  * an app killed mid-write keeps the old one). */
-static void pcache_save_tick(void)
+static void pcache_save(int now)
 {
     static unsigned saved_at;
     static double last;
@@ -2870,7 +2870,7 @@ static void pcache_save_tick(void)
     size_t n = 0;
     void *data;
     FILE *f;
-    if (s_pipes_made == saved_at || t - last < 15000.0 || !g.pcache) return;
+    if (s_pipes_made == saved_at || (!now && t - last < 15000.0) || !g.pcache) return;
     last = t;
     saved_at = s_pipes_made;
     if (!pcache_path(p, sizeof p) || vkGetPipelineCacheData(vkr.dev, g.pcache, &n, NULL) != VK_SUCCESS || !n) return;
@@ -2886,6 +2886,9 @@ static void pcache_save_tick(void)
     }
     free(data);
 }
+
+/* at quit (the app): what the last 15 s made, too */
+void vkr_pcache_save_now(void) { pcache_save(1); }
 
 /* VKR_AUTO_SCALE (default on, 0 = off): a GPU that cannot draw the game's 30 fps frame in time (over 30 ms of
  * GPU work per frame, ~2 windows of 60 frames) renders the 3D a step smaller: 7/8, 3/4, 2/3 of the scale it
@@ -3030,7 +3033,7 @@ void vkr_stats_frame(void)
     static int on = -1;
     static unsigned frames;
     static double t0;
-    pcache_save_tick();
+    pcache_save(0);
     auto_scale_frame();
     if (on < 0) { on = getenv("VKR_STATS") && !strcmp(getenv("VKR_STATS"), "1"); t0 = now_ms(); }
     if (!on || ++frames < 120) return;

@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 #include <SDL.h>
 #include <SDL_syswm.h>
 #include <stdint.h>
@@ -201,8 +202,21 @@ int SDL_main(int argc, char **argv)
         if (!SDL_WaitEvent(&e)) continue;
         switch (e.type) {
         case SDL_QUIT:
+            /* _exit, not exit: exit()'s teardown (library destructors, atexit) ran while the game, renderer
+             * and driver threads were still going, and one of them then ran into unloaded code (a crash at
+             * every quit, onn 2026-12-12). What the teardown did that matters is done here. */
             fprintf(stderr, "[APP] quit\n");
-            exit(0);
+            {
+                extern void vkr_pcache_save_now(void);
+                extern void nvlink_close(void);
+                extern void xbox_PathQuitCleanup(void);
+                vkr_pcache_save_now();
+                nvlink_close();
+                xbox_PathQuitCleanup();
+            }
+            fprintf(stderr, "[APP] quit done\n");
+            fflush(NULL);
+            _exit(0);
         case SDL_APP_WILLENTERBACKGROUND:
         case SDL_APP_TERMINATING:
             vkr_output_set_window(NULL);
