@@ -48,6 +48,7 @@ void h2_server_linux_prep(void);
 int  h2_server_on(void);
 int  h2_server_console_client(int argc, char **argv);
 int  h2_tray_start(const char *exe, const char *dir, char *why, int whyn);   /* tray_linux.c */
+int  h2_dialog_main(int argc, char **argv);                                 /* tray_linux.c: -dialog */
 extern int g_h2_server_tray;    /* h2_server_ui.inc: no terminal console while the tray is up */
 void halo2_content_sign(void);
 extern int xbox_audio_off;      /* toolkit apu_core.c */
@@ -244,6 +245,7 @@ int main(int argc, char **argv)
 
     setvbuf(stdout, NULL, _IONBF, 0);
     setvbuf(stderr, NULL, _IONBF, 0);
+    if (argc >= 2 && !strcmp(argv[1], "-dialog")) return h2_dialog_main(argc - 2, argv + 2);   /* AppRun's dialogs */
 
     /* the install folder: H2_DIR, else this program's folder (GetModuleFileNameA follows H2_DIR, win_shim.c) */
     GetModuleFileNameA(NULL, root, sizeof root);

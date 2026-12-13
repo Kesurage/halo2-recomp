@@ -313,3 +313,173 @@ int h2_tray_start(const char *exe, const char *dir, char *why, int whyn)
     if (s_ready < 0) { snprintf(why, whyn, "%s", s_why); return 0; }
     return 1;
 }
+
+/* ---- "h2server -dialog ...": GTK dialogs for the AppImage's AppRun when zenity and kdialog are missing (2026-12-13) ----
+ *   h2server -dialog check                            0 if GTK dialogs can be shown here
+ *   h2server -dialog info|error TITLE TEXT            a message
+ *   h2server -dialog question TITLE TEXT YES NO       0 for YES, 1 for NO
+ *   h2server -dialog file TITLE START                 an .iso / .xiso file: its path on stdout (1: cancelled)
+ *   h2server -dialog dir TITLE START                  a folder: its path on stdout (1: cancelled)
+ *   h2server -dialog progress TITLE TEXT              zenity --progress's input on stdin: "NN" lines, "# text" lines
+ * Exit 2: no GTK or no desktop. The AppImage catalog's test machine has neither zenity nor kdialog, and an AppImage
+ * there has to show a window. */
+static Obj  (*p_gtk_message_dialog_new)(Obj, int, int, int, const char *, ...);
+static Obj  (*p_gtk_file_chooser_dialog_new)(const char *, Obj, int, const char *, ...);
+static void (*p_gtk_window_set_title)(Obj, const char *);
+static Obj  (*p_gtk_dialog_add_button)(Obj, const char *, int);
+static int  (*p_gtk_dialog_run)(Obj);
+static void (*p_gtk_widget_destroy)(Obj);
+static char *(*p_gtk_file_chooser_get_filename)(Obj);
+static int  (*p_gtk_file_chooser_set_current_folder)(Obj, const char *);
+static Obj  (*p_gtk_file_filter_new)(void);
+static void (*p_gtk_file_filter_set_name)(Obj, const char *);
+static void (*p_gtk_file_filter_add_pattern)(Obj, const char *);
+static void (*p_gtk_file_chooser_add_filter)(Obj, Obj);
+static Obj  (*p_gtk_window_new)(int);
+static void (*p_gtk_window_set_default_size)(Obj, int, int);
+static void (*p_gtk_window_set_position)(Obj, int);
+static void (*p_gtk_window_set_deletable)(Obj, int);
+static Obj  (*p_gtk_box_new)(int, int);
+static void (*p_gtk_box_pack_start)(Obj, Obj, int, int, unsigned);
+static void (*p_gtk_container_add)(Obj, Obj);
+static void (*p_gtk_container_set_border_width)(Obj, unsigned);
+static Obj  (*p_gtk_label_new)(const char *);
+static void (*p_gtk_label_set_text)(Obj, const char *);
+static void (*p_gtk_label_set_line_wrap)(Obj, int);
+static Obj  (*p_gtk_progress_bar_new)(void);
+static void (*p_gtk_progress_bar_set_fraction)(Obj, double);
+static void (*p_gtk_main_quit)(void);
+static unsigned (*p_g_idle_add)(int (*)(void *), void *);
+static void (*p_g_free)(void *);
+
+static Obj s_pg_label, s_pg_bar;
+struct pg_msg { int pct; int quit; char text[300]; };
+
+static int pg_apply(void *p)
+{
+    struct pg_msg *m = p;
+    if (m->quit) p_gtk_main_quit();
+    else if (m->pct >= 0) p_gtk_progress_bar_set_fraction(s_pg_bar, m->pct / 100.0);
+    else p_gtk_label_set_text(s_pg_label, m->text);
+    free(m);
+    return 0;
+}
+
+static void *pg_reader(void *arg)
+{
+    char line[400];
+    (void)arg;
+    while (fgets(line, sizeof line, stdin)) {
+        struct pg_msg *m = calloc(1, sizeof *m);
+        size_t n = strcspn(line, "\r\n");
+        line[n] = 0;
+        if (!m) continue;
+        if (line[0] == '#') { m->pct = -1; snprintf(m->text, sizeof m->text, "%s", line[1] == ' ' ? line + 2 : line + 1); }
+        else if (line[0] >= '0' && line[0] <= '9') { m->pct = atoi(line); if (m->pct > 100) m->pct = 100; }
+        else { free(m); continue; }
+        p_g_idle_add(pg_apply, m);
+    }
+    {
+        struct pg_msg *m = calloc(1, sizeof *m);
+        if (m) { m->quit = 1; p_g_idle_add(pg_apply, m); }
+    }
+    return NULL;
+}
+
+int h2_dialog_main(int argc, char **argv)
+{
+    void *gtk;
+    const char *x = getenv("DISPLAY"), *w = getenv("WAYLAND_DISPLAY");
+    const char *kind = argc >= 1 ? argv[0] : "check", *title = argc >= 2 ? argv[1] : "Halo 2 Server";
+    const char *a3 = argc >= 3 ? argv[2] : "", *a4 = argc >= 4 ? argv[3] : "", *a5 = argc >= 5 ? argv[4] : "";
+    Obj d;
+    int r;
+
+    if (!(x && *x) && !(w && *w)) return 2;
+    if (!(gtk = dlopen("libgtk-3.so.0", RTLD_NOW | RTLD_GLOBAL))) return 2;
+    SYM(gtk, gtk_init_check); SYM(gtk, gtk_main); SYM(gtk, gtk_main_quit);
+    SYM(gtk, gtk_message_dialog_new); SYM(gtk, gtk_file_chooser_dialog_new); SYM(gtk, gtk_window_set_title);
+    SYM(gtk, gtk_dialog_add_button); SYM(gtk, gtk_dialog_run); SYM(gtk, gtk_widget_destroy);
+    SYM(gtk, gtk_file_chooser_get_filename); SYM(gtk, gtk_file_chooser_set_current_folder);
+    SYM(gtk, gtk_file_filter_new); SYM(gtk, gtk_file_filter_set_name); SYM(gtk, gtk_file_filter_add_pattern);
+    SYM(gtk, gtk_file_chooser_add_filter); SYM(gtk, gtk_window_new); SYM(gtk, gtk_window_set_default_size);
+    SYM(gtk, gtk_window_set_position); SYM(gtk, gtk_window_set_deletable); SYM(gtk, gtk_box_new);
+    SYM(gtk, gtk_box_pack_start); SYM(gtk, gtk_container_add); SYM(gtk, gtk_container_set_border_width);
+    SYM(gtk, gtk_label_new); SYM(gtk, gtk_label_set_text); SYM(gtk, gtk_label_set_line_wrap);
+    SYM(gtk, gtk_progress_bar_new); SYM(gtk, gtk_progress_bar_set_fraction); SYM(gtk, gtk_widget_show_all);
+    SYM(RTLD_DEFAULT, g_idle_add); SYM(RTLD_DEFAULT, g_free);
+    if (!p_gtk_init_check || !p_gtk_main || !p_gtk_main_quit || !p_gtk_message_dialog_new || !p_gtk_file_chooser_dialog_new ||
+        !p_gtk_window_set_title || !p_gtk_dialog_add_button || !p_gtk_dialog_run || !p_gtk_widget_destroy ||
+        !p_gtk_file_chooser_get_filename || !p_gtk_file_chooser_set_current_folder || !p_gtk_file_filter_new ||
+        !p_gtk_file_filter_set_name || !p_gtk_file_filter_add_pattern || !p_gtk_file_chooser_add_filter ||
+        !p_gtk_window_new || !p_gtk_window_set_default_size || !p_gtk_window_set_position || !p_gtk_window_set_deletable ||
+        !p_gtk_box_new || !p_gtk_box_pack_start || !p_gtk_container_add || !p_gtk_container_set_border_width ||
+        !p_gtk_label_new || !p_gtk_label_set_text || !p_gtk_label_set_line_wrap || !p_gtk_progress_bar_new ||
+        !p_gtk_progress_bar_set_fraction || !p_gtk_widget_show_all || !p_g_idle_add || !p_g_free)
+        return 2;
+    if (!p_gtk_init_check(NULL, NULL)) return 2;
+    if (!strcmp(kind, "check")) return 0;
+
+    if (!strcmp(kind, "info") || !strcmp(kind, "error")) {
+        d = p_gtk_message_dialog_new(NULL, 1 /* MODAL */, kind[0] == 'e' ? 3 /* ERROR */ : 0 /* INFO */, 1 /* OK */, "%s", a3);
+        p_gtk_window_set_title(d, title);
+        p_gtk_dialog_run(d);
+        p_gtk_widget_destroy(d);
+        return 0;
+    }
+    if (!strcmp(kind, "question")) {
+        d = p_gtk_message_dialog_new(NULL, 1, 2 /* QUESTION */, 0 /* NONE */, "%s", a3);
+        p_gtk_window_set_title(d, title);
+        p_gtk_dialog_add_button(d, *a5 ? a5 : "No", -9 /* NO */);
+        p_gtk_dialog_add_button(d, *a4 ? a4 : "Yes", -8 /* YES */);
+        r = p_gtk_dialog_run(d);
+        p_gtk_widget_destroy(d);
+        return r == -8 ? 0 : 1;
+    }
+    if (!strcmp(kind, "file") || !strcmp(kind, "dir")) {
+        int folder = kind[0] == 'd';
+        char *path;
+        d = p_gtk_file_chooser_dialog_new(title, NULL, folder ? 2 /* SELECT_FOLDER */ : 0 /* OPEN */,
+                                          "_Cancel", -6 /* CANCEL */, folder ? "_Select" : "_Open", -3 /* ACCEPT */, NULL);
+        if (*a3) p_gtk_file_chooser_set_current_folder(d, a3);
+        if (!folder) {
+            static const char *const pats[] = { "*.iso", "*.ISO", "*.xiso", "*.XISO" };
+            Obj f = p_gtk_file_filter_new(), all = p_gtk_file_filter_new();
+            size_t i;
+            p_gtk_file_filter_set_name(f, "Disc images (*.iso, *.xiso)");
+            for (i = 0; i < sizeof pats / sizeof pats[0]; i++) p_gtk_file_filter_add_pattern(f, pats[i]);
+            p_gtk_file_chooser_add_filter(d, f);
+            p_gtk_file_filter_set_name(all, "All files");
+            p_gtk_file_filter_add_pattern(all, "*");
+            p_gtk_file_chooser_add_filter(d, all);
+        }
+        r = p_gtk_dialog_run(d);
+        path = r == -3 ? p_gtk_file_chooser_get_filename(d) : NULL;
+        if (path) { printf("%s\n", path); p_g_free(path); }
+        p_gtk_widget_destroy(d);
+        return path ? 0 : 1;
+    }
+    if (!strcmp(kind, "progress")) {
+        pthread_t th;
+        Obj win = p_gtk_window_new(0 /* TOPLEVEL */), box = p_gtk_box_new(1 /* VERTICAL */, 10);
+        p_gtk_window_set_title(win, title);
+        p_gtk_window_set_default_size(win, 480, -1);
+        p_gtk_window_set_position(win, 1 /* CENTER */);
+        p_gtk_window_set_deletable(win, 0);         /* the setup cannot be stopped half-way */
+        p_gtk_container_set_border_width(box, 16);
+        s_pg_label = p_gtk_label_new(*a3 ? a3 : "Working...");
+        p_gtk_label_set_line_wrap(s_pg_label, 1);
+        s_pg_bar = p_gtk_progress_bar_new();
+        p_gtk_box_pack_start(box, s_pg_label, 0, 0, 0);
+        p_gtk_box_pack_start(box, s_pg_bar, 0, 0, 0);
+        p_gtk_container_add(win, box);
+        p_gtk_widget_show_all(win);
+        if (pthread_create(&th, NULL, pg_reader, NULL) != 0) return 2;
+        pthread_detach(th);
+        p_gtk_main();
+        p_gtk_widget_destroy(win);
+        return 0;
+    }
+    fprintf(stderr, "h2server -dialog: unknown kind '%s'\n", kind);
+    return 2;
+}

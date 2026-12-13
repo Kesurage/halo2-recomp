@@ -1,5 +1,5 @@
 #!/bin/sh
-# AppRun: the Halo 2 Server AppImage (2026-12-09).
+# AppRun: the Halo 2 Server AppImage (2026-12-09; GTK dialogs + read-only folder fallback 2026-12-13).
 #
 #   Halo2-Server-x86_64.AppImage          the server with its tray icon (a desktop), else in this terminal
 #   Halo2-Server-x86_64.AppImage -cli     the server in this terminal only
@@ -12,7 +12,8 @@
 #   2. no game files yet: pick the Halo 2 disc image, and the Map Pack's image too if wanted. The server sets
 #      game_files/ (and the Map Pack's maps) up from them, with a progress window.
 #   3. the app menu gets "Halo 2 Server" (tray) and "Halo 2 Server (Terminal)".
-# Dialogs: zenity or kdialog on a desktop; questions in the terminal for -cli. H2_DIR skips step 1.
+# Dialogs: zenity or kdialog on a desktop, else the server's own GTK dialogs (h2server -dialog); questions in the
+# terminal for -cli. H2_DIR skips step 1. A read-only AppImage folder: ~/.local/share/halo2-server is offered instead.
 
 HERE=$(dirname "$(readlink -f "$0")")
 BIN="$HERE/usr/bin"
@@ -35,6 +36,7 @@ if [ "$CLI" = 0 ] && [ -n "$DISPLAY$WAYLAND_DISPLAY" ]; then
     if command -v kdialog >/dev/null 2>&1 && [ -n "$KDE_FULL_SESSION$KDE_SESSION_VERSION" ]; then UI=kdialog
     elif command -v zenity >/dev/null 2>&1; then UI=zenity
     elif command -v kdialog >/dev/null 2>&1; then UI=kdialog
+    elif "$BIN/h2server" -dialog check >/dev/null 2>&1; then UI=gtk    # no zenity or kdialog: the server's own GTK dialogs
     fi
 fi
 if [ "$UI" = none ] && [ -t 0 ] && [ -t 1 ]; then UI=tty; fi
@@ -43,6 +45,7 @@ say() {     # an information message
     case "$UI" in
         zenity) zenity --info --title="$TITLE" --width=420 --text="$1" 2>/dev/null ;;
         kdialog) kdialog --title "$TITLE" --msgbox "$1" 2>/dev/null ;;
+        gtk) "$BIN/h2server" -dialog info "$TITLE" "$1" 2>/dev/null ;;
         *) printf '%s\n' "$1" >&2 ;;
     esac
 }
@@ -50,6 +53,7 @@ fail() {
     case "$UI" in
         zenity) zenity --error --title="$TITLE" --width=420 --text="$1" 2>/dev/null ;;
         kdialog) kdialog --title "$TITLE" --error "$1" 2>/dev/null ;;
+        gtk) "$BIN/h2server" -dialog error "$TITLE" "$1" 2>/dev/null ;;
         *) printf '%s\n' "$1" >&2 ;;
     esac
     exit 1
@@ -58,6 +62,7 @@ ask() {     # ask "question" "yes label" "no label": status 0 for yes
     case "$UI" in
         zenity) zenity --question --title="$TITLE" --width=460 --text="$1" --ok-label="$2" --cancel-label="$3" 2>/dev/null ;;
         kdialog) kdialog --title "$TITLE" --yesno "$1" --yes-label "$2" --no-label "$3" 2>/dev/null ;;
+        gtk) "$BIN/h2server" -dialog question "$TITLE" "$1" "$2" "$3" 2>/dev/null ;;
         tty)
             printf '%s\n  1) %s\n  2) %s\nChoose 1 or 2: ' "$1" "$2" "$3"
             read -r r
@@ -69,6 +74,7 @@ pick_dir() {    # pick_dir start: prints the folder
     case "$UI" in
         zenity) zenity --file-selection --directory --title="Choose the Halo 2 Server's folder" --filename="$1/" 2>/dev/null ;;
         kdialog) kdialog --title "Choose the Halo 2 Server's folder" --getexistingdirectory "$1" 2>/dev/null ;;
+        gtk) "$BIN/h2server" -dialog dir "Choose the Halo 2 Server's folder" "$1" 2>/dev/null ;;
         tty) printf 'Folder for the Halo 2 Server (it is made if missing): ' >&2; read -r r; printf '%s' "$r" ;;
     esac
 }
@@ -77,6 +83,7 @@ pick_iso() {    # pick_iso title start: prints the file
         zenity) zenity --file-selection --title="$1" --filename="$2/" \
                     --file-filter="Disc images (*.iso *.xiso) | *.iso *.ISO *.xiso *.XISO" --file-filter="All files | *" 2>/dev/null ;;
         kdialog) kdialog --title "$1" --getopenfilename "$2" "Disc images (*.iso *.ISO *.xiso *.XISO)" 2>/dev/null ;;
+        gtk) "$BIN/h2server" -dialog file "$1" "$2" 2>/dev/null ;;
         tty) printf '%s\nPath to the disc image (empty: none): ' "$1" >&2; read -r r; printf '%s' "$r" ;;
     esac
 }
@@ -90,6 +97,10 @@ else
     [ -f "$CFG/install-dir" ] && DIR=$(head -n 1 "$CFG/install-dir")
     if [ -z "$DIR" ] || [ ! -d "$DIR" ]; then
         HOME_DIR=$(dirname "$SELF")
+        if [ ! -w "$HOME_DIR" ] && [ ! -f "$HOME_DIR/game_files/default.xbe" ] && [ ! -f "$HOME_DIR/data/server.ini" ]; then
+            # the AppImage's folder is read-only (/opt, a mounted share, a sandbox): offer a folder of the user's own
+            HOME_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/halo2-server"
+        fi
         if [ -f "$HOME_DIR/game_files/default.xbe" ] || [ -f "$HOME_DIR/data/server.ini" ] || [ "$PASS" = 1 ] || [ "$UI" = none ]; then
             DIR=$HOME_DIR       # an install already there (or no one to ask): this folder
         elif ask "Where should the Halo 2 Server keep its files (game files, settings, logs)?
@@ -129,7 +140,7 @@ Comment=Halo 2 System Link dedicated server (tray icon)
 Exec="$q"
 Icon=halo2-server
 Terminal=false
-Categories=Game;Network;
+Categories=Game;
 EOF
 )
     if [ "$(cat "$APPS/halo2-server.desktop" 2>/dev/null)" != "$new" ]; then
@@ -142,7 +153,7 @@ Comment=Halo 2 System Link dedicated server in a terminal window
 Exec="$q" -cli
 Icon=halo2-server
 Terminal=true
-Categories=Game;Network;
+Categories=Game;
 EOF
         command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$APPS" >/dev/null 2>&1
     fi
@@ -170,6 +181,9 @@ if [ ! -f "$DIR/game_files/default.xbe" ] && [ "$UI" != none ] && [ -z "$H2_GAME
             # would close the window then (and the setup's output pipe with it)
             { run_setup | tee "$LOG" | sed -un 's/^\[SETUP\] *\([0-9][0-9]*\)% \(.*\)/\1\n# \2/p' | sed -u 's/^100$/99/'; echo 100; } |
                 zenity --progress --title="$TITLE" --width=480 --text="Setting up the game files..." --auto-close --no-cancel 2>/dev/null ;;
+        gtk)
+            { run_setup | tee "$LOG" | sed -un 's/^\[SETUP\] *\([0-9][0-9]*\)% \(.*\)/\1\n# \2/p'; } |
+                "$BIN/h2server" -dialog progress "$TITLE" "Setting up the game files..." 2>/dev/null ;;
         kdialog)
             QD=
             for q in qdbus qdbus6 qdbus-qt6 qdbus-qt5; do command -v $q >/dev/null 2>&1 && { QD=$q; break; }; done

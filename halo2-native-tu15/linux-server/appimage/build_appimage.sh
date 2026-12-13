@@ -53,7 +53,7 @@ Comment=Halo 2 System Link dedicated server
 Exec=AppRun
 Icon=halo2-server
 Terminal=false
-Categories=Game;Network;
+Categories=Game;
 EOF
 
 mkdir -p "$OUT"
