@@ -1344,7 +1344,18 @@ VkrImage *vkr_image_create(uint32_t w, uint32_t h, uint32_t levels, uint32_t lay
         }
     }
     if (flags & VKR_IMG_CUBE) ci.flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
-    if (!depth) ci.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+    {   /* Colour images mutable-format or not. Adreno drops UBWC framebuffer compression on mutable images
+         * (Moto G 5G, Adreno 619 at 2x: about 10% less GPU time a frame without the flag); this renderer never
+         * views an image in another format. Off on Qualcomm only, so other GPUs (the onn's Mali) are unchanged.
+         * VKR_MUTABLE=0 / =1 forces it either way (test). */
+        static int mut = -1;
+        if (mut < 0) {
+            const char *e = getenv("VKR_MUTABLE");
+            mut = e && e[0] ? e[0] != '0' : vkr.props.vendorID != 0x5143;
+            VKR_LOG("colour images %smutable\n", mut ? "" : "not ");
+        }
+        if (!depth && mut) ci.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+    }
     ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     pthread_mutex_lock(&g.lock);
