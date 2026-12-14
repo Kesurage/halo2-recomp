@@ -40,14 +40,17 @@ static float s_wide_full = 1.0f, s_squeeze_full = 1.0f, s_cut_amount;
  * amount): Halo 2 letterboxes its cutscenes inside the 4:3 picture, 12.5% bars leaving 16:9. While they show, the
  * camera keeps the game's 4:3 view (widening the camera showed what the shots were never framed for), the 2D layer
  * is not squeezed, and the presenter zooms the picture vertically by the same widening, so its shape is kept and
- * the bars fall outside the screen. The view follows the bars as they slide. RECOMP_HALO2_CUTSCENE_FILL=0: off. */
+ * the bars fall outside the screen. The view follows the bars as they slide. Off: the settings menu (app_menu.c),
+ * or RECOMP_HALO2_CUTSCENE_FILL=0. */
+extern int g_app_cutscene_fill;      /* app_menu.c: the menu's "Full-screen cutscenes" */
+void app_menu_frame(void);
+void app_menu_boot(void);
+void app_menu_request(void);
 void halo2_cutscene_view(float amount)
 {
-    static int rule = -1;
     float g;
-    if (rule < 0)
-        rule = !(getenv("RECOMP_HALO2_CUTSCENE_FILL") && getenv("RECOMP_HALO2_CUTSCENE_FILL")[0] == '0');
-    if (!rule || !(amount > 0.01f))
+    app_menu_frame();                   /* every frame on the render thread: a resolution chosen in the menu */
+    if (!g_app_cutscene_fill || !(amount > 0.01f))
         amount = 0.0f;
     if (amount > 1.0f)
         amount = 1.0f;
@@ -83,12 +86,6 @@ static void widescreen_boot(int w, int h)
     }
     gpu_scale_set_widescreen(aspect);
     s_wide_full = g_h2_wide_fov;
-    {   /* the crosshair in the middle of the screen (the PC's setting, h2_interp.c; the game's own sits about 5 degrees
-         * below the middle): on (the user, 2026-12-13); RECOMP_HALO2_CENTER_CROSSHAIR=0 gives the game's own */
-        extern int g_h2_center_crosshair;
-        const char *c = getenv("RECOMP_HALO2_CENTER_CROSSHAIR");
-        g_h2_center_crosshair = !(c && c[0] == '0');
-    }
     s_squeeze_full = aspect > 1.34f ? 4.0f / 3.0f / aspect : 1.0f;
     /* The PC's texture shortcuts (main.c sets this for RECOMP_GPU=d3d11, which the app does not go through):
      * without it every texture was copied and compared in full at every use, ~40% of the render thread. */
@@ -234,6 +231,7 @@ int SDL_main(int argc, char **argv)
             h = wh;
         }
         fprintf(stderr, "[APP] display %dx%d, window %dx%d\n", w, h, ww, wh);
+        app_menu_boot();                /* the saved settings (settings.txt): the resolution before widescreen_boot's 1x */
         widescreen_boot(w, h);
     }
     give_window();
@@ -278,6 +276,22 @@ int SDL_main(int argc, char **argv)
         default:
             /* keys (a keyboard, or adb's input keyevent in tests) as player 1's pad when RECOMP_KEYBOARD=1
              * (keyboard.c; the toolkit's default bindings) */
+            /* the settings menu (app_menu.c): the system Back button, or a controller's Back held with Start */
+            if (e.type == SDL_KEYDOWN && e.key.keysym.scancode == SDL_SCANCODE_AC_BACK) {
+                if (!e.key.repeat) app_menu_request();
+                break;
+            }
+            if (e.type == SDL_KEYUP && e.key.keysym.scancode == SDL_SCANCODE_AC_BACK)
+                break;
+            if (e.type == SDL_CONTROLLERBUTTONDOWN && e.cbutton.button == SDL_CONTROLLER_BUTTON_START) {
+                SDL_GameController *gc = SDL_GameControllerFromInstanceID(e.cbutton.which);
+                if (gc && SDL_GameControllerGetButton(gc, SDL_CONTROLLER_BUTTON_BACK)) {
+                    extern volatile int xbox_input_hold;
+                    xbox_input_hold = 1;    /* the game does not get the Start press */
+                    app_menu_request();
+                    break;
+                }
+            }
             if (e.type == SDL_KEYDOWN || e.type == SDL_KEYUP) {
                 extern void xbox_InputSdlEvent(const SDL_Event *ev);
                 xbox_InputSdlEvent(&e);

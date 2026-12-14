@@ -23,7 +23,7 @@ void halo2_install_root(char *buf, size_t n)
 __attribute__((weak)) void halo2_cutscene_view(float amount) { (void)amount; }   /* the Android app has its own */
 
 /* overlay.c */
-int halo2_overlay_active(void) { return 0; }
+__attribute__((weak)) int halo2_overlay_active(void) { return 0; }   /* the app: app_menu.c */
 void halo2_overlay_notice(const char *text, int ms) { (void)ms; if (text) fprintf(stderr, "[NOTICE] %s\n", text); }
 
 /* the D3D11 back end */

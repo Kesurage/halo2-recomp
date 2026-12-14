@@ -131,7 +131,7 @@ endif()
 # with H2_APP: not the server), the Vulkan renderer presenting to the window, SDL2 controllers and sound.
 option(H2_APP "build libmain.so for the Android app" OFF)
 if(H2_APP AND H2_SHADERC)
-    add_library(main SHARED ${H2_SERVER_SOURCES} ${CMAKE_CURRENT_SOURCE_DIR}/app_android.c
+    add_library(main SHARED ${H2_SERVER_SOURCES} ${CMAKE_CURRENT_SOURCE_DIR}/app_android.c ${CMAKE_CURRENT_SOURCE_DIR}/app_menu.c
         $<TARGET_OBJECTS:h2_gen> $<TARGET_OBJECTS:h2_vk> $<TARGET_OBJECTS:h2_vk_hlsl>)
     target_include_directories(main BEFORE PRIVATE ${H2_SERVER}/compat)
     target_include_directories(main PRIVATE ${H2_ROOT}/src ${H2_RECOMP_DIR} ${XBOXRECOMP_DIR}/include ${XBOXRECOMP_DIR}/src
