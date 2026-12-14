@@ -315,10 +315,10 @@ static void load_config(void)
         /* no [playlist]: Slayer with the game's own score, time and weapons on every map without vehicles (user,
          * 2026-12-08). Counted in Slayer matches on a test server: 0 vehicles on these; Foundation and Sanctuary
          * have only fixed machine-gun turrets. Out: Ascension (Banshee), Turf (Warthog) and the vehicle maps. The
-         * Map Pack ones are skipped on a server without the Map Pack (do_setup). */
+         * Map Pack ones are skipped on a server without the Map Pack (do_setup). Only the game disc and the Map
+         * Pack disc (user, 2026-12-13): Desolation and Tombstone were Xbox Live downloads, not on either disc. */
         static const char *maps[] = { "Lockout", "Midship", "Beaver Creek", "Ivory Tower", "Colossus", "Foundation",
-                                      "Warlock", "Sanctuary", "Backwash", "Elongation", "Gemini", "Desolation",
-                                      "Tombstone" };
+                                      "Warlock", "Sanctuary", "Backwash", "Elongation", "Gemini" };
         int k;
         for (k = 0; k < (int)(sizeof maps / sizeof maps[0]) && k < SRV_MAX_LIST; k++) {
             SrvEntry *e = &s_list[k];
