@@ -29,9 +29,18 @@ with zipfile.ZipFile(f"{o}/unsigned.apk", "a", zipfile.ZIP_DEFLATED) as z:
     z.write(f"{o}/stage/classes.dex", "classes.dex")
     z.write(f"{o}/stage/lib/arm64-v8a/libmain.so", "lib/arm64-v8a/libmain.so")
     # the starter list of combiner shaders the app builds at launch (copied beside the game files, app_android.c)
-    keys = os.path.join(os.path.dirname(os.path.abspath(sys.argv[2])), "../../installer/shader_keys.bin")
+    # Android's own list (android/shader_keys_android.bin, recorded on Android: its keys carry the reversed depth
+    # and the no-geometry-shader lighting bits, which the Windows list's do not), else the Windows one
+    here = os.path.dirname(os.path.abspath(sys.argv[2]))
+    keys = os.path.join(here, "../shader_keys_android.bin")
+    if not os.path.exists(keys):
+        keys = os.path.join(here, "../../installer/shader_keys.bin")
     if os.path.exists(keys):
-        z.write(keys, "assets/shader_keys.bin")
+        z.write(keys, "assets/apk_shader_keys.bin")   # app_android.c: "apk_" + the name it is copied to
+    # compiled vertex shaders recorded on Android (scripts/android_shaders.py), unpacked into the cache at launch
+    pack = os.path.join(here, "../shader_vs_pack.bin")
+    if os.path.exists(pack):
+        z.write(pack, "assets/apk_shader_vs_pack.bin")
 PY
 $BT/zipalign -p -f 4 $O/unsigned.apk $O/aligned.apk
 [ -f /root/h2a/debug.keystore ] || keytool -genkeypair -keystore /root/h2a/debug.keystore -storepass android \

@@ -129,15 +129,22 @@ int SDL_main(int argc, char **argv)
             fclose(f);
         }
     }
-    {   /* the APK's starter list of combiner shaders (assets/shader_keys.bin): beside the game files, where the
-         * renderer's shader builder reads it at launch (rc_prebuild_start), copied when missing or changed */
-        char path[1024];
-        SDL_RWops *in = SDL_RWFromFile("shader_keys.bin", "rb");
-        snprintf(path, sizeof path, "%s/shader_keys.bin", ext);
+    /* the APK's starter list of combiner shaders (assets/shader_keys.bin) and pack of compiled vertex shaders
+     * (assets/shader_vs_pack.bin): beside the game files, where the renderer reads them at launch
+     * (rc_prebuild_start), copied when missing or changed. The APK names differ ("apk_" first): SDL_RWFromFile
+     * opens a file of that name in the app's own folder before the APK's asset, so with one name the first copy
+     * would be found again and a newer list in the APK never copied. */
+    for (int asset = 0; asset < 2; asset++) {
+        static const char *const names[2] = { "shader_keys.bin", "shader_vs_pack.bin" };
+        char path[1024], from[64];
+        SDL_RWops *in;
+        snprintf(from, sizeof from, "apk_%s", names[asset]);
+        in = SDL_RWFromFile(from, "rb");
+        snprintf(path, sizeof path, "%s/%s", ext, names[asset]);
         if (in) {
             Sint64 n = SDL_RWsize(in);
             struct stat sb;
-            if (n > 0 && n < (16 << 20) && !(stat(path, &sb) == 0 && sb.st_size == n)) {
+            if (n > 0 && n < (256 << 20) && !(stat(path, &sb) == 0 && sb.st_size == n)) {
                 char *buf = (char *)malloc((size_t)n);
                 if (buf && SDL_RWread(in, buf, 1, (size_t)n) == (size_t)n) {
                     char tmpp[1100];
@@ -147,7 +154,7 @@ int SDL_main(int argc, char **argv)
                         int ok = fwrite(buf, 1, (size_t)n, f) == (size_t)n;
                         ok = !fclose(f) && ok;
                         if (ok && !rename(tmpp, path))
-                            fprintf(stderr, "[APP] shader_keys.bin: %lld bytes from the APK\n", (long long)n);
+                            fprintf(stderr, "[APP] %s: %lld bytes from the APK\n", names[asset], (long long)n);
                         else
                             remove(tmpp);
                     }

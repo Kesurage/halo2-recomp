@@ -1072,6 +1072,11 @@ static void rc_prebuild_start(void)
     if (MultiByteToWideChar(CP_ACP, 0, root, -1, wroot, MAX_PATH)) {
         _snwprintf_s(seed_path, MAX_PATH + 64, _TRUNCATE, L"%ls\\shader_keys.bin", wroot);
         seed = read_key_list(seed_path, &keys, &n, &cap);
+        {   /* the shipped vertex shaders (and any other cache entries) recorded in play */
+            wchar_t pack[MAX_PATH + 64];
+            _snwprintf_s(pack, MAX_PATH + 64, _TRUNCATE, L"%ls\\shader_vs_pack.bin", wroot);
+            gpu_pscache_import_pack(pack);
+        }
     }
     if (seed < 0)
         seed = 0;
