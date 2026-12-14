@@ -20,7 +20,7 @@ void halo2_install_root(char *buf, size_t n)
     if (!GetModuleFileNameA(NULL, buf, (DWORD)n)) return;
     if ((sl = strrchr(buf, '\\')) != NULL) *sl = 0;
 }
-void halo2_cutscene_view(float amount) { (void)amount; }
+__attribute__((weak)) void halo2_cutscene_view(float amount) { (void)amount; }   /* the Android app has its own */
 
 /* overlay.c */
 int halo2_overlay_active(void) { return 0; }
@@ -33,4 +33,22 @@ void halo2_gpu_set_blur_near(float units) { (void)units; }
 
 /* h2_mouse.c */
 void h2_mouse_live_menu(int live) { (void)live; }
+#ifdef H2_APP
+/* The app: h2_mouse.c's play mark without the mouse. The entry hook of sub_0018A300 (the look-stick turn) runs every
+ * frame a player controls a unit; called from the control update (return address 0x189BF3) it counts one update.
+ * The renderer (hud_in_play) moves the HUD to the screen's edges only while these keep coming, so menus, intros,
+ * cutscenes and the pause menu stay centred. */
+#include "gen/recomp_types.h"
+static volatile LONG s_play_updates, s_play_tick;
+void sub_0018A300_enter(void)
+{
+    if (MEM32(g_esp) != 0x00189BF3u)
+        return;
+    InterlockedExchange(&s_play_tick, (LONG)GetTickCount());
+    InterlockedIncrement(&s_play_updates);
+}
+unsigned halo2_play_updates(void) { return (unsigned)s_play_updates; }
+int halo2_in_play(void) { return GetTickCount() - (DWORD)s_play_tick < 300; }
+#else
 void sub_0018A300_enter(void) {}
+#endif

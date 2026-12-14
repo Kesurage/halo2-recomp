@@ -229,6 +229,11 @@ static void sc_barrier(VkCommandBuffer c, VkImage img, VkImageLayout from, VkIma
                          1, &b);
 }
 
+/* A cutscene's letterbox bars zoomed out of the window (the PC's gpu_present_set_vzoom, settings.c): the middle
+ * 1/z of the frame's height fills the window's. */
+static volatile float s_vzoom = 1.0f;
+void vkr_output_set_vzoom(float z) { s_vzoom = z >= 1.0f && z <= 2.0f ? z : 1.0f; }
+
 static int present_window(VkrImage *img, uint32_t w, uint32_t h)
 {
     uint32_t idx, i = s_sem_i;
@@ -263,6 +268,14 @@ static int present_window(VkrImage *img, uint32_t w, uint32_t h)
     b.srcSubresource.aspectMask = b.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
     b.srcSubresource.layerCount = b.dstSubresource.layerCount = 1;
     b.srcOffsets[1].x = (int32_t)w; b.srcOffsets[1].y = (int32_t)h; b.srcOffsets[1].z = 1;
+    {
+        float z = s_vzoom;
+        if (z > 1.0f) {
+            int32_t cut = (int32_t)((float)h * (1.0f - 1.0f / z) * 0.5f + 0.5f);
+            b.srcOffsets[0].y = cut;
+            b.srcOffsets[1].y = (int32_t)h - cut;
+        }
+    }
     b.dstOffsets[0].x = ox; b.dstOffsets[0].y = oy;
     b.dstOffsets[1].x = ox + ow; b.dstOffsets[1].y = oy + oh; b.dstOffsets[1].z = 1;
     {

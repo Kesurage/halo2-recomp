@@ -33,6 +33,37 @@ extern float g_h2_wide_fov;                     /* the 3D camera's widening (gen
 void halo2_gpu_set_ui_squeeze(float squeeze);   /* the 2D layer back into the middle 4:3 (the geometry shader) */
 void gpu_scale_set_widescreen(float picture_aspect);
 
+void vkr_output_set_vzoom(float z);
+static float s_wide_full = 1.0f, s_squeeze_full = 1.0f, s_cut_amount;
+
+/* Cutscenes fill the screen, as on the PC (settings.c halo2_cutscene_view, called by h2_interp.c with the letterbox
+ * amount): Halo 2 letterboxes its cutscenes inside the 4:3 picture, 12.5% bars leaving 16:9. While they show, the
+ * camera keeps the game's 4:3 view (widening the camera showed what the shots were never framed for), the 2D layer
+ * is not squeezed, and the presenter zooms the picture vertically by the same widening, so its shape is kept and
+ * the bars fall outside the screen. The view follows the bars as they slide. RECOMP_HALO2_CUTSCENE_FILL=0: off. */
+void halo2_cutscene_view(float amount)
+{
+    static int rule = -1;
+    float g;
+    if (rule < 0)
+        rule = !(getenv("RECOMP_HALO2_CUTSCENE_FILL") && getenv("RECOMP_HALO2_CUTSCENE_FILL")[0] == '0');
+    if (!rule || !(amount > 0.01f))
+        amount = 0.0f;
+    if (amount > 1.0f)
+        amount = 1.0f;
+    if (amount == s_cut_amount)
+        return;
+    if ((amount > 0.0f) != (s_cut_amount > 0.0f) && s_wide_full > 1.0f)
+        fprintf(stderr, "[APP] cutscene %s\n", amount > 0.0f ? "letterbox: 4:3 view zoomed to the width" : "over: widescreen view");
+    s_cut_amount = amount;
+    if (s_wide_full <= 1.0f)
+        return;                                 /* a 4:3 screen: nothing to change */
+    g = 1.0f + (s_wide_full - 1.0f) * (1.0f - amount);
+    g_h2_wide_fov = g;
+    halo2_gpu_set_ui_squeeze(amount > 0.0f ? 1.0f : s_squeeze_full);
+    vkr_output_set_vzoom(s_wide_full / g);
+}
+
 /* The PC's widescreen (settings.c widescreen_boot) at the screen's own shape: 4:3 up to 21:9 (a phone is about 20:9;
  * the user, 2026-12-10: "make the game display true widescreen on the motorola phone"; the PC stops at 16:9),
  * rendered at 1x (the Xbox resolution, made wider; render_scale.c). RECOMP_MAX_ASPECT=<w/h> caps it (test). */
@@ -51,6 +82,14 @@ static void widescreen_boot(int w, int h)
         halo2_gpu_set_ui_squeeze(4.0f / 3.0f / aspect);
     }
     gpu_scale_set_widescreen(aspect);
+    s_wide_full = g_h2_wide_fov;
+    {   /* the crosshair in the middle of the screen (the PC's setting, h2_interp.c; the game's own sits about 5 degrees
+         * below the middle): on (the user, 2026-12-13); RECOMP_HALO2_CENTER_CROSSHAIR=0 gives the game's own */
+        extern int g_h2_center_crosshair;
+        const char *c = getenv("RECOMP_HALO2_CENTER_CROSSHAIR");
+        g_h2_center_crosshair = !(c && c[0] == '0');
+    }
+    s_squeeze_full = aspect > 1.34f ? 4.0f / 3.0f / aspect : 1.0f;
     /* The PC's texture shortcuts (main.c sets this for RECOMP_GPU=d3d11, which the app does not go through):
      * without it every texture was copied and compared in full at every use, ~40% of the render thread. */
     setenv("RECOMP_GPU_PHYSICAL_TEXTURE_READS", "1", 0);
