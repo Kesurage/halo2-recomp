@@ -424,6 +424,7 @@ static struct {
     unsigned tex_gpu, tex_cpu, tex_bc, tex_direct, tex_pitch, tex_hires;
     unsigned tex_unsupported, tex_unsupported_hits;
     unsigned tex_stale_fallback, tex_soft, tex_stale_surface;
+    unsigned snap_copies, snap_shared;  /* snapshot_bound_surface: copies made, draws that shared one */
     unsigned depth_seeds, depth_samples, depth_snapshots, depth_rejected;
     unsigned stencil_samples, stencil_conversions;
     unsigned msaa_resolve_samples;
@@ -1227,7 +1228,10 @@ static void msaa_query_device(void);
 static void layout_el(RLayout *l, const char *name, VkFormat f, uint32_t slot, uint32_t off)
 {
     RInputEl *e = &l->el[l->n++];
-    snprintf(e->name, sizeof e->name, "%s", name);
+    size_t n = strlen(name);    /* per draw: a plain copy, not snprintf (1% of the GPU thread on the X55) */
+    if (n >= sizeof e->name) n = sizeof e->name - 1;
+    memcpy(e->name, name, n);
+    e->name[n] = 0;
     e->format = f;
     e->slot = slot;
     e->offset = off;

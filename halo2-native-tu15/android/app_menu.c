@@ -28,20 +28,38 @@ int gpu_scale_set_value(float scale);
 void halo2_gpu_set_hires(int on);              /* gpu/vk port part2.c: render thread */
 void texpack_set_active(int on);                /* gpu/vk/vk_tex_pack.c */
 
-int g_app_cutscene_fill = 1;                    /* app_android.c halo2_cutscene_view */
+int g_app_cutscene_fill = 1;
+int g_app_bot;                                  /* h2_bot.c bot_allowed */
+extern int g_halo2_single_vblank;               /* linux-server/server_main.c: 1 = 60 fps */                    /* app_android.c halo2_cutscene_view */
 
 typedef struct { const char *name; int value, lo, hi, step; } Setting;
-/* resolution: x100 (100 = the Xbox's 640x480 made wider, 200 = twice that each way) */
-enum { S_RES, S_HIRES, S_FOV, S_CROSS, S_BLUR, S_CUT, S_COUNT };
-static Setting s_set[S_COUNT] = {
-    { "resolution", 100, 100, 300, 50 },
+/* resolution: 0 = 1x (the Xbox's 640x480 made wider), 1 = match the display (its height over 480: a 720-line phone
+ * 1.5x). Only these two: a scale above the screen's own draws pixels it cannot show (the Moto G 5G at 2x: 2133x960
+ * for a 1600x720 screen, 78% more pixels for the same picture; user, 2026-12-14). settings.txt of older builds kept
+ * the scale x100: 100 reads as 1x, more as match display. */
+/* frame_rate: 0 = 30 fps (the game's own), 1 = 60 (a frame every vblank; smooth motion, h2_interp.c, moves the
+ * in-between frames). Retroid Pocket 5 (Adreno 650) held 60 at 2.25x with the GPU half busy; slower phones stay 30. */
+/* share_shaders: 1 = new shaders this device builds are posted to the project's form (ShaderShare.java), asked once
+ * (share_asked, saved but not a menu row: S_COUNT counts the rows, S_ALL what settings.txt keeps). */
+/* show_fps: the frame rate in the top left corner (MainActivity's text over the game, from nativeFrameCount).
+ * bot: the companion bot drives this device's player (h2_bot.c, bot_allowed reads g_app_bot); on writes
+ * data/bot.txt with the order "auto" when there is none. env.txt's H2_BOT sets it at the start (a test). */
+enum { S_RES, S_FPS, S_SHOWFPS, S_HIRES, S_FOV, S_CROSS, S_BLUR, S_CUT, S_BOT, S_SHARE, S_COUNT, S_ASKED = S_COUNT,
+       S_ALL };
+static Setting s_set[S_ALL] = {
+    { "resolution", 0, 0, 1, 1 },
+    { "frame_rate", 0, 0, 1, 1 },
+    { "show_fps", 0, 0, 1, 1 },
     { "hires_textures", 1, 0, 1, 1 },
     { "fov", 70, 60, 120, 5 },
     { "center_crosshair", 1, 0, 1, 1 },
     { "motion_blur", 0, 0, 1, 1 },
     { "cutscene_fill", 1, 0, 1, 1 },
+    { "bot", 0, 0, 1, 1 },
+    { "share_shaders", 0, 0, 1, 1 },
+    { "share_asked", 0, 0, 1, 1 },
 };
-static volatile int s_res_pending;              /* x100, 0 = none: made by app_menu_frame */
+static volatile int s_res_pending;              /* scale x100, 0 = none: made by app_menu_frame */
 static volatile int s_hires_pending;            /* 1 off, 2 on: made by app_menu_frame */
 static volatile int s_open, s_paused;
 
@@ -62,7 +80,7 @@ static void settings_save(void)
     if (!settings_path(p, sizeof p)) return;
     snprintf(tmp, sizeof tmp, "%s.tmp", p);
     if (!(f = fopen(tmp, "w"))) return;
-    for (i = 0; i < S_COUNT; i++)
+    for (i = 0; i < S_ALL; i++)
         fprintf(f, "%s=%d\n", s_set[i].name, s_set[i].value);
     if (fclose(f) == 0) rename(tmp, p);
     else remove(tmp);
@@ -70,21 +88,51 @@ static void settings_save(void)
 
 static int clampi(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
 
+/* The scale x100 that matches the display: its shorter side (the game runs landscape) over the game's 480 lines,
+ * 1x at least and 3x at most (render_scale.c's top). */
+static int match_display_x100(void)
+{
+    SDL_DisplayMode m;
+    int h;
+    if (SDL_GetDesktopDisplayMode(0, &m) != 0 || m.w <= 0 || m.h <= 0) return 100;
+    h = m.w < m.h ? m.w : m.h;
+    return clampi(h * 100 / 480, 100, 300);
+}
+static int res_x100(int v) { return v ? match_display_x100() : 100; }
+
 static void apply(int id, int boot)
 {
     int v = s_set[id].value;
     switch (id) {
     case S_RES:
-        if (!boot) s_res_pending = v;
+        if (!boot) s_res_pending = res_x100(v);
         break;
     case S_HIRES:
         if (boot) texpack_set_active(v);        /* before the first texture */
         else s_hires_pending = v ? 2 : 1;
         break;
+    case S_FPS:
+        g_halo2_single_vblank = v ? 1 : 0;      /* takes effect at the next frame, as the PC's setting */
+        if (!boot) fprintf(stderr, "[MENU] frame rate %d fps\n", v ? 60 : 30);
+        break;
     case S_FOV: g_h2_fov = v; break;
     case S_CROSS: g_h2_center_crosshair = v; break;
     case S_BLUR: halo2_gpu_set_motion_blur(v); break;
     case S_CUT: g_app_cutscene_fill = v; break;
+    case S_BOT:
+        if (v) {    /* the order file the bot reads (bot_path: <H2_DIR>/data/bot.txt); kept when there is one */
+            char p[1100];
+            const char *d = getenv("H2_DIR");
+            FILE *f;
+            if (d && *d) {
+                snprintf(p, sizeof p, "%s/data/bot.txt", d);
+                if (!(f = fopen(p, "r")) && (f = fopen(p, "w")) != NULL) fputs("auto\n", f);
+                if (f) fclose(f);
+            }
+        }
+        g_app_bot = v;
+        if (!boot) fprintf(stderr, "[MENU] bot %s\n", v ? "on (drives this player)" : "off");
+        break;
     }
 }
 
@@ -100,29 +148,38 @@ void app_menu_boot(void)
             char *eq = strchr(line, '=');
             if (!eq) continue;
             *eq = 0;
-            for (i = 0; i < S_COUNT; i++)
-                if (!strcmp(line, s_set[i].name))
-                    s_set[i].value = clampi(atoi(eq + 1), s_set[i].lo, s_set[i].hi);
+            for (i = 0; i < S_ALL; i++)
+                if (!strcmp(line, s_set[i].name)) {
+                    int v = atoi(eq + 1);
+                    if (i == S_RES && v >= 100) v = v > 100;    /* an older build's scale x100 */
+                    s_set[i].value = clampi(v, s_set[i].lo, s_set[i].hi);
+                }
         }
         fclose(f);
     }
-    if (getenv("RECOMP_GPU_SCALE") && atof(getenv("RECOMP_GPU_SCALE")) >= 1.0)
-        s_set[S_RES].value = clampi((int)(atof(getenv("RECOMP_GPU_SCALE")) * 100.0 + 0.5), 100, 300);
+    if (getenv("RECOMP_GPU_SCALE") && atof(getenv("RECOMP_GPU_SCALE")) >= 1.0)    /* a test scale, as given */
+        s_set[S_RES].value = atof(getenv("RECOMP_GPU_SCALE")) > 1.0;
     else {
         char v[16];
-        snprintf(v, sizeof v, "%.2f", s_set[S_RES].value / 100.0);
+        snprintf(v, sizeof v, "%.2f", res_x100(s_set[S_RES].value) / 100.0);
         setenv("RECOMP_GPU_SCALE", v, 1);
     }
+    if (getenv("RECOMP_HALO2_SINGLE_VBLANK"))     /* test: 1 = 60 fps, 0 = 30 */
+        s_set[S_FPS].value = getenv("RECOMP_HALO2_SINGLE_VBLANK")[0] == '1';
+    if (getenv("H2_BOT"))                       /* test: 1 = bot on */
+        s_set[S_BOT].value = getenv("H2_BOT")[0] == '1';
     if (getenv("RECOMP_HALO2_CENTER_CROSSHAIR"))
         s_set[S_CROSS].value = getenv("RECOMP_HALO2_CENTER_CROSSHAIR")[0] != '0';
     if (getenv("RECOMP_HALO2_CUTSCENE_FILL"))
         s_set[S_CUT].value = getenv("RECOMP_HALO2_CUTSCENE_FILL")[0] != '0';
     for (i = 0; i < S_COUNT; i++)
         apply(i, 1);
-    fprintf(stderr, "[MENU] settings: resolution %.2fx, hi-res textures %d, field of view %d, centred crosshair %d, "
-            "motion blur %d, full-screen cutscenes %d\n", s_set[S_RES].value / 100.0, s_set[S_HIRES].value,
+    fprintf(stderr, "[MENU] settings: resolution %s (%.2fx), %d fps, hi-res textures %d, field of view %d, centred crosshair %d, "
+            "motion blur %d, full-screen cutscenes %d, show fps %d, bot %d, share shaders %d%s\n", s_set[S_RES].value ? "match display" : "1x",
+            atof(getenv("RECOMP_GPU_SCALE")), s_set[S_FPS].value ? 60 : 30, s_set[S_HIRES].value,
             s_set[S_FOV].value, s_set[S_CROSS].value,
-            s_set[S_BLUR].value, s_set[S_CUT].value);
+            s_set[S_BLUR].value, s_set[S_CUT].value, s_set[S_SHOWFPS].value, s_set[S_BOT].value, s_set[S_SHARE].value,
+            s_set[S_ASKED].value ? "" : " (not asked yet)");
 }
 
 /* Between frames on the render thread (part6.c d3d_flip, where the PC applies its settings): hi-res textures on or
@@ -229,7 +286,7 @@ JNIEXPORT void JNICALL Java_org_halo2recomp_game_MainActivity_nativeSettingSet(J
     int i;
     (void)c;
     if (!k) return;
-    for (i = 0; i < S_COUNT; i++)
+    for (i = 0; i < S_ALL; i++)
         if (!strcmp(k, s_set[i].name)) {
             s_set[i].value = clampi((int)value, s_set[i].lo, s_set[i].hi);
             apply(i, 0);
@@ -246,4 +303,25 @@ JNIEXPORT void JNICALL Java_org_halo2recomp_game_MainActivity_nativeQuitGame(JNI
     memset(&e, 0, sizeof e);
     e.type = SDL_QUIT;
     SDL_PushEvent(&e);
+}
+
+/* one setting's value (ShaderShare.java), -1 for a name not kept */
+JNIEXPORT jint JNICALL Java_org_halo2recomp_game_MainActivity_nativeSettingValue(JNIEnv *env, jclass c, jstring name)
+{
+    const char *k = (*env)->GetStringUTFChars(env, name, NULL);
+    int i, v = -1;
+    (void)c;
+    if (!k) return -1;
+    for (i = 0; i < S_ALL; i++)
+        if (!strcmp(k, s_set[i].name)) v = s_set[i].value;
+    (*env)->ReleaseStringUTFChars(env, name, k);
+    return v;
+}
+
+/* frames presented so far (the FPS display, MainActivity) */
+JNIEXPORT jint JNICALL Java_org_halo2recomp_game_MainActivity_nativeFrameCount(JNIEnv *env, jclass c)
+{
+    extern uint32_t halo2_gpu_flip_count(void);
+    (void)env; (void)c;
+    return (jint)halo2_gpu_flip_count();
 }

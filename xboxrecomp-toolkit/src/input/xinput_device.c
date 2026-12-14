@@ -251,7 +251,18 @@ static SDL_GameController *controller_for_port_locked(DWORD port)
     SDL_GameController *controller = g_pads[port];
 
     if (!controller || !SDL_GameControllerGetAttached(controller)) {
-        refresh_controllers_locked();
+        /* An empty port is asked about many times a frame. A scan asks SDL whether each joystick is a game
+         * controller, a search of its whole mapping list: on the Powkiddy X55 (Cortex-A55) 67,000 compares a
+         * second (2026-12-14). So scan when the joystick count changes or a second has passed, not on each ask. */
+        static int last_count = -1;
+        static Uint32 last_scan;
+        int count = SDL_NumJoysticks();
+        Uint32 now = SDL_GetTicks();
+        if (controller || count != last_count || now - last_scan >= 1000u) {
+            last_count = count;
+            last_scan = now;
+            refresh_controllers_locked();
+        }
         controller = g_pads[port];
     }
     g_controller_connected[port] =

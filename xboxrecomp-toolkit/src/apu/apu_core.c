@@ -89,6 +89,11 @@ static inline uint32_t apu_mapped_ram(void)
     return (uint32_t)(g_xbox_map_size ? g_xbox_map_size : g_xbox_total_ram);
 }
 
+#if !defined(_MSC_VER)
+/* mcpx_apu_phys's per-page answers; apu_shim.h's accessors read it inline (see there). */
+volatile uint64_t mcpx_apu_phys_cache[256];
+#endif
+
 uint8_t *mcpx_apu_phys(uint64_t addr)
 {
     uint32_t a = (uint32_t)addr & 0x0FFFFFFFu;
@@ -113,6 +118,53 @@ uint8_t *mcpx_apu_phys(uint64_t addr)
      * from the window, effects played whatever the window held there (white
      * noise) and the stream played zeros. Only heap pages are recorded, so
      * the voice-array case below still holds for the image. */
+#if !defined(_MSC_VER)   /* (GCC/clang atomics; the Windows build keeps the full path) */
+    {   /* Per-page answer cache. The voice processor calls this for every register field and every sample
+         * (a fifth of the APU thread on the Powkiddy X55, 2026-12-14). Every case below is the same for a
+         * whole page except a page the title named (byte precision) and the image's first and last pages;
+         * those always take the full path. An entry holds the page, the page-map generation it was made
+         * under (g_xbox_phys_map_gen, bumped after every change) and which case it was, packed in one word
+         * so a reader on another thread never sees half of one. */
+        enum { K_RAM = 1, K_WIN = 2, K_WRAP = 3 };
+        static int cache_on = -1;    /* RECOMP_APU_PHYS_CACHE=0: off (test) -- nothing stored, so the inline
+                                      * readers in apu_shim.h always miss too */
+        uint32_t page = a >> 12, gen = __atomic_load_n(&g_xbox_phys_map_gen, __ATOMIC_ACQUIRE);
+        if (cache_on < 0) {
+            const char *ce = getenv("RECOMP_APU_PHYS_CACHE");
+            cache_on = !(ce && ce[0] == '0');
+            fprintf(stderr, "[APU] physical address cache %s\n", cache_on ? "on" : "off (RECOMP_APU_PHYS_CACHE=0)");
+        }
+        if (!cache_on)
+            goto full;
+        uint64_t e = __atomic_load_n(&mcpx_apu_phys_cache[page & 255u], __ATOMIC_RELAXED);
+        uint32_t lo, hi, ps, pe, kind;
+        if ((uint32_t)(e >> 32) == gen && (uint32_t)(e >> 2 & 0xFFFFu) == page) {
+            kind = (uint32_t)(e & 3u);
+            return kind == K_RAM ? g_apu_ram_ptr + a
+                 : kind == K_WIN ? g_apu_ram_ptr + 0x80000000u + a
+                 : g_apu_ram_ptr + (a & 0x03FFFFFFu);
+        }
+        lo = g_xbox_image_lo; hi = g_xbox_image_hi;
+        if (xbox_PhysRamPageNamed(a)) {
+            if (!xbox_PhysRamPageWholeNamed(a))
+                goto full;      /* a named page shared with something else: byte precision */
+            kind = K_RAM;       /* all inside one live named heap block */
+            __atomic_store_n(&mcpx_apu_phys_cache[page & 255u], (uint64_t)gen << 32 | (uint64_t)page << 2 | kind, __ATOMIC_RELAXED);
+            return g_apu_ram_ptr + a;
+        }
+        ps = page << 12; pe = ps + 4096u;
+        if (!(pe <= lo || ps >= hi || (ps >= lo && pe <= hi)))
+            goto full;      /* the image starts or ends inside this page */
+        kind = xbox_ContiguousPageMap()[page] ? K_WIN
+             : (a >= lo && a < hi) ? K_RAM
+             : a < xbox_ContiguousAllocatedBytes() ? K_WIN : K_WRAP;
+        __atomic_store_n(&mcpx_apu_phys_cache[page & 255u], (uint64_t)gen << 32 | (uint64_t)page << 2 | kind, __ATOMIC_RELAXED);
+        return kind == K_RAM ? g_apu_ram_ptr + a
+             : kind == K_WIN ? g_apu_ram_ptr + 0x80000000u + a
+             : g_apu_ram_ptr + (a & 0x03FFFFFFu);
+    }
+full:
+#endif
     if (xbox_PhysRamNamedAt(a))
         return g_apu_ram_ptr + a;
     /* A page the contiguous allocator handed out is the window, even where

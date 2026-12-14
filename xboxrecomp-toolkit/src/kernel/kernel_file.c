@@ -30,6 +30,7 @@
 #include <dirent.h>
 #include <fnmatch.h>
 #include <strings.h>
+#include <pthread.h>
 #endif
 
 /* Get the ANSI path from OBJECT_ATTRIBUTES (platform-independent). */
@@ -1373,11 +1374,131 @@ static int disposition_overwrites(ULONG disposition)
         || disposition == XBOX_FILE_OVERWRITE_IF;
 }
 
+/* The per-run cache maps (xboxrecomp-cachemaps-<pid>, kernel_path.c) on a folder that cannot leave a hole.
+ *
+ * Halo 2 sets the end of file of six cache maps (about 1.45 GB) at every start and writes about 660 MB of
+ * them. On a filesystem with sparse files the rest costs nothing. On exFAT (the Powkiddy X55's SD card,
+ * 2026-12-14) growing a file writes zeros to the card, 800 MB of them at every start, through Android's
+ * FUSE layer. So there the size the title set is kept here and the file grows only as the title writes it;
+ * a read past what was written gets zeros, which is what the zero fill would have put there. Keyed by inode,
+ * so every handle on the file agrees. RECOMP_CACHE_VEOF=1 / 0 forces it on / off (test). */
+#define VEOF_MAX 32
+static struct { dev_t dev; ino_t ino; long long size; } s_veof[VEOF_MAX];
+static volatile int s_veof_n;
+static pthread_mutex_t s_veof_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* 1 if files in dir take real space for a hole (checked once: a 1 MB hole, then its block count). */
+static int veof_dir_needs(const char *dir)
+{
+    static int needs = -1;
+    if (needs < 0) {
+        const char *e = getenv("RECOMP_CACHE_VEOF");
+        if (e && e[0]) {
+            needs = e[0] != '0';
+        } else {
+            char t[MAX_PATH];
+            struct stat sb;
+            int fd;
+            needs = 0;
+            snprintf(t, sizeof t, "%s/.holetest", dir);
+            fd = open(t, O_RDWR | O_CREAT | O_TRUNC, 0644);
+            if (fd >= 0) {
+                if (ftruncate(fd, 1 << 20) == 0 && fstat(fd, &sb) == 0)
+                    needs = (long long)sb.st_blocks * 512 >= (1 << 19);
+                close(fd);
+                unlink(t);
+            }
+        }
+        fprintf(stderr, "  [FILE] cache maps: %s\n", needs ? "size kept in memory (the folder has no sparse files)"
+                                                       : "sparse files");
+    }
+    return needs;
+}
+
+/* The title's end of file for this inode, or -1. */
+static long long veof_lookup(const struct stat *sb)
+{
+    long long r = -1;
+    int i;
+    if (!s_veof_n)
+        return -1;
+    pthread_mutex_lock(&s_veof_lock);
+    for (i = 0; i < s_veof_n; i++)
+        if (s_veof[i].ino == sb->st_ino && s_veof[i].dev == sb->st_dev) { r = s_veof[i].size; break; }
+    pthread_mutex_unlock(&s_veof_lock);
+    return r;
+}
+
+/* A size query: the title's end of file where it is past the host's. */
+static void veof_apply(struct stat *sb)
+{
+    long long v = veof_lookup(sb);
+    if (v > (long long)sb->st_size)
+        sb->st_size = (off_t)v;
+}
+
+/* Forget the file behind fd (it was truncated). */
+static void veof_drop_fd(int fd)
+{
+    struct stat sb;
+    int i;
+    if (!s_veof_n || fd < 0 || fstat(fd, &sb) != 0)
+        return;
+    pthread_mutex_lock(&s_veof_lock);
+    for (i = 0; i < s_veof_n; i++)
+        if (s_veof[i].ino == sb.st_ino && s_veof[i].dev == sb.st_dev) { s_veof[i] = s_veof[--s_veof_n]; break; }
+    pthread_mutex_unlock(&s_veof_lock);
+}
+
+/* Set the end of file. Returns 1 if kept here (no host change needed), 0 to ftruncate as usual. */
+static int veof_set(int fd, long long size)
+{
+    struct stat sb;
+    char link[64], path[MAX_PATH], *slash;
+    ssize_t n;
+    int i;
+    if (fd < 0 || fstat(fd, &sb) != 0 || !S_ISREG(sb.st_mode))
+        return 0;
+    if (size <= (long long)sb.st_size) {   /* shrinking: a real truncate, and nothing left to remember */
+        veof_drop_fd(fd);
+        return 0;
+    }
+    if (veof_lookup(&sb) < 0) {
+        snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+        n = readlink(link, path, sizeof path - 1);
+        if (n <= 0)
+            return 0;
+        path[n] = 0;
+        if (!strstr(path, "/xboxrecomp-cachemaps-") || !(slash = strrchr(path, '/')))
+            return 0;
+        *slash = 0;
+        if (!veof_dir_needs(path))
+            return 0;
+    }
+    pthread_mutex_lock(&s_veof_lock);
+    for (i = 0; i < s_veof_n; i++)
+        if (s_veof[i].ino == sb.st_ino && s_veof[i].dev == sb.st_dev)
+            break;
+    if (i == s_veof_n) {
+        if (s_veof_n == VEOF_MAX) {
+            pthread_mutex_unlock(&s_veof_lock);
+            return 0;
+        }
+        s_veof[i].dev = sb.st_dev;
+        s_veof[i].ino = sb.st_ino;
+        s_veof_n++;
+    }
+    s_veof[i].size = size;
+    pthread_mutex_unlock(&s_veof_lock);
+    return 1;
+}
+
 /* Finish a pending overwrite: truncate to 0. */
 static void overwrite_settle(int fd)
 {
     if (fd >= 0 && fd < FATX_PENDING_MAX && s_overwrite_pending[fd]) {
         s_overwrite_pending[fd] = 0;
+        veof_drop_fd(fd);
         if (ftruncate(fd, 0) != 0) { /* nothing more to do */ }
     }
 }
@@ -1578,6 +1699,8 @@ NTSTATUS __stdcall xbox_NtCreateFile(
         if (defer)
             flags &= ~O_TRUNC;
         fd = open(host_path, flags, 0644);
+        if (fd >= 0 && (flags & O_TRUNC))
+            veof_drop_fd(fd);
         if (fd >= 0 && fd < FATX_PENDING_MAX)
             s_overwrite_pending[fd] = (unsigned char)defer;
         else if (fd >= 0 && defer && ftruncate(fd, 0) != 0) {
@@ -1657,6 +1780,19 @@ NTSTATUS __stdcall xbox_NtReadFile(
         lseek(fd, (off_t)ByteOffset->QuadPart, SEEK_SET);
 
     ssize_t n = read(fd, Buffer, Length);
+    if (n >= 0 && (ULONG)n < Length && s_veof_n) {
+        /* past what was written of a cache map whose size is kept here (veof_set): zeros */
+        struct stat sb;
+        long long v, pos;
+        if (fstat(fd, &sb) == 0 && (v = veof_lookup(&sb)) > 0 && (pos = (long long)lseek(fd, 0, SEEK_CUR)) >= 0
+                && pos < v) {
+            long long z = (long long)(Length - (ULONG)n);
+            if (z > v - pos) z = v - pos;
+            memset((char *)Buffer + n, 0, (size_t)z);
+            lseek(fd, (off_t)(pos + z), SEEK_SET);
+            n += (ssize_t)z;
+        }
+    }
     if (n < 0) {
         XBOX_TRACE(XBOX_LOG_FILE, "NtReadFile(handle=%p) errno=%d", FileHandle, errno);
         {   /* say so: a read that fails here leaves no other trace (the Android map-cache hunt, 2026-12-10) */
@@ -1830,6 +1966,7 @@ NTSTATUS __stdcall xbox_NtQueryInformationFile(
         overwrite_settle(fd);
         if (fstat(fd, &st) != 0)
             return STATUS_UNSUCCESSFUL;
+        veof_apply(&st);
     }
 
     switch (FileInformationClass) {
@@ -1922,7 +2059,8 @@ NTSTATUS __stdcall xbox_NtSetInformationFile(
                 return STATUS_ACCESS_DENIED;
             }
             overwrite_take(fd);
-            if (ftruncate(fd, (off_t)info->EndOfFile.QuadPart) != 0)
+            if (!veof_set(fd, (long long)info->EndOfFile.QuadPart)
+                    && ftruncate(fd, (off_t)info->EndOfFile.QuadPart) != 0)
                 return STATUS_UNSUCCESSFUL;
             IoStatusBlock->Status = STATUS_SUCCESS;
             return STATUS_SUCCESS;
@@ -1944,7 +2082,10 @@ NTSTATUS __stdcall xbox_NtSetInformationFile(
                 return STATUS_ACCESS_DENIED;
             }
             overwrite_settle(fd);
+            if (fstat(fd, &st) == 0)
+                veof_apply(&st);
             if (fstat(fd, &st) == 0 && (off_t)info->EndOfFile.QuadPart < st.st_size
+                    && !veof_set(fd, (long long)info->EndOfFile.QuadPart)
                     && ftruncate(fd, (off_t)info->EndOfFile.QuadPart) != 0)
                 return STATUS_UNSUCCESSFUL;
             IoStatusBlock->Status = STATUS_SUCCESS;
@@ -2149,6 +2290,7 @@ NTSTATUS __stdcall xbox_NtQueryFullAttributesFile(
     }
     if (stat(host_path, &st) != 0)
         return STATUS_OBJECT_NAME_NOT_FOUND;
+    veof_apply(&st);
 
     unix_to_filetime(st.st_ctime, 0, &FileInformation->CreationTime);
     unix_to_filetime(st.st_atime, 0, &FileInformation->LastAccessTime);

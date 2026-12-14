@@ -392,7 +392,10 @@ int main(int argc, char **argv)
     xbox_audio_off = 1;
     xbox_input_off = 1;
 #endif
+#ifndef H2_APP
     g_halo2_single_vblank = 0;      /* 30 fps, the retail rate: the simulation ticks 30 times a second */
+#endif
+    /* the app: its Frame rate setting (app_menu.c, applied before this) chooses 30 or 60 */
     xbox_cache_share_read = 1;      /* dev parity with main.c (the co-op resync reads its own checkpoint) */
 
     memset(&sa, 0, sizeof sa);

@@ -15,6 +15,7 @@ import android.view.ViewGroup;
 import android.view.Window;
 import android.view.WindowManager;
 import android.widget.LinearLayout;
+import android.widget.ScrollView;
 import android.widget.TextView;
 import org.libsdl.app.SDLActivity;
 import org.libsdl.app.SDLControllerManager;
@@ -24,11 +25,16 @@ import org.libsdl.app.SDLControllerManager;
 public class MainActivity extends SDLActivity {
     private static MainActivity sSelf;
     private SettingsMenu mMenu;
+    private TextView mFps;
+    private int mFpsFrames;
+    private long mFpsAt;
 
     /* app_menu.c */
     static native void nativeMenuShown(boolean on);
     static native String nativeSettingsGet();
     static native void nativeSettingSet(String name, int value);
+    static native int nativeSettingValue(String name);
+    static native int nativeFrameCount();
     static native void nativeQuitGame();
     /* app_texpack.c: the hi-res texture pack installer (TexturePackJob) */
     static native String nativeTexPackParts();
@@ -62,6 +68,45 @@ public class MainActivity extends SDLActivity {
         super.onCreate(state);
         sSelf = this;
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);   /* no screen-off mid-match */
+        ShaderShare.start();
+        fpsStart();
+    }
+
+    /* The menu's Display FPS: frames shown per second (the renderer's presents, nativeFrameCount), in the top left
+     * corner over the game, twice a second. Green at 55 and up, yellow from 28, red below (the PC's debug counter). */
+    private void fpsStart() {
+        mFps = new TextView(this);
+        mFps.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15);
+        mFps.setTypeface(Typeface.DEFAULT_BOLD);
+        mFps.setShadowLayer(3f, 1f, 1f, Color.BLACK);
+        int p = (int) TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, 6, getResources().getDisplayMetrics());
+        mFps.setPadding(p, p / 2, p, p / 2);
+        mFps.setBackgroundColor(0x66000000);
+        mFps.setVisibility(android.view.View.GONE);
+        android.widget.FrameLayout.LayoutParams lp = new android.widget.FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.START);
+        lp.leftMargin = lp.topMargin = 2 * p;
+        addContentView(mFps, lp);
+        mFps.postDelayed(new Runnable() {
+            @Override public void run() {
+                int on, frames;
+                try { on = nativeSettingValue("show_fps"); frames = nativeFrameCount(); }
+                catch (Throwable t) { on = 0; frames = 0; }
+                long now = android.os.SystemClock.uptimeMillis();
+                if (on == 1) {
+                    if (mFpsAt != 0 && now > mFpsAt) {
+                        int fps = Math.round((frames - mFpsFrames) * 1000f / (now - mFpsAt));
+                        mFps.setText(fps + " FPS");
+                        mFps.setTextColor(fps >= 55 ? 0xFF5AE66E : fps >= 28 ? 0xFFFAD23C : 0xFFFA5046);
+                        mFps.setVisibility(android.view.View.VISIBLE);
+                    }
+                } else if (mFps.getVisibility() != android.view.View.GONE)
+                    mFps.setVisibility(android.view.View.GONE);
+                mFpsFrames = frames;
+                mFpsAt = now;
+                mFps.postDelayed(this, 500);
+            }
+        }, 500);
     }
 
     /* The menu takes the window focus: SDL would take that as the app going to the background (the game's window
@@ -74,11 +119,23 @@ public class MainActivity extends SDLActivity {
 
     /* from the game's SDL thread (app_menu.c app_menu_request) */
     public static void openMenu() {
+        show(false);
+    }
+
+    /* ShaderShare's question, once: false while another menu is open (it asks again later) */
+    static boolean askShareShaders() {
+        MainActivity a = sSelf;
+        if (a == null || (a.mMenu != null && a.mMenu.isShowing())) return false;
+        show(true);
+        return true;
+    }
+
+    private static void show(final boolean ask) {
         final MainActivity a = sSelf;
         if (a == null) return;
         a.runOnUiThread(() -> {
             if (a.mMenu != null && a.mMenu.isShowing()) return;
-            a.mMenu = new SettingsMenu(a);
+            a.mMenu = new SettingsMenu(a, ask);
             Window w = a.mMenu.getWindow();
             /* added without focus so the system bars stay hidden, given the game's full-screen look, then focus */
             if (w != null) w.addFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE);
@@ -109,13 +166,16 @@ public class MainActivity extends SDLActivity {
         private int mSel;
         private boolean mQuitAsk;
         private TextView mHelp;
+        private ScrollView mScroll;
         private long mStickAt;
         private Runnable mTick;
         private boolean mPackAsk;
+        private final boolean mShareAsk;        /* the one-time "share new shaders?" question, not the settings */
 
-        SettingsMenu(MainActivity a) {
+        SettingsMenu(MainActivity a, boolean shareAsk) {
             super(a);
             mAct = a;
+            mShareAsk = shareAsk;
             requestWindowFeature(Window.FEATURE_NO_TITLE);
             setCanceledOnTouchOutside(true);
         }
@@ -127,19 +187,25 @@ public class MainActivity extends SDLActivity {
         private static String label(String key) {
             switch (key) {
             case "resolution": return "Resolution";
+            case "frame_rate": return "Frame rate";
             case "hires_textures": return "Hi-res textures";
             case "fov": return "Field of view";
             case "center_crosshair": return "Centred crosshair";
             case "motion_blur": return "Motion blur";
             case "cutscene_fill": return "Full-screen cutscenes";
+            case "share_shaders": return "Share new shaders";
+            case "show_fps": return "Display FPS";
+            case "bot": return "Bot";
             default: return key;
             }
         }
 
         private static String help(String key) {
             switch (key) {
-            case "resolution": return "How sharp the 3D view is: 1x is the Xbox's own size made wider. Higher costs more GPU; "
-                    + "the game steps down by itself if the GPU falls behind.";
+            case "resolution": return "How sharp the 3D view is. 1x: the Xbox's own size made wider (fastest). Match display: "
+                    + "as sharp as this screen; costs more GPU, and the game steps down by itself if the GPU falls behind.";
+            case "frame_rate": return "30: the game's own rate. 60: twice as many frames, with smooth motion between the "
+                    + "game's updates; needs a fast GPU (the resolution steps down by itself if it falls behind).";
             case "hires_textures": return "On: the texture pack's sharper textures (the pack goes in the game's "
                     + "textures folder). They load in the background, so a new area shows the game's own for a moment.";
             case "fov": return "How wide the view is, in degrees across a 4:3 picture. 70 is the game's own.";
@@ -147,16 +213,23 @@ public class MainActivity extends SDLActivity {
                     + "Off: the game's own, a little below the middle.";
             case "motion_blur": return "Blurs the world as the camera turns. The HUD and your weapon stay sharp.";
             case "cutscene_fill": return "On: cutscenes fill the screen (their black bars fall outside it). Off: the game's own bars.";
+            case "share_shaders": return SHARE_HELP;
+            case "show_fps": return "Shows the frame rate (frames per second) in the top left corner while you play.";
+            case "bot": return "Yes: the bot plays as you (moves, aims and fights by itself; your controls are ignored). "
+                    + "No: you play. Changes right away.";
             default: return "";
             }
         }
 
+        private static final String SHARE_HELP = "On: shaders this device builds that the game does not ship with are sent "
+                + "to the project in the background, so a later version builds them at the start instead of mid-game. "
+                + "Only the shader's settings are sent: nothing about you or this device.";
+
         private static String valueText(Row r) {
             switch (r.key) {
-            case "resolution": {
-                int v = r.value;
-                return (v % 100 == 0 ? String.valueOf(v / 100) : String.format(java.util.Locale.US, "%.1f", v / 100.0)) + "x";
-            }
+            case "resolution": return r.value != 0 ? "Match display" : "1x";
+            case "frame_rate": return r.value != 0 ? "60 fps" : "30 fps";
+            case "bot": return r.value != 0 ? "Yes" : "No";
             case "fov": return r.value + "°" + (r.value == 70 ? " (game's own)" : "");
             default: return r.value != 0 ? "On" : "Off";
             }
@@ -170,7 +243,16 @@ public class MainActivity extends SDLActivity {
             w.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
             w.setDimAmount(0.45f);
 
-            for (String part : nativeSettingsGet().split(";")) {
+            if (mShareAsk) {
+                Row yes = new Row();
+                yes.key = "share_yes"; yes.label = "Yes, share them"; yes.action = true; yes.help = SHARE_HELP;
+                Row no = new Row();
+                no.key = "share_no"; no.label = "No";  no.action = true;
+                no.help = "Nothing is sent. You can change this later in the settings (Share new shaders).";
+                mRows.add(yes);
+                mRows.add(no);
+            }
+            for (String part : mShareAsk ? new String[0] : nativeSettingsGet().split(";")) {
                 int eq = part.indexOf('=');
                 if (eq <= 0) continue;
                 String[] v = part.substring(eq + 1).split(",");
@@ -185,18 +267,20 @@ public class MainActivity extends SDLActivity {
                 r.step = Integer.parseInt(v[3]);
                 mRows.add(r);
             }
-            Row pack = new Row();
-            pack.key = "texture_pack"; pack.label = "Hi-res texture pack"; pack.action = true;
-            pack.help = "Downloads the hi-res texture pack from GitHub (the PC's pack, made smaller for this device as it "
-                    + "unpacks; about 1.7 GB once installed). You can keep playing; it resumes if stopped.";
-            mRows.add(pack);
-            Row resume = new Row();
-            resume.key = "resume"; resume.label = "Resume"; resume.help = "Back to the game."; resume.action = true;
-            Row quit = new Row();
-            quit.key = "quit"; quit.label = "Quit game";
-            quit.help = "Closes Halo 2. Campaign progress since the last checkpoint is lost."; quit.action = true;
-            mRows.add(resume);
-            mRows.add(quit);
+            if (!mShareAsk) {
+                Row pack = new Row();
+                pack.key = "texture_pack"; pack.label = "Hi-res texture pack"; pack.action = true;
+                pack.help = "Downloads the hi-res texture pack from GitHub (the PC's pack, made smaller for this device as it "
+                        + "unpacks; about 1.7 GB once installed). You can keep playing; it resumes if stopped.";
+                mRows.add(pack);
+                Row resume = new Row();
+                resume.key = "resume"; resume.label = "Resume"; resume.help = "Back to the game."; resume.action = true;
+                Row quit = new Row();
+                quit.key = "quit"; quit.label = "Quit game";
+                quit.help = "Closes Halo 2. Campaign progress since the last checkpoint is lost."; quit.action = true;
+                mRows.add(resume);
+                mRows.add(quit);
+            }
 
             LinearLayout panel = new LinearLayout(getContext());
             panel.setOrientation(LinearLayout.VERTICAL);
@@ -209,13 +293,31 @@ public class MainActivity extends SDLActivity {
             panel.setBackground(bg);
 
             TextView title = new TextView(getContext());
-            title.setText("SETTINGS");
+            title.setText(mShareAsk ? "SHARE NEW SHADERS?" : "SETTINGS");
             title.setTextColor(C_TITLE);
             title.setTypeface(Typeface.DEFAULT_BOLD);
             title.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 22);
             title.setLetterSpacing(0.12f);
             title.setPadding(0, 0, 0, (int) dp(10));
             panel.addView(title);
+
+            /* the rows scroll when the screen is too short for them all (a 1080-line handheld at 360 dpi, a
+             * 720-line phone): the title, help and keys stay in view, and the chosen row is scrolled to */
+            final int screenH = mAct.getResources().getDisplayMetrics().heightPixels;
+            final int rowsMax = (int) Math.max(dp(120), screenH * 0.94f - dp(165));
+            LinearLayout rowsBox = new LinearLayout(getContext());
+            rowsBox.setOrientation(LinearLayout.VERTICAL);
+            mScroll = new ScrollView(getContext()) {
+                @Override
+                protected void onMeasure(int wSpec, int hSpec) {
+                    super.onMeasure(wSpec, MeasureSpec.makeMeasureSpec(rowsMax, MeasureSpec.AT_MOST));
+                }
+            };
+            mScroll.setVerticalScrollBarEnabled(true);
+            mScroll.setFocusable(false);        /* the dialog's own keys move the selection, not Android's focus */
+            mScroll.setDescendantFocusability(ViewGroup.FOCUS_BLOCK_DESCENDANTS);
+            mScroll.addView(rowsBox);
+            panel.addView(mScroll);
 
             for (int i = 0; i < mRows.size(); i++) {
                 final Row r = mRows.get(i);
@@ -238,7 +340,7 @@ public class MainActivity extends SDLActivity {
                     return true;
                 });
                 r.view = t;
-                panel.addView(t);
+                rowsBox.addView(t);
             }
             mHelp = new TextView(getContext());
             mHelp.setTextColor(C_HELP);
@@ -258,7 +360,7 @@ public class MainActivity extends SDLActivity {
             setContentView(panel);
             int width = (int) Math.min(dp(560), mAct.getResources().getDisplayMetrics().widthPixels * 0.9f);
             w.setLayout(width, ViewGroup.LayoutParams.WRAP_CONTENT);
-            mSel = mRows.size() - 2;   /* Resume */
+            mSel = mShareAsk ? 0 : mRows.size() - 2;   /* Yes, or Resume */
             mTick = new Runnable() {    /* the pack's progress, while the menu is open */
                 @Override public void run() {
                     if (!isShowing()) return;
@@ -296,6 +398,13 @@ public class MainActivity extends SDLActivity {
                 r.view.setBackgroundColor(sel ? C_SEL_BG : Color.TRANSPARENT);
             }
             mHelp.setText(mRows.get(mSel).help);
+            final TextView sv = mRows.get(mSel).view;
+            if (mScroll != null && sv != null)
+                mScroll.post(() -> {    /* keep the chosen row in view */
+                    int top = sv.getTop(), bottom = sv.getBottom(), y = mScroll.getScrollY(), h = mScroll.getHeight();
+                    if (top < y) mScroll.smoothScrollTo(0, top);
+                    else if (bottom > y + h) mScroll.smoothScrollTo(0, bottom - h);
+                });
         }
 
         private void change(int dir) {
@@ -313,6 +422,12 @@ public class MainActivity extends SDLActivity {
             Row r = mRows.get(mSel);
             if (!r.action) { change(1); return; }
             if (r.key.equals("resume")) { dismiss(); return; }
+            if (r.key.equals("share_yes") || r.key.equals("share_no")) {
+                nativeSettingSet("share_shaders", r.key.equals("share_yes") ? 1 : 0);
+                nativeSettingSet("share_asked", 1);
+                dismiss();
+                return;
+            }
             if (r.key.equals("texture_pack")) {
                 if (TexturePackJob.state == TexturePackJob.RUNNING) {
                     if (!mPackAsk) { mPackAsk = true; return; }
@@ -388,7 +503,10 @@ public class MainActivity extends SDLActivity {
                 break;
             case KeyEvent.KEYCODE_BUTTON_B: case KeyEvent.KEYCODE_BACK: case KeyEvent.KEYCODE_BUTTON_START:
             case KeyEvent.KEYCODE_ESCAPE: case KeyEvent.KEYCODE_X:
-                if (ev.getRepeatCount() == 0) dismiss();
+                if (ev.getRepeatCount() == 0) {
+                    if (mShareAsk) nativeSettingSet("share_asked", 1);     /* closed: a no */
+                    dismiss();
+                }
                 return true;
             default:
                 return true;

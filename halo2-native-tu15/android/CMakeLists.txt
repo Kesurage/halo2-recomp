@@ -38,6 +38,9 @@ set(XBOXRECOMP_BUILD_D3D8 OFF CACHE BOOL "" FORCE)
 include_directories(${XBOXRECOMP_DIR}/src/d3d)
 # bionic's FORTIFY memcpy/memset are overloadable and reject the volatile guest pointers (XBOX_PTR) the code passes
 string(APPEND CMAKE_C_FLAGS " -U_FORTIFY_SOURCE")
+# line tables only (no code change; the APK copy is stripped): simpleperf names inlined functions and lines
+string(APPEND CMAKE_C_FLAGS " -gline-tables-only")
+string(APPEND CMAKE_CXX_FLAGS " -gline-tables-only")
 # H2_TLS_IE: the guest registers (__thread) with initial-exec access. In libmain.so (loaded by the app at run time)
 # the default is TLS descriptors through the loader's dynamic resolver: a call on every register access.
 option(H2_TLS_IE "initial-exec TLS for the guest registers" OFF)
@@ -45,6 +48,21 @@ if(H2_TLS_IE)
     string(APPEND CMAKE_C_FLAGS " -ftls-model=initial-exec")
     string(APPEND CMAKE_CXX_FLAGS " -ftls-model=initial-exec")
 endif()
+# H2_TLS_LD (off): local-dynamic TLS instead. Initial-exec is refused by Android's loader in a dlopen'ed
+# library, and each guest register is its own TLS descriptor, so a recompiled function called the loader's resolver
+# once per register it touched (13% of the game thread on a Moto G Stylus and the X55). Local-dynamic resolves the
+# module's TLS block once per function and reaches every register at a link-time offset from it. LLVM generates it
+# on AArch64 only with -aarch64-elf-ldtls-generation; -Bsymbolic keeps the registers non-preemptible for the linker.
+option(H2_TLS_LD "local-dynamic TLS for the guest registers (needs a linker with AArch64 TLSLD relocations; NDK r27c lld has none)" OFF)
+if(H2_TLS_LD AND NOT H2_TLS_IE)
+    string(APPEND CMAKE_C_FLAGS " -ftls-model=local-dynamic -mllvm -aarch64-elf-ldtls-generation=1")
+    string(APPEND CMAKE_CXX_FLAGS " -ftls-model=local-dynamic -mllvm -aarch64-elf-ldtls-generation=1")
+    string(APPEND CMAKE_SHARED_LINKER_FLAGS " -Wl,-Bsymbolic")
+endif()
+# Calls between this library's own functions bind inside it: every function is exported (default visibility), so
+# a call from one source file to another went through a PLT stub and the GOT (3-5% of each busy thread on the X55,
+# 2026-12-14). Nothing outside libmain.so replaces its functions.
+string(APPEND CMAKE_SHARED_LINKER_FLAGS " -Wl,-Bsymbolic-functions")
 add_subdirectory(${XBOXRECOMP_DIR} ${CMAKE_BINARY_DIR}/xboxrecomp)
 
 file(GLOB H2_GEN_SOURCES CONFIGURE_DEPENDS "${H2_RECOMP_DIR}/gen/*.c")
@@ -87,6 +105,11 @@ set(H2_SERVER_SOURCES
     ${H2_SERVER}/disc_setup.c
 )
 find_package(OpenSSL REQUIRED)
+# the generated code's work tree may call hooks this branch does not have yet (h2_buttons.c, 2026-12-14):
+# empty ones (android/hooks_stub.c) until the branch has that file
+if(NOT EXISTS ${H2_ROOT}/src/h2_buttons.c)
+  list(APPEND H2_SERVER_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/hooks_stub.c)
+endif()
 add_executable(h2server ${H2_SERVER_SOURCES} $<TARGET_OBJECTS:h2_gen>)
 target_include_directories(h2server BEFORE PRIVATE ${H2_SERVER}/compat)
 target_include_directories(h2server PRIVATE ${H2_ROOT}/src ${H2_RECOMP_DIR} ${XBOXRECOMP_DIR}/include ${XBOXRECOMP_DIR}/src ${XBOXRECOMP_DIR}/src/kernel
@@ -174,6 +197,12 @@ static const unsigned long long TP_BYTES[TP_PARTS] = { ${_tp_bytes}};
     target_link_libraries(main PRIVATE xboxrecomp OpenSSL::Crypto ${H2_SDL2}/lib/libSDL2.a
         ${H2_SHADERC}/obj/local/arm64-v8a/libshaderc_combined.a vulkan android log m dl GLESv2 EGL OpenSLES c++_static c++abi)
     target_link_options(main PRIVATE -Wl,--no-dependent-libraries -Wl,--no-undefined)
+    # H2_CALLPROF (test, off): count getenv/memcmp/memcpy calls by caller (callprof.c), printed every 10 s
+    option(H2_CALLPROF "test: count getenv/memcmp/memcpy calls by caller" OFF)
+    if(H2_CALLPROF)
+        target_sources(main PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/callprof.c)
+        target_link_options(main PRIVATE -Wl,--wrap=getenv -Wl,--wrap=memcmp -Wl,--wrap=memcpy)
+    endif()
 endif()
 # the Windows sources' #pragma comment(lib, "ws2_32.lib") etc.: lld honours them on ELF unless told not to
 target_link_options(h2server PRIVATE -Wl,--no-dependent-libraries)

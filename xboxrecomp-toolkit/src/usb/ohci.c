@@ -1544,8 +1544,12 @@ static DWORD WINAPI ohci_thread(LPVOID unused)
         /* Operational is HCFS == 10b in bits 7:6. Interrupting a controller
          * the driver has not started yet is not a test of anything. */
         if ((control & 0xC0u) != 0x80u) {
-            if (++waited > 1500)              /* 30 s and it never started */
-                break;
+            /* Keep waiting: a slow device (Powkiddy X55, RK3566 loading from an SD card) starts the driver
+             * after more than 30 s, and a thread that gave up then left the title with no pad at all. */
+            if (++waited == 1500) {
+                fprintf(stderr, "  [OHCI0] driver not started after 30 s; still waiting\n");
+                fflush(stderr);
+            }
             continue;
         }
         if (!(enable & INTR_MIE))

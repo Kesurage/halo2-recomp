@@ -392,9 +392,16 @@ static int rtlog_on(void)
            (s_probe_armed && s_gen >= s_probe_armed && s_gen < s_probe_armed + 2);
 }
 
+/* The draw being prepared samples this surface's snapshot (snapshot_bound_surface); cleared by its write. */
+static Surf *s_snap_draw;
 /* The bound depth surface took part in the draw just counted in s_wserial. */
 static void note_depth_use(void)
 {
+    /* a write by a draw that read the target's snapshot, right after the write the snapshot stands for: the
+     * snapshot still stands for "the target, apart from draws that read it" (see snapshot_bound_surface) */
+    if (s_snap_draw && s_snap_draw == s_cur && s_cur->snap_wserial + 1 == s_cur->wserial)
+        s_cur->snap_wserial = s_cur->wserial;
+    s_snap_draw = NULL;
     if (s_cur_depth) {
         s_cur_depth->zserial = s_wserial;
         s_cur_depth->bound_gen = s_gen;
@@ -1926,6 +1933,7 @@ static int s_texture_hard_reject;
 
 static VkImageView snapshot_bound_surface(Surf *s)
 {
+    int fresh = !s->sample_copy;
     if (!s->sample_copy) {
         /* the surface's own size, levels and format, sampled only */
         s->sample_copy = vkr_image_create(s->tex->w, s->tex->h, s->tex->levels, s->tex->layers,
@@ -1939,10 +1947,58 @@ static VkImageView snapshot_bound_surface(Surf *s)
             return VK_NULL_HANDLE;
         }
     }
+    /* VKR_SNAP_SHARE=1 (test, default off; <H2_DIR>/snapshare.txt switches it while running): draws in a row that each read the target they draw into (Halo 2's
+     * screen-space effects, 2-8 a frame in a match) share one copy made before the first, instead of a copy each.
+     * A copy ends the render pass: on a tiled GPU each stored the whole picture and its depth and loaded them
+     * again, ~1.4 ms at 1600x720 on the Moto G 5G's Adreno 619 (11-15% of its GPU time in a match, 2026-12-14).
+     * Each such draw then sees the picture without the others of its run, as engines with one screen grab a
+     * frame do. Any other write to the target, or a new frame, makes a fresh copy. Off by default: in matches
+     * (2026-12-14) a frame mostly made one copy (nothing to share); runs of 8 came only with water filling the
+     * view, and the picture with sharing on was not yet compared there. */
+    {
+        static int share = -1;
+        static unsigned checked_gen, frame_gen, frame_n, multi_frames, multi_reads, most;
+        if (frame_gen != s_gen) {               /* reads of the bound target per frame: runs of them are water */
+            if (frame_n >= 2) { multi_frames++; multi_reads += frame_n; }
+            if (frame_n > most) most = frame_n;
+            frame_gen = s_gen;
+            frame_n = 0;
+        }
+        frame_n++;
+        if (share < 0) { const char *e = getenv("VKR_SNAP_SHARE"); share = e && e[0] == '1'; }
+        if (s_gen - checked_gen >= 300) {       /* every ~10 s: counts, and <H2_DIR>/snapshare.txt (0/1, test A/B) */
+            const char *d = getenv("H2_DIR");
+            char p[600];
+            FILE *f;
+            checked_gen = s_gen;
+            if (d && snprintf(p, sizeof p, "%s/snapshare.txt", d) < (int)sizeof p && (f = fopen(p, "r"))) {
+                int c = fgetc(f);
+                fclose(f);
+                if ((c == '0' || c == '1') && share != c - '0') {
+                    share = c - '0';
+                    fprintf(stderr, "[GPU-VK] target snapshot sharing %s\n", share ? "on" : "off");
+                }
+            }
+            if (multi_frames || share)
+                fprintf(stderr, "[GPU-VK] target snapshots: %u copies, %u draws shared one (sharing %s); "
+                        "last ~10 s: %u frames read the target 2+ times (%u reads, most %u)\n",
+                        s_st.snap_copies, s_st.snap_shared, share ? "on" : "off", multi_frames, multi_reads, most);
+            multi_frames = multi_reads = most = 0;
+        }
+        if (share && !fresh && s->snap_gen == s_gen && s->snap_wserial == s->wserial && s->wserial) {
+            s_snap_draw = s;
+            s_st.snap_shared++;
+            return s->sample_copy_srv;
+        }
+    }
     surf_resolve_raw(s);
     rs_targets(NULL, VK_NULL_HANDLE, NULL, VK_NULL_HANDLE);
     vkr_image_copy(s->sample_copy, 0, 0, 0, 0, s->tex, 0, 0, 0, 0, s->tex->w, s->tex->h);
     restore_targets();
+    s->snap_wserial = s->wserial;
+    s->snap_gen = s_gen;
+    s_snap_draw = s;
+    s_st.snap_copies++;
     return s->sample_copy_srv;
 }
 

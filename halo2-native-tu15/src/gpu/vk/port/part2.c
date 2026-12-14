@@ -12,6 +12,8 @@ typedef struct {
     VkImageView guest_srv;
     VkrImage *sample_copy;
     VkImageView sample_copy_srv;
+    uint64_t snap_wserial;          /* wserial the sample_copy stands for (snapshot_bound_surface) */
+    unsigned snap_gen;              /* s_gen it was made in */
     uint8_t *guest_shadow;
     size_t guest_shadow_bytes;
     GuestSpanIdentity identity;

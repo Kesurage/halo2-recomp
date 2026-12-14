@@ -1197,11 +1197,12 @@ static RLayout *vfetch_layout(Vsh *v, const Nv2aXVsBatch *b)
     for (k = 0; k < v->nin; k++) {
         const Nv2aXVsInput *in = &b->in[k];
         VkFormat f = vfetch_format(in->conv);
-        char name[16];
+        static const char *const names[16] = { "ATTR0", "ATTR1", "ATTR2", "ATTR3", "ATTR4", "ATTR5", "ATTR6", "ATTR7",
+                                               "ATTR8", "ATTR9", "ATTR10", "ATTR11", "ATTR12", "ATTR13", "ATTR14",
+                                               "ATTR15" };
         if (f == VK_FORMAT_UNDEFINED)
             return NULL;
-        snprintf(name, sizeof name, "ATTR%u", k);
-        layout_el(&el, name, f, in->stream, in->offset);
+        layout_el(&el, names[k], f, in->stream, in->offset);
         key = (key ^ ((uint64_t)f | (uint64_t)in->stream << 8
                       | (uint64_t)in->offset << 16)) * 1099511628211ull;
     }

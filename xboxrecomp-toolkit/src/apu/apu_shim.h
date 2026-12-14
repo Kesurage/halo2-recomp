@@ -103,32 +103,57 @@ uint8_t *mcpx_apu_phys(uint64_t addr);
 /* Which case of mcpx_apu_phys resolved an address, for trace lines. */
 const char *mcpx_apu_phys_class(uint64_t addr);
 
+/* The cached answer of mcpx_apu_phys, inline: the voice processor reads a voice's fields and samples through
+ * these accessors millions of times a second, and on the Powkiddy X55 (Cortex-A55) the call alone was a tenth
+ * of a core (2026-12-14). A miss, a named page shared with something else, or RAM above 64 MB takes the call. */
+#if !defined(_MSC_VER)
+extern volatile uint64_t mcpx_apu_phys_cache[256];
+extern volatile uint32_t g_xbox_phys_map_gen;
+static inline uint8_t *mcpx_apu_phys_fast(uint64_t addr) {
+    uint32_t a = (uint32_t)addr & 0x0FFFFFFFu;
+    if (a < (64u << 20)) {
+        uint32_t page = a >> 12;
+        uint64_t e = __atomic_load_n(&mcpx_apu_phys_cache[page & 255u], __ATOMIC_RELAXED);
+        if ((uint32_t)(e >> 32) == __atomic_load_n(&g_xbox_phys_map_gen, __ATOMIC_ACQUIRE)
+                && (uint32_t)(e >> 2 & 0xFFFFu) == page) {
+            uint32_t k = (uint32_t)(e & 3u);
+            return k == 1u ? g_apu_ram_ptr + a
+                 : k == 2u ? g_apu_ram_ptr + 0x80000000u + a
+                 : g_apu_ram_ptr + (a & 0x03FFFFFFu);
+        }
+    }
+    return mcpx_apu_phys(addr);
+}
+#else
+#define mcpx_apu_phys_fast mcpx_apu_phys
+#endif
+
 /* Little-endian physical memory reads */
 static inline uint32_t ldl_le_phys(void *as, hwaddr addr) {
     (void)as;
-    return *(uint32_t *)mcpx_apu_phys(addr);
+    return *(uint32_t *)mcpx_apu_phys_fast(addr);
 }
 static inline uint16_t lduw_le_phys(void *as, hwaddr addr) {
     (void)as;
-    return *(uint16_t *)mcpx_apu_phys(addr);
+    return *(uint16_t *)mcpx_apu_phys_fast(addr);
 }
 static inline uint8_t ldub_phys(void *as, hwaddr addr) {
     (void)as;
-    return *(uint8_t *)mcpx_apu_phys(addr);
+    return *(uint8_t *)mcpx_apu_phys_fast(addr);
 }
 
 /* Little-endian physical memory writes */
 static inline void stl_le_phys(void *as, hwaddr addr, uint32_t val) {
     (void)as;
-    *(uint32_t *)mcpx_apu_phys(addr) = val;
+    *(uint32_t *)mcpx_apu_phys_fast(addr) = val;
 }
 static inline void stw_le_phys(void *as, hwaddr addr, uint16_t val) {
     (void)as;
-    *(uint16_t *)mcpx_apu_phys(addr) = val;
+    *(uint16_t *)mcpx_apu_phys_fast(addr) = val;
 }
 static inline void stb_phys(void *as, hwaddr addr, uint8_t val) {
     (void)as;
-    *(uint8_t *)mcpx_apu_phys(addr) = val;
+    *(uint8_t *)mcpx_apu_phys_fast(addr) = val;
 }
 
 /* Stub address space - just passed to ldl_le_phys etc. (ignored) */

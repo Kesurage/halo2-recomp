@@ -366,6 +366,13 @@ static int bot_allowed(void)
      * (Y, h2_bot.c addbot), which writes bot2..4.txt; a normal start clears those left from the last time */
     return 1;
 #endif
+#ifdef H2_APP
+    {   /* the Android app: the settings menu's Bot row (app_menu.c), changed at any time */
+        extern int g_app_bot;
+        (void)v;
+        return g_app_bot;
+    }
+#endif
     if (v < 0) {
         extern int h2_server_on(void);
         const char *env = getenv("H2_BOT");

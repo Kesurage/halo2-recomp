@@ -1916,6 +1916,14 @@ ptrdiff_t g_xbox_mem_offset = 0;
  * nothing breaks before the title is loaded. */
 uint32_t g_xbox_image_lo = 0;
 uint32_t g_xbox_image_hi = 0;
+/* Bumped after any change to what a physical page resolves to for a device (a contiguous allocation or free, a
+ * heap page named or freed, the image range): mcpx_apu_phys caches its per-page answer under this number. */
+volatile uint32_t g_xbox_phys_map_gen = 1;
+#if defined(_MSC_VER)
+#  define PHYS_GEN_BUMP() _InterlockedIncrement((volatile long *)&g_xbox_phys_map_gen)
+#else
+#  define PHYS_GEN_BUMP() __atomic_add_fetch(&g_xbox_phys_map_gen, 1u, __ATOMIC_RELEASE)
+#endif
 
 /* Toolkit region placement (xbox_memory_layout.h). The initial values are the
  * small-image layout; xbox_MemoryLayoutInit recomputes them from the image. */
@@ -3175,6 +3183,7 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
                 g_xbox_image_lo = sec_va;
             if (sec_va + sec_vsize > g_xbox_image_hi)
                 g_xbox_image_hi = sec_va + sec_vsize;
+            PHYS_GEN_BUMP();
 
             /* Executable sections define the range indirect calls may target.
              * XBE section flag 0x04 is EXECUTABLE. */
@@ -4509,6 +4518,7 @@ static void contig_take(uint32_t first, uint32_t n)
         g_contig_peak_pages = g_contig_pages_in_use;
     if (end > g_contig_high)
         g_contig_high = end;
+    PHYS_GEN_BUMP();
     while (g_contig_first_free < CONTIG_PAGES
            && g_contig_used[g_contig_first_free])
         g_contig_first_free++;
@@ -4682,6 +4692,7 @@ int xbox_ContiguousFree(uint32_t va)
     memset(&g_contig_used[first], 0, n);
     memset(&g_contig_owner[first], 0, n * sizeof g_contig_owner[0]);
     g_contig_len[first] = 0;
+    PHYS_GEN_BUMP();
     g_contig_pages_in_use -= n;
     if (first < g_contig_first_free)
         g_contig_first_free = first;
@@ -4882,7 +4893,7 @@ static int heap_block_at(uint32_t va)
 void xbox_PhysNoteRamName(uint32_t va)
 {
     if (va >= XBOX_HEAP_BASE && va < XBOX_HEAP_TOP && va < XBOX_CONTIG_SIZE) {
-        int i;
+        int i, changed = !g_phys_ram_named[va / CONTIG_PAGE];
         g_phys_ram_named[va / CONTIG_PAGE] = 1;
         /* The block too: a page can hold the end of a window buffer and the
          * start of a heap block the title named, and only the block says
@@ -4890,9 +4901,15 @@ void xbox_PhysNoteRamName(uint32_t va)
          * under the shared lock: nothing moves the table meanwhile. */
         AcquireSRWLockShared(&g_heap_lock);
         i = heap_block_at(va);
-        if (i >= 0 && !g_heap_blocks[i].free)
+        if (i >= 0 && !g_heap_blocks[i].free && !g_heap_blocks[i].named) {
             g_heap_blocks[i].named = 1;
+            changed = 1;
+        }
         ReleaseSRWLockShared(&g_heap_lock);
+        /* Only a real change: DirectSound names the same buffers again and again, and each bump empties
+         * mcpx_apu_phys's page cache. */
+        if (changed)
+            PHYS_GEN_BUMP();
     }
 }
 
@@ -4907,6 +4924,28 @@ void xbox_PhysNoteRamName(uint32_t va)
  * opening scene. Here a named page only counts for the bytes inside a live
  * block that was named. Bytes the heap table does not place in a block keep
  * the page's answer, as before. */
+/* Whether the page holding pa was named at all (the page map, before xbox_PhysRamNamedAt's byte precision). */
+int xbox_PhysRamPageNamed(uint32_t pa)
+{
+    return pa < XBOX_CONTIG_SIZE && g_phys_ram_named[pa / CONTIG_PAGE];
+}
+
+/* Whether all of pa's page lies inside one live heap block the title named: every byte of it is RAM by
+ * xbox_PhysRamNamedAt, until that block is freed (which unnames its pages and bumps g_xbox_phys_map_gen). */
+int xbox_PhysRamPageWholeNamed(uint32_t pa)
+{
+    uint32_t ps = pa & ~(CONTIG_PAGE - 1u);
+    int i, whole;
+    if (pa >= XBOX_CONTIG_SIZE || !g_phys_ram_named[pa / CONTIG_PAGE])
+        return 0;
+    AcquireSRWLockShared(&g_heap_lock);
+    i = heap_block_at(ps);
+    whole = i >= 0 && !g_heap_blocks[i].free && g_heap_blocks[i].named
+         && (uint64_t)g_heap_blocks[i].addr + g_heap_blocks[i].size >= (uint64_t)ps + CONTIG_PAGE;
+    ReleaseSRWLockShared(&g_heap_lock);
+    return whole;
+}
+
 int xbox_PhysRamNamedAt(uint32_t pa)
 {
     int i, named;
@@ -4958,6 +4997,7 @@ static void heap_forget_ram_names(int m)
         last = (int64_t)CONTIG_PAGES - 1;
     for (int64_t p = first; p <= last; p++)
         g_phys_ram_named[p] = 0;
+    PHYS_GEN_BUMP();
 }
 
 const volatile uint8_t *xbox_PhysRamNameMap(void)
@@ -5256,6 +5296,8 @@ void xbox_HeapFree(uint32_t xbox_va)
         if (g_heap_blocks[i].addr != xbox_va || g_heap_blocks[i].free) {
             continue;
         }
+        if (g_heap_blocks[i].named)
+            PHYS_GEN_BUMP();    /* its pages may be cached as RAM (mcpx_apu_phys) */
         g_heap_blocks[i].free = 1; g_heap_blocks[i].named = 0;
         if (++matched % 512 == 0) {
             fprintf(stderr, "  [HEAP] frees=%d matched=%d blocks=%d\n",

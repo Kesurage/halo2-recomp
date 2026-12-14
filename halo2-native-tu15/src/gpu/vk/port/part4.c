@@ -1232,6 +1232,7 @@ static void clear_draw(const VkRect2D *rect, uint32_t flags, uint32_t argb,
     RDepth *ds;
     int counting;
 
+    s_snap_draw = NULL;     /* a clear is not a draw that read the snapshot */
     clear_resources();
     blend = clear_blend((flags >> 4) & 0xF);
     ds = clear_depth_stencil(flags & 3);
@@ -1785,6 +1786,7 @@ static int xdraw_prepare_impl(const Nv2aSurface *s, const Nv2aXBatch *b)
     int st;
 
     s_xprep_texrej = 0;
+    s_snap_draw = NULL;
     if (!b || !b->state || !s || !s->color_va) {
         s_xrej[0]++;
 #ifdef RECOMP_DEBUG_TOOLS

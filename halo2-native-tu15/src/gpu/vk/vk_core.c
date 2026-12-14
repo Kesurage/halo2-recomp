@@ -1991,13 +1991,22 @@ static Layout *get_layout(VkrShader *const sh[3], VkShaderStageFlags stages)
 typedef struct Pipe { struct Pipe *next; VkrPipeKey key; VkPipeline pipe; } Pipe;
 static Pipe *s_pipes[PIPE_HASH];
 
+/* Bucket hash of a key (in memory only). Eight bytes a step: byte-at-a-time FNV over the pipeline key, once a
+ * draw, was the GPU thread's hottest line on the Powkiddy X55 (Cortex-A55, 2026-12-14). */
 static uint32_t key_hash(const void *k, size_t n)
 {
     const uint8_t *b = (const uint8_t *)k;
-    uint32_t h = 2166136261u;
-    size_t i;
-    for (i = 0; i < n; i++) h = (h ^ b[i]) * 16777619u;
-    return h;
+    uint64_t h = 0x9E3779B97F4A7C15ull ^ (uint64_t)n, w;
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        memcpy(&w, b + i, 8);
+        h = (h ^ w) * 0xFF51AFD7ED558CCDull;
+        h ^= h >> 32;
+    }
+    for (; i < n; i++)
+        h = (h ^ b[i]) * 0x100000001B3ull;
+    h ^= h >> 29;
+    return (uint32_t)h;
 }
 
 static VkPipeline get_pipeline(const VkrPipeKey *k, VkrShader *const sh[3], Layout *l)
@@ -2499,6 +2508,35 @@ static void trace_before(void)
     up = st.uploads; rb = st.readbacks; ps = st.passes; bar = st.barriers;
 }
 
+/* <H2_DIR>/extrasplit.txt = N (test, read every 2 s; 0 or no file = off): the pass ends after every Nth draw into a
+ * colour target 1000+ wide with a depth -- the restarts a tiler pays for, measured alone (GPU ms with and without).
+ * Moto G 5G (Adreno 619) at 1.5x, 2026-12-14: 14 more restarts a frame (32 -> 46 passes) cost nothing measurable
+ * (GPU 27.1-28.0 ms either way), so merging passes gains nothing there; its 1-draw water passes cost their shading. */
+static void extra_split(void)
+{
+    static int every;
+    static unsigned n, calls;
+    static double t;
+    double now;
+    if (++calls & 511) goto check;      /* the clock and the file only every 512 draws */
+    now = now_ms();
+    if (now - t > 2000) {
+        const char *dir = getenv("H2_DIR");
+        char p[600];
+        FILE *f;
+        int v = 0;
+        t = now;
+        if (dir && snprintf(p, sizeof p, "%s/extrasplit.txt", dir) < (int)sizeof p && (f = fopen(p, "r"))) {
+            if (fscanf(f, "%d", &v) != 1) v = 0;
+            fclose(f);
+        }
+        if (v != every) { every = v; VKR_LOG("extra pass splits: every %d draws\n", v); }
+    }
+check:
+    if (every > 0 && pass.active && pass.depth && pass.w >= 1000 && ++n % (unsigned)every == 0)
+        vkr_end_pass();
+}
+
 int vkr_draw(VkrDraw *d, uint32_t n, uint32_t first)
 {
     s_hang_count = 0;   /* the hang test only changes indexed draws */
@@ -2506,19 +2544,23 @@ int vkr_draw(VkrDraw *d, uint32_t n, uint32_t first)
     if (!n || !prepare(d)) return 0;
     vkCmdDraw(vkr_cmd(), n, 1, first, 0);
     trace_draw(d, "draw", n, first, 0);
+    extra_split();
     return 1;
 }
 
 int vkr_draw_indexed(VkrDraw *d, uint32_t n, uint32_t first, int32_t base)
 {
     static VkrDraw tmp;     /* the hang test changes a copy, never the caller's state */
-    if (getenv("VKR_HANG_TEST") && hang_target(d, n)) { tmp = *d; d = &tmp; }
+    static int hang_test = -1;     /* read once: getenv on every draw was ~1% of the X55's GPU thread */
+    if (hang_test < 0) hang_test = getenv("VKR_HANG_TEST") != NULL;
+    if (hang_test && hang_target(d, n)) { tmp = *d; d = &tmp; }
     s_hang_count = n;
     trace_before();
     if (!n || !d->ib || !prepare(d)) return 0;
     vkCmdBindIndexBuffer(vkr_cmd(), d->ib, d->ib_off, d->ib_type);
     vkCmdDrawIndexed(vkr_cmd(), n, 1, first, base, 0);
     trace_draw(d, "indexed", n, first, base);
+    extra_split();
     return 1;
 }
 
@@ -3076,7 +3118,8 @@ void vkr_pcache_save_now(void) { pcache_save(1); }
  * (GPU time x area ratio) to fit in 26 ms for the busiest of 30 windows (~1 min) at the current size; a step down
  * within 15 windows of a step up doubles that wait (up to 120 windows), so the size does not bounce in a match. The
  * main menu and the maps have separate sizes (see auto_scale_frame). HUD and text are drawn at the output size
- * either way. VKR_AUTO_SCALE_MS sets the budget. */
+ * either way. VKR_AUTO_SCALE_MS sets the budget. At 60 fps (the Android Frame rate setting) the budget is 15 ms and the
+ * step up 11 (the 30 and 26 above halved, near enough). */
 static int auto_scale_on(void)
 {
     static int on = -1;
@@ -3136,7 +3179,13 @@ static void auto_scale_frame(void)
     avg = s_auto_gpu / frames;
     frames = 0;
     s_auto_gpu = 0;
-    if (budget < 0) budget = getenv("VKR_AUTO_SCALE_MS") ? atof(getenv("VKR_AUTO_SCALE_MS")) : 30.0;
+    {   /* VKR_AUTO_SCALE_MS, else the frame rate's: 30 ms at 30 fps, 15 at 60 (g_halo2_single_vblank, the 60 fps
+         * setting; it can change in play, so read each window) */
+        extern int g_halo2_single_vblank;
+        static double env_ms = -1;
+        if (env_ms < 0) env_ms = getenv("VKR_AUTO_SCALE_MS") ? atof(getenv("VKR_AUTO_SCALE_MS")) : 0.0;
+        budget = env_ms > 0 ? env_ms : g_halo2_single_vblank ? 15.0 : 30.0;
+    }
     now = gpu_scale_value();
     in_map = h2_game_in_map ? h2_game_in_map() != 0 : 0;
     if (!top || fabsf(now - mine) > 0.001f) {  /* first frame, or the player changed the scale: both start over */
