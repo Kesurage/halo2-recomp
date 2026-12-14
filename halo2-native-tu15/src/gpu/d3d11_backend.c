@@ -4113,8 +4113,10 @@ static int depth_guest_size_matches(const Depth *d, const Nv2aTexture *t)
  * where the first light's 512 one lives, and samples it with its own size and pitch. */
 static int depth_texture_is_last_use(const Depth *d, const Nv2aTexture *t)
 {
+    /* A shorter lookup of the same rows (same pitch and width) reads the top of that map (#30: 384x384 in
+     * a 384x640 one); texel coordinates scale from the texture's own size. */
     return d->used_pitch && t->pitch == d->used_pitch &&
-           t->width == d->used_w && t->height == d->used_h;
+           t->width == d->used_w && t->height <= d->used_h;
 }
 
 static Depth *check_depth_texture(const Nv2aTexture *t, int cube, unsigned levels,
@@ -8086,6 +8088,14 @@ static void d3d_clear(const Nv2aSurface *s, const Nv2aRenderState *rs, uint32_t 
     }
     if (flags & 0xF3)
         clear_draw(&rect, flags, argb, zstencil, z);
+    /* A depth clear of the whole bound area also makes the buffer usable as a depth texture when the
+     * buffer is bigger than this bind (kept from a bigger or taller bind at the same address). Halo 2's
+     * Cairo corridors (#30): a 384x640 light map grew the 512x512 one's buffer to 512x640 logical, and
+     * neither light's clear covers all of it, so every later shadow lookup there was refused and read
+     * the colour picture left at that address (the player's blurred blob): a pale moving shadow. */
+    if (s_cur_depth && (flags & 3) && rect.left == 0 && rect.top == 0 &&
+        (uint32_t)rect.right == s_cur->pw && (uint32_t)rect.bottom == s_cur->ph)
+        s_cur_depth->initialized |= flags & 3;
     if (s_cur_depth && depth_flags)
         depth_written(s_cur_depth);
     if (color_flags) {
