@@ -1,15 +1,17 @@
-/* h2server.exe - the dedicated server in this terminal (2026-12-08).
+/* h2server.exe - the dedicated server: the tray, or this terminal with -cli (2026-12-08, tray default 2026-12-14).
  *
  * The game exe is a Windows (GUI) program in the player build: started from cmd or PowerShell with -cli it would
  * share the terminal with the shell, which goes straight back to its prompt and reads the same keys. This console
  * program is what the shell waits for: it starts halo2_recomp.exe -cli beside it, which takes this terminal
  * (H2_CLI_PARENT=1: AttachConsole to us), and returns its exit status when the server stops.
  *
- *   h2server              the server in this terminal (data\server.ini [server] enabled=1)
- *   h2server <args>       passed on, after -cli
+ *   h2server              the server in the tray, like the Start menu's Halo 2 Recomp Server (user, 2026-12-14:
+ *                         "it should only launch in command mode when launched with the --cli trigger", then "change that back to -cli")
+ *   h2server -cli         the server in this terminal
+ *   h2server <args>       passed on
  *
- * The same name as the Linux server's program; there plain "h2server" opens the tray and "h2server -cli" the
- * terminal. Without a console (started from Explorer) Windows gives this program a new one. */
+ * The same as the Linux server's program: plain "h2server" opens the tray and "h2server -cli" the terminal. Started
+ * from Explorer, Windows gives this console program a window of its own: it is hidden at once for the tray start. */
 #include <windows.h>
 #include <stdio.h>
 #include <wchar.h>
@@ -29,9 +31,39 @@ int wmain(int argc, wchar_t **argv)
         fwprintf(stderr, L"h2server: %ls not found (h2server.exe goes in the game's folder).\n", exe);
         return 1;
     }
+    {   /* no -cli: the tray (halo2_recomp.exe -server, a GUI program of its own); this program ends at once */
+        int cli = 0;
+        for (i = 1; i < argc; i++)
+            if (!_wcsicmp(argv[i], L"-cli")) cli = 1;
+        if (!cli) {
+            DWORD procs[2];
+            HWND cw = GetConsoleWindow();
+            /* the only process on this console: Windows made it for us (Explorer, a shortcut), so hide it */
+            if (cw && GetConsoleProcessList(procs, 2) <= 1) ShowWindow(cw, SW_HIDE);
+            SetEnvironmentVariableW(L"H2_CLI_PARENT", NULL);   /* the tray's own restart, not h2server's */
+            swprintf(cmd, 4096, L"\"%ls\" -server", exe);
+            for (i = 1; i < argc; i++) {
+                /* other spellings would make the game take a terminal it has none of here */
+                if (!_wcsicmp(argv[i], L"-server") || !_wcsicmp(argv[i], L"--cli") || !_wcsicmp(argv[i], L"/cli")) continue;
+                wcsncat(cmd, L" \"", 4096 - wcslen(cmd) - 1);
+                wcsncat(cmd, argv[i], 4096 - wcslen(cmd) - 1);
+                wcsncat(cmd, L"\"", 4096 - wcslen(cmd) - 1);
+            }
+            memset(&si, 0, sizeof si);
+            si.cb = sizeof si;
+            if (!CreateProcessW(exe, cmd, NULL, NULL, FALSE, DETACHED_PROCESS, NULL, NULL, &si, &pi)) {
+                fwprintf(stderr, L"h2server: cannot start %ls (error %lu)\n", exe, GetLastError());
+                return 1;
+            }
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+            return 0;
+        }
+    }
     swprintf(cmd, 4096, L"\"%ls\" -server -cli", exe);   /* -server: <install>\\server, not the game's data */
     for (i = 1; i < argc; i++) {
-        if (!_wcsicmp(argv[i], L"-cli") || !_wcsicmp(argv[i], L"--cli") || !_wcsicmp(argv[i], L"-server")) continue;
+        if (!_wcsicmp(argv[i], L"-cli") || !_wcsicmp(argv[i], L"--cli") || !_wcsicmp(argv[i], L"/cli") ||
+            !_wcsicmp(argv[i], L"-server")) continue;
         wcsncat(cmd, L" \"", 4096 - wcslen(cmd) - 1);
         wcsncat(cmd, argv[i], 4096 - wcslen(cmd) - 1);
         wcsncat(cmd, L"\"", 4096 - wcslen(cmd) - 1);
