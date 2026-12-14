@@ -1788,12 +1788,26 @@ static int d3d_flip_readback(uint32_t color_va)
 }
 
 void app_menu_flip(void);   /* vk_stubs.c / the Android app's menu */
+int vkr_ab_hires(void);     /* vk_core.c: VKR_AB_HIRES test, -1 when off */
+void texpack_set_etc(int on);  /* vk_tex_pack.c: VKR_AB_ETC test */
 
 static void d3d_flip(void)
 {
     s_pipe.valid = 0;
     pump_live_settings();
     app_menu_flip();
+    if (vkr_ab_hires() >= 0) {
+        static int abetc = -1, last = -1;
+        if (abetc < 0) abetc = getenv("VKR_AB_ETC") && getenv("VKR_AB_ETC")[0] == '1';
+        if (!abetc)
+            halo2_gpu_set_hires(vkr_ab_hires());
+        else if (last != !vkr_ab_hires()) {     /* "ab off" = hi-res as RGBA8, "ab on" = ETC2 */
+            last = !vkr_ab_hires();
+            texpack_set_etc(!last);
+            halo2_gpu_set_hires(0);
+            halo2_gpu_set_hires(1);
+        }
+    }
     if (s_dev)
         gpu_work_begin();
     update_native_output(s_last_presented ? s_last_presented : s_cur);

@@ -57,6 +57,9 @@ static int s_log;
 static unsigned s_max_scale;    /* 0: no cap */
 static unsigned s_hits, s_loaded;
 static char s_dir[1024];
+static volatile int s_etc = -1;    /* ETC2 (below): -1 not decided yet */
+static char s_etc_dir[1100];
+int vkr_has_etc2(void);   /* vk_core.c */
 
 static int key_cmp(const void *a, const void *b)
 {
@@ -223,13 +226,16 @@ static void texpack_init(void)
     s_log = e && e[0] == '1';
     e = getenv("RECOMP_TEX_PACK_MAX_SCALE");
     s_max_scale = e && *e ? (unsigned)atoi(e) : (vkr_has_bc() ? 0u : 2u);
+    e = getenv("RECOMP_TEX_PACK_ETC");
+    if (s_etc < 0) s_etc = !vkr_has_bc() && vkr_has_etc2() && !(e && e[0] == '0');
+    snprintf(s_etc_dir, sizeof s_etc_dir, "%s.etc2", s_dir);
     scan_dir(s_dir, 0);
     dedupe_keys();
     aliases = load_aliases(s_dir);
     dedupe_keys();
     s_enabled = s_nfiles > 0;
     fprintf(stderr, "[TEXPACK] %d replacement texture(s), %d mip alias(es) from %s; %s, at most %ux the game's size\n",
-            s_nfiles, aliases, s_dir, vkr_has_bc() ? "BC on the GPU" : "BC decoded to RGBA8", s_max_scale ? s_max_scale : 99);
+            s_nfiles, aliases, s_dir, vkr_has_bc() ? "BC on the GPU" : s_etc == 1 ? "BC made ETC2 (bump maps 16-bit)" : "BC decoded to RGBA8", s_max_scale ? s_max_scale : 99);
     fflush(stderr);
 }
 
@@ -245,6 +251,145 @@ int texpack_enabled(void)
 }
 
 void texpack_set_active(int on) { s_active = on ? 1 : 0; }
+
+/* ETC2 (vk_etc.c): on a GPU without BC, the decoded textures are compressed again, to ETC2 (0.5 bytes a texel
+ * opaque, 1 with alpha) instead of being read as RGBA8 (4): on the onn (Mali-G57) at 2x, RGBA8 hi-res textures cost
+ * ~14 ms of GPU a frame in bandwidth. Bump maps go to R5G6B5 instead (bump_to_565). Encoding runs
+ * on the loader threads once a texture: the result is kept in <pack folder>.etc2/<name>.etc2 (its header carries
+ * the source file's size, so a changed pack is encoded again). RECOMP_TEX_PACK_ETC=0 turns it off. */
+void vkr_etc2_encode(const uint8_t *rgba, uint32_t pitch, uint32_t w, uint32_t h, int alpha, uint8_t *out);
+
+/* VKR_AB_ETC test (part6.c d3d_flip): ETC2 on or off; the loaded images go (render thread) */
+void texpack_set_etc(int on)
+{
+    int i;
+    s_etc = on;
+    for (i = 0; i < s_nfiles; i++)
+        if (s_files[i].state == 1) {
+            vkr_image_release(s_files[i].im);
+            s_files[i].im = NULL;
+            s_files[i].state = 0;
+        }
+}
+
+static int is_bump(const char *path)
+{
+    const char *n = strrchr(path, '/');
+    return strcasestr(n ? n : path, "bump") != NULL || strcasestr(n ? n : path, "_bmp") != NULL;
+}
+
+static void etc_cache_path(const PackFile *pf, char *out, size_t cap)
+{
+    const char *n = strrchr(pf->path, '/');
+    snprintf(out, cap, "%s/%s.etc2", s_etc_dir, n ? n + 1 : pf->path);
+}
+
+#define ETC_MAGIC 0x32434548u   /* "HEC2" */
+typedef struct { uint32_t magic, version; uint64_t src_size; uint32_t fmt, w, h, levels, faces, cube; uint64_t bytes; } EtcHead;
+
+static int etc_cache_load(PackFile *pf, uint64_t src_size)
+{
+    char path[1400];
+    EtcHead hd;
+    FILE *f;
+    size_t nl;
+    etc_cache_path(pf, path, sizeof path);
+    if (!(f = fopen(path, "rb"))) return 0;
+    if (fread(&hd, sizeof hd, 1, f) != 1 || hd.magic != ETC_MAGIC || hd.version != 1 || hd.src_size != src_size ||
+        !hd.levels || hd.levels > 16 || (hd.faces != 1 && hd.faces != 6)) { fclose(f); return 0; }
+    nl = (size_t)hd.faces * hd.levels;
+    pf->lv = (PackLevel *)calloc(nl, sizeof *pf->lv);
+    pf->data = (uint8_t *)malloc(hd.bytes ? hd.bytes : 1);
+    if (!pf->lv || !pf->data || fread(pf->lv, sizeof *pf->lv, nl, f) != nl || fread(pf->data, 1, hd.bytes, f) != hd.bytes) {
+        fclose(f);
+        free(pf->lv); free(pf->data);
+        pf->lv = NULL; pf->data = NULL;
+        return 0;
+    }
+    fclose(f);
+    pf->fmt = (VkFormat)hd.fmt;
+    pf->w = hd.w; pf->h = hd.h; pf->levels = hd.levels; pf->faces = hd.faces; pf->cube = hd.cube;
+    return 1;
+}
+
+static void etc_cache_store(const PackFile *pf, VkFormat fmt, const PackLevel *lv, unsigned n, const uint8_t *out,
+                            size_t at, uint32_t w, uint32_t h, unsigned levels, unsigned faces, uint64_t src_size)
+{
+    char path[1400], tmp[1410];
+    EtcHead hd;
+    FILE *f;
+    memset(&hd, 0, sizeof hd);
+    hd.magic = ETC_MAGIC; hd.version = 1; hd.src_size = src_size;
+    hd.fmt = fmt;
+    hd.w = w; hd.h = h; hd.levels = levels; hd.faces = faces; hd.cube = faces == 6; hd.bytes = at;
+    etc_cache_path(pf, path, sizeof path);
+    snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    mkdir(s_etc_dir, 0700);
+    if ((f = fopen(tmp, "wb"))) {
+        int ok = fwrite(&hd, sizeof hd, 1, f) == 1 && fwrite(lv, sizeof *lv, n, f) == n && fwrite(out, 1, at, f) == at;
+        if (fclose(f) || !ok || rename(tmp, path)) remove(tmp);
+    }
+}
+
+/* a bump map whose alpha is only encoding noise (BC7 leaves 251-255 where the game's had none) -> R5G6B5 in place,
+ * and into the cache; the format, or 0 (it has a real alpha: left as RGBA8). ETC's colour modes cannot hold a normal
+ * map's directions; 16 bits keep them close (the 16-bit test: hi-res GPU cost ~59 -> 45 ms on the onn). */
+static VkFormat bump_to_565(uint8_t *data, PackLevel *lv, unsigned n, const PackFile *pf, uint32_t w, uint32_t h,
+                            unsigned levels, unsigned faces, uint64_t src_size)
+{
+    unsigned i;
+    uint32_t x, y;
+    size_t at = 0;
+    for (i = 0; i < n; i++)
+        for (y = 0; y < lv[i].h; y++)
+            for (x = 0; x < lv[i].w; x++)
+                if (data[lv[i].off + (size_t)y * lv[i].pitch + x * 4 + 3] < 248) return (VkFormat)0;
+    for (i = 0; i < n; i++) {           /* packed down in place: every level lands at or before where it was */
+        const uint8_t *p = data + lv[i].off;
+        uint16_t *q = (uint16_t *)(data + at);
+        for (y = 0; y < lv[i].h; y++)
+            for (x = 0; x < lv[i].w; x++) {
+                const uint8_t *c = p + (size_t)y * lv[i].pitch + x * 4;
+                *q++ = (uint16_t)(((c[0] * 31 + 127) / 255) << 11 | ((c[1] * 63 + 127) / 255) << 5 | (c[2] * 31 + 127) / 255);
+            }
+        lv[i].off = at;
+        lv[i].pitch = lv[i].w * 2;
+        lv[i].bytes = (size_t)lv[i].w * lv[i].h * 2;
+        at += lv[i].bytes;
+    }
+    etc_cache_store(pf, VK_FORMAT_R5G6B5_UNORM_PACK16, lv, n, data, at, w, h, levels, faces, src_size);
+    return VK_FORMAT_R5G6B5_UNORM_PACK16;
+}
+
+/* RGBA8 levels -> ETC2, and into the cache; the format, or 0 (left as RGBA8) */
+static VkFormat to_etc2(uint8_t **data, PackLevel *lv, unsigned n, const PackFile *pf, uint32_t w, uint32_t h,
+                        unsigned levels, unsigned faces, uint64_t src_size)
+{
+    unsigned i, alpha = 0, bs;
+    uint32_t x, y;
+    size_t need = 0, at = 0;
+    uint8_t *out;
+    for (i = 0; i < n && !alpha; i++)
+        for (y = 0; y < lv[i].h && !alpha; y++)
+            for (x = 0; x < lv[i].w; x++)
+                if ((*data)[lv[i].off + (size_t)y * lv[i].pitch + x * 4 + 3] != 255) { alpha = 1; break; }
+    bs = alpha ? 16 : 8;
+    for (i = 0; i < n; i++) need += (size_t)((lv[i].w + 3) / 4) * ((lv[i].h + 3) / 4) * bs;
+    if (!(out = (uint8_t *)malloc(need ? need : 1))) return (VkFormat)0;
+    for (i = 0; i < n; i++) {
+        uint32_t row = ((lv[i].w + 3) / 4) * bs;
+        vkr_etc2_encode(*data + lv[i].off, lv[i].pitch, lv[i].w, lv[i].h, (int)alpha, out + at);
+        lv[i].off = at;
+        lv[i].pitch = row;
+        lv[i].bytes = (size_t)row * ((lv[i].h + 3) / 4);
+        at += lv[i].bytes;
+    }
+    free(*data);
+    *data = out;
+    etc_cache_store(pf, alpha ? VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK : VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK, lv, n, out, at, w,
+                    h, levels, faces, src_size);
+    return alpha ? VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK : VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK;
+}
 int texpack_active(void) { return s_active; }
 
 /* ---- DDS -------------------------------------------------------------------------------------------------- */
@@ -299,6 +444,10 @@ static const char *parse_dds(PackFile *pf)
     if (!f) return "cannot open";
     if (fseek(f, 0, SEEK_END) != 0 || (fsize = ftell(f)) < 128 || fseek(f, 0, SEEK_SET) != 0) { fclose(f); return "too short"; }
     size = (size_t)fsize;
+    if (s_etc == 1 && !vkr_has_bc() && etc_cache_load(pf, (uint64_t)fsize)) {
+        fclose(f);
+        return NULL;
+    }
     data = (uint8_t *)malloc(size);
     if (!data || fread(data, 1, size, f) != size) { fclose(f); free(data); return "read failed"; }
     fclose(f);
@@ -411,6 +560,13 @@ static const char *parse_dds(PackFile *pf)
     pf->data = out;
     pf->lv = lv;
     pf->fmt = native ? bc_vk(kind) : VK_FORMAT_R8G8B8A8_UNORM;
+    if (!native && s_etc == 1) {
+        uint32_t ow = w >> skip ? w >> skip : 1, oh = h >> skip ? h >> skip : 1;
+        VkFormat ef = is_bump(pf->path) ? bump_to_565(out, lv, faces * keep, pf, ow, oh, keep, faces, (uint64_t)size)
+                                        : to_etc2(&out, lv, faces * keep, pf, ow, oh, keep, faces, (uint64_t)size);
+        if (ef) pf->fmt = ef;
+    }
+    pf->data = out;     /* to_etc2 replaced the buffer */
     pf->levels = keep;
     pf->w = w >> skip ? w >> skip : 1;
     pf->h = h >> skip ? h >> skip : 1;

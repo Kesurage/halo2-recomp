@@ -246,6 +246,7 @@ final class TexturePackJob implements Runnable {
             }
             deleteTree(old);
             deleteTree(stage);
+            deleteTree(new File(home, "textures.etc2"));    /* the game's compressed copies of the old pack */
             for (String p : sParts) deleteTree(new File(downloads, p.split(" ")[1]));
             MainActivity.nativeTexInstalled();
             state = DONE;

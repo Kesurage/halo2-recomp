@@ -472,6 +472,7 @@ VkCommandBuffer vkr_cmd(void) { g.recorded = 1; return g.cmd[g.slot]; }
 uint64_t vkr_serial(void) { return g.serial; }
 int vkr_recorded(void) { return g.recorded; }
 int vkr_has_bc(void) { return vkr.has_bc; }
+int vkr_has_etc2(void) { return vkr.has_etc2; }
 
 static void ring_retire(void);
 static void trace_arm(double wait_ms);
@@ -599,7 +600,17 @@ static int s_ab_off;     /* VKR_AB=1 (test): the pass-merging changes off in eve
  * merging stays on */
 static int ab_wbuf(void) { static int on = -1; if (on < 0) on = getenv("VKR_AB_WBUF") && getenv("VKR_AB_WBUF")[0] == '1'; return on; }
 static int ab_rz(void) { static int on = -1; if (on < 0) on = getenv("VKR_AB_RZ") && getenv("VKR_AB_RZ")[0] == '1'; return on; }
-int vkr_ab_off(void) { return ab_wbuf() || ab_rz() ? 0 : s_ab_off; }
+/* VKR_AB_HIRES=1 with VKR_AB=1 (test): hi-res textures alternate, on for three windows and off for three (part6.c
+ * d3d_flip switches them; the first window after a switch reloads the textures) */
+static int ab_hires(void)
+{
+    static int on = -1;
+    if (on < 0) on = (getenv("VKR_AB_HIRES") && getenv("VKR_AB_HIRES")[0] == '1') ||
+                     (getenv("VKR_AB_ETC") && getenv("VKR_AB_ETC")[0] == '1');
+    return on;
+}
+int vkr_ab_hires(void) { return ab_hires() ? !s_ab_off : -1; }
+int vkr_ab_off(void) { return ab_wbuf() || ab_rz() || ab_hires() ? 0 : s_ab_off; }
 int vkr_ab_rz_ps(void) { return ab_rz() && s_ab_off; }
 int vkr_ab_wbuf_vs(void) { return ab_wbuf() && !s_ab_off; }
 int vkr_rz(void)
@@ -1520,6 +1531,9 @@ static uint32_t bc_number(VkFormat f)
 {
     switch (f) {
     case VK_FORMAT_BC1_RGBA_UNORM_BLOCK: case VK_FORMAT_BC1_RGBA_SRGB_BLOCK: case VK_FORMAT_BC1_RGB_UNORM_BLOCK: return 1;
+    /* ETC2 (vk_tex_pack.c's hi-res textures): uploaded as whole blocks like native BC, 8 and 16 bytes a block */
+    case VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK: return 1;
+    case VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK: return 3;
     case VK_FORMAT_BC2_UNORM_BLOCK: case VK_FORMAT_BC2_SRGB_BLOCK: return 2;
     case VK_FORMAT_BC3_UNORM_BLOCK: case VK_FORMAT_BC3_SRGB_BLOCK: return 3;
     case VK_FORMAT_BC4_UNORM_BLOCK: return 4;
@@ -2796,6 +2810,7 @@ int vkr_init(void)
 
     memset(&want, 0, sizeof want);
     vkr.has_bc = have.textureCompressionBC && !getenv("VKR_NO_BC");
+    vkr.has_etc2 = have.textureCompressionETC2 && !getenv("VKR_NO_ETC2");
     /* glslang crashes on SV_ClipDistance as a geometry-shader input: clip distances are a varying for now */
     vkr.has_clip = 0;
     vkr.has_aniso = have.samplerAnisotropy;
@@ -2804,6 +2819,7 @@ int vkr_init(void)
     vkr.has_dual_src = have.dualSrcBlend;
     vkr.has_independent_blend = have.independentBlend;
     want.textureCompressionBC = vkr.has_bc;
+    want.textureCompressionETC2 = vkr.has_etc2;
     want.samplerAnisotropy = vkr.has_aniso;
     want.depthClamp = vkr.has_depth_clamp;
     want.geometryShader = vkr.has_geom;
@@ -3198,7 +3214,10 @@ void vkr_stats_frame(void)
                 st.uploads / f, st.upload_bytes / f / 1024.0, st.readbacks / f, st.pipes / f, st.feedback / f, st.gpu_ms / f,
                 s_ab < 1 ? "" : s_ab_off ? " | ab off" : " | ab on");
         if (s_ab < 0) s_ab = getenv("VKR_AB") && getenv("VKR_AB")[0] == '1';
-        if (s_ab == 1) s_ab_off = !s_ab_off;
+        if (s_ab == 1) {
+            static unsigned n;
+            if (!ab_hires() || ++n % 3 == 0) s_ab_off = !s_ab_off;
+        }
     }
     memset(&st, 0, sizeof st);
     frames = 0;

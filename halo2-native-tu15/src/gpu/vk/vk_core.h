@@ -36,7 +36,7 @@ typedef struct {
     VkPhysicalDeviceProperties props;
     VkPhysicalDeviceMemoryProperties mem;
     int has_window;             /* the surface/swapchain extensions are on */
-    int has_bc, has_clip, has_aniso, has_depth_clamp, has_d24s8, has_d32s8, has_geom, has_dual_src, has_independent_blend;
+    int has_bc, has_etc2, has_clip, has_aniso, has_depth_clamp, has_d24s8, has_d32s8, has_geom, has_dual_src, has_independent_blend;
     int has_custom_border;      /* VK_EXT_custom_border_color, format-free: any NV2A border colour exactly */
 } VkrDevice;
 extern VkrDevice vkr;
