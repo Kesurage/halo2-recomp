@@ -36,7 +36,7 @@ typedef struct {
     VkPhysicalDeviceProperties props;
     VkPhysicalDeviceMemoryProperties mem;
     int has_window;             /* the surface/swapchain extensions are on */
-    int has_bc, has_clip, has_aniso, has_depth_clamp, has_d24s8, has_geom, has_dual_src, has_independent_blend;
+    int has_bc, has_clip, has_aniso, has_depth_clamp, has_d24s8, has_d32s8, has_geom, has_dual_src, has_independent_blend;
     int has_custom_border;      /* VK_EXT_custom_border_color, format-free: any NV2A border colour exactly */
 } VkrDevice;
 extern VkrDevice vkr;
@@ -191,7 +191,16 @@ typedef struct {
 void vkr_set_targets(VkrImage *const *color, const VkImageView *color_views, uint32_t ncolor,
                      VkrImage *depth, VkImageView depth_view);
 void vkr_end_pass(void);
-int vkr_ab_off(void);              /* VKR_AB=1 (test): this [VKR-STATS] window runs without the pass merging */
+int vkr_ab_wbuf_vs(void);          /* VKR_AB_WBUF=1 (test): this window draws w-buffer depth from the vertices */
+int vkr_ab_off(void);
+/* Reversed depth, on unless VKR_RZ=0 (or the GPU lacks D32_SFLOAT_S8_UINT). Every depth image is 32-bit float and holds VKR_RZC / (the guest depth word): the
+ * w-buffer's 1 / w, which the rasterizer interpolates by itself, so w-buffered draws need no shader depth write and
+ * the GPU's early depth test works. Nearer is larger: the compares are flipped where the pipelines are made. */
+int vkr_rz(void);
+int vkr_ab_rz_ps(void);             /* VKR_AB_RZ=1 (test): this window writes reversed depth in the pixel shader */
+#define VKR_RZC 0.0009765625f
+#define VKR_RZC_S "0.0009765625"
+float vkr_depth_enc(float v);      /* a guest depth (0..1 of the 24-bit range) as the depth image stores it */              /* VKR_AB=1 (test): this [VKR-STATS] window runs without the pass merging */
 int  vkr_in_pass(void);
 /* clears of the bound targets (inside the pass, or as the pass's load op) */
 void vkr_clear_targets(uint32_t color_mask, const float rgba[4], VkImageAspectFlags ds, float depth,

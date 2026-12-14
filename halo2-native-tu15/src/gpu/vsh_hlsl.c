@@ -328,6 +328,8 @@ static const char s_conv_head[] =
     "  int x = asint(v << 21) >> 21, y = asint(v << 10) >> 21, z = asint(v) >> 22;\n"
     "  return float4(cvT.Load(x + 1024), cvT.Load(y + 1024), cvT.Load(z + 2560), 1.0); }\n";
 
+int gpu_vsh_rz;
+
 size_t gpu_vsh_hlsl(const uint32_t (*prog)[4], uint32_t n, uint32_t input_mask,
                     const uint8_t *conv, uint32_t flags, char *out, size_t cap)
 {
@@ -482,7 +484,7 @@ size_t gpu_vsh_hlsl(const uint32_t (*prog)[4], uint32_t n, uint32_t input_mask,
         "  PRECISE float x = P.x * surf.z * 2.0 - 1.0;\n"
         "  PRECISE float y = 1.0 - P.y * surf.w * 2.0;\n"
         "  PRECISE float zr = ((zinfo.w > 0.5 ? P.w : P.z) - depth.x) * depth.y;\n"
-        "  PRECISE float z = depth.z > 0.5 ? saturate(zr) : zr;\n"
+        "%s"
         "  PRECISE float4 pos = float4(x * w, y * w, z * w, w);\n"
         "  o.p = pos;\n"
 #ifdef VKR_NO_D3D
@@ -519,7 +521,22 @@ size_t gpu_vsh_hlsl(const uint32_t (*prog)[4], uint32_t n, uint32_t input_mask,
 #endif
         GPU_VSH_POS_COPY
         "  return o;\n"
-        "}\n");
+        "}\n",
+        gpu_vsh_rz
+        /* reversed depth: a w-buffered vertex's depth is 0.0009765625 over its depth word (w, clamped to the far
+         * value without a clip range, as the pixel path clamps it; the decal bias, depth.w, nearer by a share of w
+         * at 2..64 units). Linear on screen in 1 / w: the rasterizer interpolates it exactly. */
+        ? "  PRECISE float z = zr;\n"
+          "  if (zinfo.w > 0.5) {\n"
+          "    PRECISE float wc = zinfo.z > 0.5 ? w : min(w, viewinfo.z);\n"
+          "    PRECISE float sh = depth.w > 0.0 ? clamp(wc * depth.w, 2.0, 64.0) : 0.0;\n"
+          /* clip z = w * z: 0.0009765625 (a constant) for an unbiased vertex in range, so the clipper's new corners
+           * at the near plane get it too; a corner behind the camera (w < 0) keeps that constant, not w * 1 (which
+           * dropped the floor at the player's feet when its triangles were cut, Cairo Station 2026-12-13) */
+          "    PRECISE float wd = (wc - sh) * depth.y * 16777215.0;\n"
+          "    z = 0.0009765625 / (wd > 0.0009765625 ? wd : w * depth.y * 16777215.0);\n"
+          "  }\n"
+        : "  PRECISE float z = depth.z > 0.5 ? saturate(zr) : zr;\n");
     if (b.overflow)
         return 0;
     return b.n;

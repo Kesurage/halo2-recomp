@@ -1058,12 +1058,14 @@ static float zeta_max(void)
     return ((nv2a_backend_reg(0x0208) >> 4) & 0xF) == 1 ? 65535.0f : 16777215.0f;
 }
 
+static unsigned s_rz_psdepth;   /* reversed depth: z-buffered draws that wrote depth in the pixel shader */
+
 static void depth_consts(const Nv2aRenderState *rs, float out[4])
 {
     (void)rs;
     out[0] = 0.0f;
     out[1] = 1.0f / zeta_max();
-    out[2] = 0.0f;              /* no vertex clamp: D3D clamps per pixel to 0..1 */
+    out[2] = vkr_rz() ? 2.0f : 0.0f;   /* no vertex clamp: D3D clamps per pixel to 0..1; 2: reversed depth (VKR_RZ) */
     out[3] = 0.0f;
 }
 
@@ -1303,6 +1305,7 @@ static void d3d_clear(const Nv2aSurface *s, const Nv2aRenderState *rs, uint32_t 
                  (uint32_t)rb == s_cur_depth->h;
     z = zeta_max() == 65535.0f ? (zstencil & 0xFFFFu) / 65535.0f
                                : (zstencil >> 8) / 16777215.0f;
+    z = vkr_depth_enc(z);
     /* the images bind_targets bound (the MSAA twins while they are being drawn) */
     bound_color = (s_cur->msaa_rtv && s_cur->msaa_dirty) ? s_cur->msaa_tex : s_cur->tex;
     bound_depth = !s_cur_depth ? NULL
@@ -1843,8 +1846,22 @@ static int xdraw_prepare_impl(const Nv2aSurface *s, const Nv2aXBatch *b)
              * FRONT_FACE winding is not the pipeline's) */
             if (twoside) key.wbuffer |= 2u | (((rs->front_face == 0x901u) != (rst->front_ccw != 0)) ? 4u : 0u);
         }
-        if (ps_only() && wbuf_vs())     /* the w-buffer depth from the vertices: no shader depth write */
+        if (ps_only() && (wbuf_vs() || vkr_ab_wbuf_vs()))     /* the w-buffer depth from the vertices: no shader depth write */
             key.wbuffer &= ~1u;
+    }
+    if (vkr_rz()) {
+        /* reversed depth: depth textures decode it (bit 16); a w-buffered draw's depth comes from the vertices
+         * (vsh_hlsl.c), a z-buffered one that tests or writes depth encodes it in the pixel shader (bit 3) */
+        key.wbuffer |= 0x10000u;
+        if (s_prep_vsh) {
+            if ((key.wbuffer & 1u) && !vkr_ab_rz_ps()) key.wbuffer &= ~1u;
+            else if (s_cur_depth && rs && (rs->depth_test_enable || rs->depth_write)) {
+                key.wbuffer |= 8u;
+                if (++s_rz_psdepth == 1 || s_rz_psdepth == 1000 || s_rz_psdepth == 100000)
+                    fprintf(stderr, "[GPU-VK] reversed depth: %u z-buffered draws wrote depth in the pixel shader (g%u)\n",
+                            s_rz_psdepth, s_gen);
+            }
+        }
     }
     memset(&c, 0, sizeof c);
     {

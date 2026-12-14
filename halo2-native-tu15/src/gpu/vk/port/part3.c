@@ -124,6 +124,9 @@ static const char s_depth_packed_hlsl[] =
     "  if (id.x >= w || id.y >= h) return;\n"
     "  int3 p = int3(id.xy, 0);\n"
     "  uint z = (uint)round(saturate(depth_tex.Load(p)) * 16777215.0f);\n"
+"#ifdef RZ\n"   /* reversed depth (VKR_RZ): the word is 0.0009765625 over the texel */
+"  z = (uint)min(round(0.0009765625 / max(depth_tex.Load(p), 1e-30)), 16777215.0f);\n"
+"#endif\n"
     "  uint s = stencil_tex.Load(p).r;\n"    /* Vulkan stencil view: .r (D3D's X24_G8 view: .g) */
     "  packed_tex[id.xy] = float4((z >> 16) & 255u, (z >> 8) & 255u,"
     " z & 255u, s) / 255.0f;\n"
@@ -142,6 +145,9 @@ static const char s_depth_argb_hlsl[] =
     "  if (id.x >= w || id.y >= h) return;\n"
     "  int3 p = int3(id.xy, 0);\n"
     "  uint z = (uint)round(saturate(depth_tex.Load(p)) * 16777215.0f);\n"
+"#ifdef RZ\n"   /* reversed depth (VKR_RZ): the word is 0.0009765625 over the texel */
+"  z = (uint)min(round(0.0009765625 / max(depth_tex.Load(p), 1e-30)), 16777215.0f);\n"
+"#endif\n"
     "  uint s = stencil_tex.Load(p).r;\n"    /* Vulkan stencil view: .r (D3D's X24_G8 view: .g) */
     "  packed_tex[id.xy] = float4((z >> 8) & 255u, z & 255u, s,"
     " (z >> 16) & 255u) / 255.0f;\n"
@@ -158,8 +164,13 @@ static VkrShader *packed_depth_cs(int layout)
     const char *src = layout ? s_depth_argb_hlsl : s_depth_packed_hlsl;
     size_t n = layout ? sizeof s_depth_argb_hlsl - 1 : sizeof s_depth_packed_hlsl - 1;
 
+    static char rz_src[2048];
     if (*cs || *failed)
         return *cs;
+    if (vkr_rz() && n + 16 < sizeof rz_src) {   /* reversed depth: the #ifdef RZ line */
+        n = (size_t)snprintf(rz_src, sizeof rz_src, "#define RZ 1\n%s", src);
+        src = rz_src;
+    }
     if (!compile(src, n, layout ? "depth_argb" : "depth_packed", "main", "cs_5_0", &code)) {
         *failed = 1;
         return NULL;

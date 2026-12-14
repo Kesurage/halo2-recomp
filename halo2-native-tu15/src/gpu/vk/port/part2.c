@@ -959,7 +959,7 @@ static int create_depth_msaa(Depth *d)
         d->msaa_tex = NULL;
         return 1;
     }
-    vkr_image_clear_depth(d->msaa_tex, VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 1.0f, 0);
+    vkr_image_clear_depth(d->msaa_tex, VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, vkr_depth_enc(1.0f), 0);
     d->msaa_count = n;
     return 1;
 }

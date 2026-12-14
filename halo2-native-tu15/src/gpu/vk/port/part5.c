@@ -521,7 +521,7 @@ static const char s_blur_hlsl[] =
 "  int2 ip = int2(pos.xy);\n"
 "  float4 c0 = col.Load(int3(ip, 0));\n"
 "  float d = dep.Load(int3(ip, 0));\n"
-"  float w = d / dz.y + dz.x;\n"
+"  float w = opt.w > 0.5 ? 0.0009765625 / max(d, 1e-30) : d / dz.y + dz.x;\n"
 "  if (!(w > opt.z)) return c0;\n"
 "  float2 L = pos.xy * dz.zw;\n"
 "  float3 b = float3((L.x - vp.z) / vp.x * w - kw.x, (L.y - vp.w) / vp.y * w - kw.y, w - kw.z);\n"
@@ -539,7 +539,8 @@ static const char s_blur_hlsl[] =
 "  [unroll] for (int i = 0; i < 8; i++) {\n"
 "    float2 t = uv + step * ((i + 0.5) / 8.0 - 0.5);\n"
 "    float dt = dep.Load(int3(clamp(int2(t * float2(W, H)), int2(0, 0), int2(W - 1, H - 1)), 0));\n"
-"    acc += (dt / dz.y + dz.x > opt.z) ? col.SampleLevel(lin, t, 0).rgb : c0.rgb;\n"
+"    float wt = opt.w > 0.5 ? 0.0009765625 / max(dt, 1e-30) : dt / dz.y + dz.x;\n"
+"    acc += (wt > opt.z) ? col.SampleLevel(lin, t, 0).rgb : c0.rgb;\n"
 "  }\n"
 "  return float4(acc / 8.0, c0.a);\n"
 "}\n";
@@ -706,6 +707,7 @@ static void blur_apply(void)
     c.dz[2] = (float)s_cur->w / (float)(s_cur->pw ? s_cur->pw : s_cur->w);
     c.dz[3] = (float)s_cur->h / (float)(s_cur->ph ? s_cur->ph : s_cur->h);
     c.opt[0] = 0.5f; c.opt[1] = 24.0f;
+    c.opt[3] = vkr_rz() ? 1.0f : 0.0f;   /* reversed depth (VKR_RZ): w is 0.0009765625 over the texel */
     /* nearer than a quarter of a world unit stays sharp: the w row is about 16384 per unit in Halo 2, and the
      * first-person weapon is drawn with its w row scaled down (about 0.15), so it lands far nearer than any wall */
     c.opt[2] = s_blur_near * sqrtf(s_cam.m[3][0] * s_cam.m[3][0] + s_cam.m[3][1] * s_cam.m[3][1] + s_cam.m[3][2] * s_cam.m[3][2]);

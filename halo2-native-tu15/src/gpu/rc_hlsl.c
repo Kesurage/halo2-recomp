@@ -302,12 +302,20 @@ size_t gpu_rc_hlsl(const GpuRcKey *k, char *out, size_t cap)
              * camera that a face's eyes and teeth stay behind its lids and lips (issue #15,
              * Cortana; a fixed 64 units plus a pixel's slope put them in front). */
             "  if (depth.w > 0.0) od -= clamp(od * depth.w, 2.0 / 16777215.0, 64.0 / 16777215.0);\n"
-            "  od = saturate(od);\n"
-            "  if (!window_allows(i.p.xy)) discard;\n");
+            "  od = saturate(od);\n");
+    else if (k->wbuffer & 8)
+        /* reversed depth (vk VKR_RZ, bit 16), a z-buffered draw: its depth encoded here, the decal bias first */
+        put(&b,
+            "float4 ps_main(PSIn i, out float od : SV_Depth) : SV_Target {\n"
+            "  od = i.p.z;\n"
+            "  if (depth.w > 0.0) od -= clamp(od * depth.w, 2.0 / 16777215.0, 64.0 / 16777215.0);\n"
+            "  od = saturate(od);\n");
     else
         put(&b,
-            "float4 ps_main(PSIn i) : SV_Target {\n"
-            "  if (!window_allows(i.p.xy)) discard;\n");
+            "float4 ps_main(PSIn i) : SV_Target {\n");
+    if ((k->wbuffer & 9) && (k->wbuffer & 0x10000))   /* reversed depth: VKR_RZC over the depth word */
+        put(&b, "  od = 0.0009765625 / max(od * 16777215.0, 0.0009765625);\n");
+    put(&b, "  if (!window_allows(i.p.xy)) discard;\n");
     if (k->wbuffer & 2)     /* two-sided lighting without the geometry shader (vk ps_only): back faces take oB0/oB1 */
         put(&b, "  if (%si.ff) { i.d0 = i.b0; i.d1 = i.b1; }\n", (k->wbuffer & 4) ? "" : "!");
     put(&b,
@@ -345,7 +353,10 @@ size_t gpu_rc_hlsl(const GpuRcKey *k, char *out, size_t cap)
             if (!k->tex_normalized[st])
                 put(&b, "    uv *= texinfo[%d].xy;\n", st);
             if (k->tex_depth[st]) {
-                put(&b, "    float d = t%d.Sample(s%d, uv).r * 16777215.0;\n", st, st);
+                if (k->wbuffer & 0x10000)   /* reversed depth (vk VKR_RZ): the word is VKR_RZC over the texel */
+                    put(&b, "    float d = min(0.0009765625 / max(t%d.Sample(s%d, uv).r, 1e-30), 16777215.0);\n", st, st);
+                else
+                    put(&b, "    float d = t%d.Sample(s%d, uv).r * 16777215.0;\n", st, st);
                 if (mode == 2)
                     put(&b, "    float z = clamp(tc[%d].z / q + texinfo[%d].z, 0.0, 16777215.0);\n", st, st);
                 else

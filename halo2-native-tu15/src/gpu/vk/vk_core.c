@@ -594,12 +594,47 @@ static struct {
  * blends its bloom onto the 3D picture without depth and then goes on with depth (the onn at 2x: one 1536x960
  * colour+depth reload a frame). */
 static int s_ab_off;     /* VKR_AB=1 (test): the pass-merging changes off in every other [VKR-STATS] window */
-int vkr_ab_off(void) { return s_ab_off; }
+/* VKR_AB_WBUF=1 with VKR_AB=1 (test): the vertex w-buffer depth (wbuf_vs) is what alternates instead; the pass
+ * merging stays on */
+static int ab_wbuf(void) { static int on = -1; if (on < 0) on = getenv("VKR_AB_WBUF") && getenv("VKR_AB_WBUF")[0] == '1'; return on; }
+static int ab_rz(void) { static int on = -1; if (on < 0) on = getenv("VKR_AB_RZ") && getenv("VKR_AB_RZ")[0] == '1'; return on; }
+int vkr_ab_off(void) { return ab_wbuf() || ab_rz() ? 0 : s_ab_off; }
+int vkr_ab_rz_ps(void) { return ab_rz() && s_ab_off; }
+int vkr_ab_wbuf_vs(void) { return ab_wbuf() && !s_ab_off; }
+int vkr_rz(void)
+{
+    static int on = -1;
+    if (on < 0 && !vkr.phys) return 0;     /* not before the device is chosen */
+    if (on < 0) {
+        const char *e = getenv("VKR_RZ");
+        /* default on: about 13 ms less GPU a frame at 2x on the onn (Mali-G57) than the shader's depth write */
+        on = !(e && e[0] == '0') && vkr.has_d32s8;
+        VKR_LOG("%s\n", on ? "reversed float depth (VKR_RZ=0 turns it off)" : "depth from the pixel shader (VKR_RZ off)");
+    }
+    return on;
+}
+float vkr_depth_enc(float v)
+{
+    float u = v * 16777215.0f;
+    if (!vkr_rz()) return v;
+    return u > VKR_RZC ? VKR_RZC / u : 1.0f;
+}
+static VkCompareOp rz_op(VkCompareOp o)
+{
+    if (!vkr_rz()) return o;
+    switch (o) {
+    case VK_COMPARE_OP_LESS: return VK_COMPARE_OP_GREATER;
+    case VK_COMPARE_OP_LESS_OR_EQUAL: return VK_COMPARE_OP_GREATER_OR_EQUAL;
+    case VK_COMPARE_OP_GREATER: return VK_COMPARE_OP_LESS;
+    case VK_COMPARE_OP_GREATER_OR_EQUAL: return VK_COMPARE_OP_LESS_OR_EQUAL;
+    default: return o;
+    }
+}
 static int keep_depth(void)
 {
     static int on = -1;
     if (on < 0) { const char *e = getenv("VKR_KEEP_DEPTH"); on = !(e && e[0] == '0'); }
-    return on && !s_ab_off;
+    return on && !vkr_ab_off();
 }
 static VkrImage *s_pair_c, *s_pair_d;       /* the last colour target drawn with a depth, and that depth */
 static VkImageView s_pair_cv, s_pair_dv;
@@ -1261,7 +1296,7 @@ VkrImage *vkr_image_create(uint32_t w, uint32_t h, uint32_t levels, uint32_t lay
     VkImageMemoryBarrier ib = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
     int depth = is_depth_format(format);
     if (!x) return NULL;
-    if (format == VK_FORMAT_D24_UNORM_S8_UINT && !vkr.has_d24s8) format = VK_FORMAT_D32_SFLOAT_S8_UINT;
+    if (format == VK_FORMAT_D24_UNORM_S8_UINT && (!vkr.has_d24s8 || vkr_rz())) format = VK_FORMAT_D32_SFLOAT_S8_UINT;
     im->format = format;
     im->w = w ? w : 1;
     im->h = h ? h : 1;
@@ -1589,7 +1624,7 @@ void vkr_image_upload_depth(VkrImage *im, uint32_t x, uint32_t y, uint32_t w, ui
         uint8_t *s = p + dbytes + (size_t)r * w;
         for (c = 0; c < w; c++) {
             uint32_t v = in[c] & 0x00FFFFFFu;
-            if (f32) { float f = (float)v / 16777215.0f; memcpy(&d[c], &f, 4); }
+            if (f32) { float f = vkr_depth_enc((float)v / 16777215.0f); memcpy(&d[c], &f, 4); }
             else d[c] = v;
             s[c] = (uint8_t)(in[c] >> 24);
         }
@@ -1800,9 +1835,15 @@ const uint8_t *vkr_readback_map(VkrReadback *rb, int dont_wait)
                 if (s_rb_pending[i].kind == 2) {
                     float f;
                     memcpy(&f, &wd[k], 4);
-                    if (f < 0) f = 0;
-                    if (f > 1) f = 1;
-                    d = (uint32_t)(f * 16777215.0f + 0.5f);
+                    if (vkr_rz()) {             /* VKR_RZC / the word */
+                        float u = f > VKR_RZC / 16777215.0f ? VKR_RZC / f : 16777215.0f;
+                        d = (uint32_t)(u + 0.5f);
+                        if (d > 0xFFFFFFu) d = 0xFFFFFFu;
+                    } else {
+                        if (f < 0) f = 0;
+                        if (f > 1) f = 1;
+                        d = (uint32_t)(f * 16777215.0f + 0.5f);
+                    }
                 } else d = wd[k] & 0x00FFFFFFu;
                 wd[k] = d | ((uint32_t)sp[k] << 24);
             }
@@ -1990,7 +2031,7 @@ static VkPipeline get_pipeline(const VkrPipeKey *k, VkrShader *const sh[3], Layo
     rs.cullMode = k->cull;
     rs.frontFace = k->front_ccw ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE;
     rs.depthClampEnable = k->depth_clamp && vkr.has_depth_clamp;
-    rs.depthBiasEnable = k->bias;
+    rs.depthBiasEnable = k->bias && !vkr_rz();     /* reversed depth: the shaders bias (vsh_hlsl.c) */
     rs.depthBiasConstantFactor = k->bias_const;
     rs.depthBiasSlopeFactor = k->bias_slope;
     rs.depthBiasClamp = k->bias_clamp;
@@ -1998,7 +2039,7 @@ static VkPipeline get_pipeline(const VkrPipeKey *k, VkrShader *const sh[3], Layo
     ms.rasterizationSamples = (VkSampleCountFlagBits)(k->samples ? k->samples : 1);
     ds.depthTestEnable = k->depth_format && k->depth_test;
     ds.depthWriteEnable = k->depth_format && k->depth_write;
-    ds.depthCompareOp = (VkCompareOp)k->depth_op;
+    ds.depthCompareOp = rz_op((VkCompareOp)k->depth_op);
     ds.stencilTestEnable = k->depth_format && k->stencil_test;
     ds.front = k->front;
     ds.back = k->back;
@@ -2779,6 +2820,9 @@ int vkr_init(void)
         VkFormatProperties fp;
         vkGetPhysicalDeviceFormatProperties(vkr.phys, VK_FORMAT_D24_UNORM_S8_UINT, &fp);
         vkr.has_d24s8 = (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) != 0;
+        vkGetPhysicalDeviceFormatProperties(vkr.phys, VK_FORMAT_D32_SFLOAT_S8_UINT, &fp);
+        vkr.has_d32s8 = (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) &&
+                        (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT);
     }
     {
         static VkExtensionProperties have_ext[512];

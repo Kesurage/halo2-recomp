@@ -692,6 +692,8 @@ GPU_SHADOW_HLSL
 "  float y = 1.0 - i.p.y * surf.w * 2.0;\n"
 "  float z = (i.p.z - depth.x) * depth.y;\n"
 "  o.p = float4(x * w, y * w, z * w, w);\n"
+/* reversed depth (VKR_RZ): 0.0009765625 over the depth word, per corner */
+"  if (depth.z > 1.5) o.p.z = z * 16777215.0 > 0.0009765625 ? w * 0.0009765625 / (z * 16777215.0) : 0.0009765625;\n"
 "  o.c = i.c;\n"
 "  o.uv = i.uv * texinfo.xy;\n"
 "  return o;\n"
@@ -703,7 +705,8 @@ GPU_SHADOW_HLSL
 "  float4 c = i.c;\n"
 "  if (texinfo.z > 0.5) {\n"
 "    float4 t = t0.Sample(s0, i.uv);\n"
-"    if (texinfo.w > 0.5) t = shadow_compare(t.r * 16777215.0, 0.0, (uint)texinfo.w - 1).xxxx;\n"
+"    if (texinfo.w > 0.5) t = shadow_compare(depth.z > 1.5 ? min(0.0009765625 / max(t.r, 1e-30), 16777215.0)\n"
+"                                            : t.r * 16777215.0, 0.0, (uint)texinfo.w - 1).xxxx;\n"
 "    c *= t;\n"
 "  }\n"
 "  if (alpha.z > 0.5) { int v = (int)(c.a * 255.0 + 0.5), r = (int)alpha.y; int f = (int)alpha.x;\n"
@@ -735,8 +738,12 @@ GPU_RC_CBUFFER
 "  float x = i.p.x * surf.z * 2.0 - 1.0;\n"
 "  float y = 1.0 - i.p.y * surf.w * 2.0;\n"
 "  float zr = (i.p.z - depth.x) * depth.y;\n"
-"  float z = depth.z > 0.5 ? saturate(zr) : zr;\n"
+"  float z = depth.z > 0.5 && depth.z < 1.5 ? saturate(zr) : zr;\n"
 "  o.p = float4(x * w, y * w, z * w, w);\n"
+/* reversed depth (VKR_RZ): 0.0009765625 over the depth word, per corner (exact for the w-buffer, which is linear on
+ * screen in 1 / w), the decal bias first (rc_hlsl.c) */
+"  if (depth.z > 1.5) { float v = zr; if (depth.w > 0.0) v -= clamp(v * depth.w, 2.0 / 16777215.0, 64.0 / 16777215.0);\n"
+"    o.p.z = v * 16777215.0 > 0.0009765625 ? w * 0.0009765625 / (v * 16777215.0) : 0.0009765625; }\n"
 "  o.d0 = i.d0; o.d1 = i.d1; o.fog = i.fog.x; o.fogp = i.fog.x;\n"
 "  o.tc0 = i.tc0; o.tc1 = i.tc1; o.tc2 = i.tc2; o.tc3 = i.tc3;\n"
 "  return o;\n"
@@ -1233,6 +1240,7 @@ static int ensure_device_for_scale(int scale_requested)
         return 0;
     }
     InterlockedExchange(&s_device_thread, (LONG)GetCurrentThreadId());
+    gpu_vsh_rz = vkr_rz();      /* reversed depth (needs the device's formats): before the first vertex shader */
     msaa_query_device();
     rs_reset();
     s_base_vs = build_shader(s_base_hlsl, "base", "vs_main", "vs_5_0");
