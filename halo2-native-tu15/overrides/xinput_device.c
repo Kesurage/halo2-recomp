@@ -307,27 +307,27 @@ static LONG switch_kind(SDL_Gamepad *g, int sdl_says_switch)
     return -1;
 }
 
-/* the kind of the pad on port 0 that just answered */
-static LONG pad_kind(void)
+/* the kind of the pad on `port` that just answered */
+static LONG pad_kind(DWORD port)
 {
     LONG k;
-    if (g_xi_ok[0])
+    if (g_xi_ok[port])
         return 0;
-    if (sp_pads[0]) {
-        switch (SDL_GetGamepadType(sp_pads[0])) {
+    if (sp_pads[port]) {
+        switch (SDL_GetGamepadType(sp_pads[port])) {
         case SDL_GAMEPAD_TYPE_PS3:
         case SDL_GAMEPAD_TYPE_PS4:
             return 1;
         case SDL_GAMEPAD_TYPE_PS5:
             return 4;
         case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO:
-            return switch_kind(sp_pads[0], 1);     /* third-party pads SDL knows come here too */
+            return switch_kind(sp_pads[port], 1);     /* third-party pads SDL knows come here too */
         case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_LEFT:
         case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_RIGHT:
         case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_PAIR:
             return 5;
         default:
-            k = switch_kind(sp_pads[0], 0);        /* a Switch pad SDL doesn't know: by vendor or name */
+            k = switch_kind(sp_pads[port], 0);        /* a Switch pad SDL doesn't know: by vendor or name */
             if (k >= 0)
                 return k;
             break;
@@ -448,12 +448,12 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
 
     g_controller_connected[dwPort] = TRUE;
 
-    if (dwPort == 0) {
-        if (pad_state_active(pState))
-            InterlockedExchange(&g_h2_input_kind, pad_kind());
-        else
-            note_keyboard();
-    }
+    /* Prompts follow whichever pad is in use: with pads on several ports (an idle PlayStation pad on port 1's
+     * place, the Xbox pad played on port 2) the game takes any of them. */
+    if (pad_state_active(pState))
+        InterlockedExchange(&g_h2_input_kind, pad_kind(dwPort));
+    else if (dwPort == 0)
+        note_keyboard();
     if (dwPort == 0)
         keyboard_merge(pState);
 
@@ -465,16 +465,18 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
     }
 
     /* BACK held + START opens the settings menu (overlay.c), so START does
-     * not also reach the game and open its pause menu behind it. */
-    if (dwPort == 0 && (pState->Gamepad.wButtons & XBOX_GAMEPAD_BACK))
+     * not also reach the game and open its pause menu behind it. Every port:
+     * the menus take whichever pad is used, not only the first (an idle pad
+     * plugged in first holds port 1). */
+    if (pState->Gamepad.wButtons & XBOX_GAMEPAD_BACK)
         pState->Gamepad.wButtons &= (WORD)~XBOX_GAMEPAD_START;
-    if (halo2_overlay_active() && dwPort == 0)
+    if (halo2_overlay_active())
         memset(pState, 0, sizeof *pState);
     return ERROR_SUCCESS;
 }
 
 /* The pad on `port` in XInput's own layout, with no keyboard or mouse merged
- * in: the settings and quit overlays are driven by pad 1 only. Returns 0 when
+ * in: the settings and quit overlays read every port. Returns 0 when
  * there is no pad (XInput or SDL) on that port. */
 int hitz_PadPeek(DWORD port, WORD *buttons, BYTE *lt, BYTE *rt,
                  SHORT *lx, SHORT *ly, SHORT *rx, SHORT *ry)

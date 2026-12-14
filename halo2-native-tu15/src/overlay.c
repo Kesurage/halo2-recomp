@@ -1642,19 +1642,30 @@ static void poll_listen_mouse(void)
 
 static void poll_pad(void)
 {
+    static WORD port_prev[4];
     WORD b = 0;
-    BYTE lt, rt;
-    SHORT lx, ly, rx, ry;
     WORD press;
     DWORD now = GetTickCount();
-    int mode = (int)s_mode;
+    int mode = (int)s_mode, combo = 0, p;
 
-    if (!hitz_PadPeek(0, &b, &lt, &rt, &lx, &ly, &rx, &ry))
-        b = 0;
-    if (ly > 20000) b |= 0x0001;
-    if (ly < -20000) b |= 0x0002;
-    if (lx < -20000) b |= 0x0004;
-    if (lx > 20000) b |= 0x0008;
+    /* Every connected pad drives the menus, not only port 1's: an idle pad plugged in first takes port 1 and
+     * the one being played sits on another (issue: a PS4 pad on USB left the Xbox pad unable to open or use
+     * F1). BACK + START counts only on one pad. */
+    for (p = 0; p < 4; p++) {
+        WORD pb = 0;
+        BYTE lt, rt;
+        SHORT lx, ly, rx, ry;
+        if (hitz_PadPeek((DWORD)p, &pb, &lt, &rt, &lx, &ly, &rx, &ry)) {
+            if (ly > 20000) pb |= 0x0001;
+            if (ly < -20000) pb |= 0x0002;
+            if (lx < -20000) pb |= 0x0004;
+            if (lx > 20000) pb |= 0x0008;
+        }
+        if ((pb & 0x0020) && (pb & ~port_prev[p] & 0x0010))
+            combo = 1;
+        port_prev[p] = pb;
+        b |= pb;
+    }
 
     if (s_unblock) {
         if (b == 0)
@@ -1669,7 +1680,7 @@ static void poll_pad(void)
      * button is up, so the START still held does not act in the menu; the
      * game never sees that START (overrides/xinput_device.c hides START
      * while BACK is held). */
-    if ((b & 0x0020) && (press & 0x0010) && !s_listen && mode != MODE_QUIT && mode != MODE_BUILD) {
+    if (combo && !s_listen && mode != MODE_QUIT && mode != MODE_BUILD) {
         if (mode == MODE_SET)
             close_overlay();
         else
