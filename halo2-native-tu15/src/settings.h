@@ -22,6 +22,8 @@ typedef struct Halo2Settings {
     int fov;              /* field of view, degrees across at 4:3: 70 the game's own (default), 60-120 (h2_interp.c); live */
     int button_prompts;   /* button icons (h2_buttons.c, issue #29): 0 follow the device used last (default), 1 Xbox,
                            * 2 PlayStation, 3 Nintendo, 4 keyboard, 5 PlayStation 5, 6 Joy-Con; live */
+    int draw_distance;    /* objects drawn and detailed this far, percent of the game's own (h2_draw_distance.c,
+                           * issue #29): 100 (default) - 300; the game's own in Xbox Live and XLink Kai games; live */
     int center_crosshair; /* 0/1: the view looks where the player aims, so the crosshair is in the middle (h2_interp.c);
                            * default off (the game's own, about 5 degrees below the middle); live */
     int language;         /* h2_lang.h's H2_LANG_*: the game's text (the console language it reads at start: next start)

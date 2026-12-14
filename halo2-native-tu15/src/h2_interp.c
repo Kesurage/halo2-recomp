@@ -2554,10 +2554,12 @@ static void cutscene_letterbox_check(void)
 }
 
 void h2_diag_frame(void);   /* h2_diag.c: [GAME] state lines, checked once a second */
+void h2_draw_distance_frame(void);   /* h2_draw_distance.c: the draw distance setting on the loaded map's models */
 
 void h2_interp_render_begin(void)
 {
     h2_diag_frame();
+    h2_draw_distance_frame();
     phase_probe('D');
     cutscene_letterbox_check();
     if (!interp_enabled())

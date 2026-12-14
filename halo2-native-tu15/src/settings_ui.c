@@ -85,8 +85,10 @@ static int *field(struct Halo2Settings *s, int id)
     case SU_HIRES: return &s->hires_textures;
     case SU_SMOOTH: return &s->smooth_motion;
     case SU_MOTION_BLUR: return &s->motion_blur;
+    case SU_DRAW_DISTANCE: return &s->draw_distance;
     case SU_FOV: return &s->fov;
     case SU_CROSSHAIR: return &s->center_crosshair;
+    case SU_BUTTON_PROMPTS: return &s->button_prompts;
     case SU_LANGUAGE: return &s->language;
     case SU_XLINKKAI: return &s->xlinkkai;
     case SU_SYSLINK: return &s->syslink_consoles;
@@ -122,6 +124,8 @@ const char *su_unavailable(int id, const SuState *st)
     switch (id) {
     case SU_FOV:
         return st->live_rules ? "Fixed at 70 in this game: Xbox Live and XLink Kai games use the game's own view." : NULL;
+    case SU_DRAW_DISTANCE:
+        return st->live_rules ? "Fixed in this game: Xbox Live and XLink Kai games use the game's own distance (100%)." : NULL;
     case SU_MOUSE_AIM:
         return st->live_rules ? "Off in this game: Xbox Live and XLink Kai games are controller only." : NULL;
     case SU_SYSLINK:

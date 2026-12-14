@@ -3,7 +3,7 @@
 #define H2_SETTINGS_TABLE_H
 
 enum { SU_TAB_DISPLAY, SU_TAB_GRAPHICS, SU_TAB_GAMEPLAY, SU_TAB_NETWORK, SU_TAB_CONTROLS, SU_TAB_COUNT };
-enum { SU_SCALE, SU_FULLSCREEN, SU_VSYNC, SU_FRAME_RATE, SU_WIDESCREEN, SU_AA, SU_ANISOTROPY, SU_HIRES, SU_SMOOTH, SU_MOTION_BLUR, SU_FOV, SU_CROSSHAIR, SU_LANGUAGE, SU_XLINKKAI, SU_SYSLINK, SU_MOUSE_AIM, SU_MOUSE_SENS, SU_MOUSE_INVERT, SU_COUNT };
+enum { SU_SCALE, SU_FULLSCREEN, SU_VSYNC, SU_FRAME_RATE, SU_WIDESCREEN, SU_AA, SU_ANISOTROPY, SU_HIRES, SU_SMOOTH, SU_MOTION_BLUR, SU_DRAW_DISTANCE, SU_FOV, SU_CROSSHAIR, SU_BUTTON_PROMPTS, SU_LANGUAGE, SU_XLINKKAI, SU_SYSLINK, SU_MOUSE_AIM, SU_MOUSE_SENS, SU_MOUSE_INVERT, SU_COUNT };
 
 #endif
 
@@ -30,10 +30,14 @@ static const char *const su_txt_smooth[] = { "Off", "On" };
 static const int su_val_smooth[] = { 0, 1 };
 static const char *const su_txt_motion_blur[] = { "Off", "On" };
 static const int su_val_motion_blur[] = { 0, 1 };
+static const char *const su_txt_draw_distance[] = { "100% (default)", "150%", "200%", "300%" };
+static const int su_val_draw_distance[] = { 100, 150, 200, 300 };
 static const char *const su_txt_fov[] = { "60", "65", "70 (default)", "75", "80", "85", "90", "95", "100", "105", "110", "115", "120" };
 static const int su_val_fov[] = { 60, 65, 70, 75, 80, 85, 90, 95, 100, 105, 110, 115, 120 };
 static const char *const su_txt_crosshair[] = { "Off", "On" };
 static const int su_val_crosshair[] = { 0, 1 };
+static const char *const su_txt_button_prompts[] = { "Match device", "Xbox", "PlayStation 4", "PlayStation 5", "Switch Pro", "Joy-Con", "Keyboard" };
+static const int su_val_button_prompts[] = { 0, 1, 2, 5, 3, 6, 4 };
 static const char *const su_txt_xlinkkai[] = { "Off", "On" };
 static const int su_val_xlinkkai[] = { 0, 1 };
 static const char *const su_txt_syslink[] = { "Recomp players", "Xbox and xemu" };
@@ -66,10 +70,14 @@ const SuRow su_rows[SU_COUNT] = {
       "Draws in-between frames, so the game's 30 updates a second move at 60." },
     { SU_TAB_GRAPHICS, "Motion blur", "display", "motion_blur", 2, su_txt_motion_blur, su_val_motion_blur, 0, 0, 1,
       "Blurs the 3D view along the camera's movement when you turn or move quickly. The HUD stays sharp." },
+    { SU_TAB_GRAPHICS, "Draw distance", "display", "draw_distance", 4, su_txt_draw_distance, su_val_draw_distance, 0, 0, 0,
+      "How far away people, vehicles and objects stay drawn and detailed. The game's own is 100%; Xbox Live games always use it." },
     { SU_TAB_GAMEPLAY, "Field of view", "display", "fov", 13, su_txt_fov, su_val_fov, 2, 0, 0,
       "How much you see around the crosshair; 70 is the game's own. Zoom keeps its ratio. Always 70 in Xbox Live." },
     { SU_TAB_GAMEPLAY, "Centered crosshair", "display", "center_crosshair", 2, su_txt_crosshair, su_val_crosshair, 0, 0, 1,
       "Puts the crosshair in the middle of the screen; the view turns to match, so shots still land on it." },
+    { SU_TAB_GAMEPLAY, "Button prompts", "display", "button_prompts", 7, su_txt_button_prompts, su_val_button_prompts, 0, 0, 1,
+      "The buttons shown in the game's text and the controller pictures. Match device follows what you used last." },
     { SU_TAB_GAMEPLAY, "Language", "display", "language", H2_LANG_COUNT, NULL, NULL, 0, 1, 1,
       "The game's text and these menus. The menus change at once, the game at its next start." },
     { SU_TAB_NETWORK, "XLink Kai", "network", "xlinkkai", 2, su_txt_xlinkkai, su_val_xlinkkai, 1, 0, 1,

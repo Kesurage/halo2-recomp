@@ -1087,6 +1087,9 @@ static void value_text(int id, char *out, size_t n)
     case SU_FOV:                       /* in Xbox Live's rules: the game's own, whatever the setting */
         snprintf(out, n, "%s", su_text(id, h2_mouse_live_rules() ? su_index_of(id, 70) : su_get(&s_edit, id)));
         return;
+    case SU_DRAW_DISTANCE:             /* the same: the game's own in Xbox Live's rules */
+        snprintf(out, n, "%s", su_text(id, h2_mouse_live_rules() ? su_index_of(id, 100) : su_get(&s_edit, id)));
+        return;
     case SU_HIRES:
         if (!hires_installed()) {           /* the download's state, short enough for the row */
             int st = tj_state();
