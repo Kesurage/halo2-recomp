@@ -187,7 +187,8 @@ static void gpu_time_end(void)
  * The time between passes (copies, blits, clears outside a pass) is the "between" line. */
 #define PT_MAX 256      /* passes timed per batch */
 typedef struct { uint32_t w, h, cfmt, dfmt, nc, draws; } PtRec;
-typedef struct { PtRec k; double ms; uint64_t n, draws; } PtSum;
+typedef struct { PtRec k; double ms; uint64_t n, draws; uint32_t bucket; } PtSum;
+static int s_pt_split = -1;   /* VKR_PASS_TIME_SPLIT=1: also by draws per pass (1, <=10, <=100, more) */
 static int s_pt = -1;
 static VkQueryPool s_ppool;
 static PtRec s_prec[RING][PT_MAX];
@@ -209,11 +210,11 @@ static void pass_time_report(void)
         for (j = i; j > 0 && s_psum[j].ms > s_psum[j - 1].ms; j--) { PtSum x = s_psum[j]; s_psum[j] = s_psum[j - 1]; s_psum[j - 1] = x; }
     fprintf(stderr, "[PASSTIME] %.1f s: GPU %.0f ms in %llu batches, passes %.0f ms, between passes %.0f ms\n",
             (t - s_pt_t0) / 1000, s_ptotal, (unsigned long long)s_pbatches, s_ptotal - s_pbetween, s_pbetween);
-    for (i = 0; i < s_npsum && i < 14; i++)
-        fprintf(stderr, "[PASSTIME]   %5.1f%% %7.0f ms  %6llu passes %7llu draws  %ux%u colour %u fmt %u depth %u\n",
+    for (i = 0; i < s_npsum && i < 20; i++)
+        fprintf(stderr, "[PASSTIME]   %5.1f%% %7.0f ms  %6llu passes %7llu draws  %ux%u colour %u fmt %u depth %u  <=%u draws\n",
                 s_ptotal > 0 ? 100 * s_psum[i].ms / s_ptotal : 0, s_psum[i].ms, (unsigned long long)s_psum[i].n,
                 (unsigned long long)s_psum[i].draws, s_psum[i].k.w, s_psum[i].k.h, s_psum[i].k.nc, s_psum[i].k.cfmt,
-                s_psum[i].k.dfmt);
+                s_psum[i].k.dfmt, s_psum[i].bucket);
     s_npsum = 0; s_pbetween = s_ptotal = 0; s_pbatches = 0; s_pt_t0 = t;
 }
 static void pass_time_collect(void)
@@ -222,6 +223,7 @@ static void pass_time_collect(void)
     uint32_t n = s_pn[g.slot], i;
     if (s_pt < 0) s_pt = getenv("VKR_PASS_TIME") && getenv("VKR_PASS_TIME")[0] == '1';
     if (!s_pt || !vkr.dev) return;
+    if (s_pt_split < 0) s_pt_split = getenv("VKR_PASS_TIME_SPLIT") && getenv("VKR_PASS_TIME_SPLIT")[0] == '1';
     if (!s_ppool) {
         VkQueryPoolCreateInfo ci = { VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO };
         ci.queryType = VK_QUERY_TYPE_TIMESTAMP;
@@ -239,13 +241,16 @@ static void pass_time_collect(void)
                 PtRec *r = &s_prec[g.slot][i];
                 int k;
                 inpass += ms;
+                uint32_t b = r->draws <= 1 ? 1 : r->draws <= 10 ? 10 : r->draws <= 100 ? 100 : 9999;
                 for (k = 0; k < s_npsum; k++)
                     if (s_psum[k].k.w == r->w && s_psum[k].k.h == r->h && s_psum[k].k.cfmt == r->cfmt &&
-                        s_psum[k].k.dfmt == r->dfmt && s_psum[k].k.nc == r->nc) break;
+                        s_psum[k].k.dfmt == r->dfmt && s_psum[k].k.nc == r->nc &&
+                        (s_pt_split ? s_psum[k].bucket == b : 1)) break;
                 if (k == s_npsum) {
                     if (s_npsum == 48) continue;
                     memset(&s_psum[k], 0, sizeof s_psum[k]);
                     s_psum[k].k = *r;
+                    s_psum[k].bucket = s_pt_split ? b : 0;
                     s_npsum++;
                 }
                 s_psum[k].ms += ms; s_psum[k].n++; s_psum[k].draws += r->draws;
@@ -381,6 +386,46 @@ static void split_trace(void)
     static unsigned total;
     if (on < 0) on = getenv("VKR_SPLIT_TRACE") && getenv("VKR_SPLIT_TRACE")[0] == '1';
     if (on) stack_trace("pass split", tab, &total, 20000, 0.0);
+}
+/* VKR_PASS_LOG=1 (profiling): every 15 s, the next 80 pass openings in order -- size, formats, load ops, the
+ * draws of the pass before and what ended it (code addresses past the end call) */
+static int s_pl = -1, s_pl_left;
+static double s_pl_t;
+static uintptr_t s_pl_end[6], s_pl_base;
+static uint64_t s_pl_draws0;
+static void pass_log_end(void)
+{
+    WtStack s;
+    int j;
+    if (s_pl < 0) s_pl = getenv("VKR_PASS_LOG") && getenv("VKR_PASS_LOG")[0] == '1';
+    if (!s_pl || !s_pl_left) return;
+    if (!s_pl_base) { Dl_info di; if (dladdr((void *)pass_log_end, &di)) s_pl_base = (uintptr_t)di.dli_fbase; }
+    s.n = 0;
+    _Unwind_Backtrace(wt_cb, &s);
+    for (j = 0; j < 6; j++) s_pl_end[j] = j + 2 < s.n ? s.pc[j + 2] - s_pl_base : 0;
+}
+static double now_ms(void);
+static void pass_log_begin(uint32_t w, uint32_t h, uint32_t nc, uint32_t cfmt, uint32_t dfmt, int cl, int dl, uint64_t draws,
+                           const uint64_t ids[4])
+{
+    if (s_pl < 0) s_pl = getenv("VKR_PASS_LOG") && getenv("VKR_PASS_LOG")[0] == '1';
+    if (!s_pl) return;
+    if (!s_pl_left) {
+        double t = now_ms();
+        if (t - s_pl_t < 15000) { s_pl_draws0 = draws; return; }
+        s_pl_t = t; s_pl_left = 80;
+        memset(s_pl_end, 0, sizeof s_pl_end);
+        fprintf(stderr, "[PASSLOG] ---- next 80 passes\n");
+    }
+    fprintf(stderr, "[PASSLOG] %ux%u c%u f%u d%u load %c%c img %x/%x dep %x/%x | before: %llu draws, ended by %lx %lx %lx %lx %lx %lx\n",
+            w, h, nc, cfmt, dfmt, cl ? 'C' : 'L', dl ? 'C' : 'L',
+            (unsigned)(ids[0] & 0xffffff), (unsigned)(ids[1] & 0xffffff),
+            (unsigned)(ids[2] & 0xffffff), (unsigned)(ids[3] & 0xffffff),
+            (unsigned long long)(draws - s_pl_draws0),
+            (unsigned long)s_pl_end[0], (unsigned long)s_pl_end[1], (unsigned long)s_pl_end[2],
+            (unsigned long)s_pl_end[3], (unsigned long)s_pl_end[4], (unsigned long)s_pl_end[5]);
+    s_pl_draws0 = draws;
+    s_pl_left--;
 }
 static void wait_trace(double ms)
 {
@@ -538,7 +583,26 @@ static struct {
     VkImageAspectFlags pending_ds;
     float pending_depth;
     uint32_t pending_stencil;
+    /* the depth stays attached while the draws have none (keep_depth): their pipelines test and write nothing */
+    int depth_off;
 } pass;
+
+/* VKR_KEEP_DEPTH (default on; =0 off): a draw into the same colour target without depth keeps the pass and its
+ * depth attachment, with depth and stencil off in its pipeline, instead of ending the pass and beginning a
+ * colour-only one; and a colour-only pass on a target last drawn with a depth gets that depth attached (off), so
+ * the draws with depth that follow continue it. Each pass on a tiler loads and stores the whole target: Halo 2
+ * blends its bloom onto the 3D picture without depth and then goes on with depth (the onn at 2x: one 1536x960
+ * colour+depth reload a frame). */
+static int s_ab_off;     /* VKR_AB=1 (test): the pass-merging changes off in every other [VKR-STATS] window */
+int vkr_ab_off(void) { return s_ab_off; }
+static int keep_depth(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("VKR_KEEP_DEPTH"); on = !(e && e[0] == '0'); }
+    return on && !s_ab_off;
+}
+static VkrImage *s_pair_c, *s_pair_d;       /* the last colour target drawn with a depth, and that depth */
+static VkImageView s_pair_cv, s_pair_dv;
 
 static void barrier(void)
 {
@@ -584,6 +648,7 @@ void vkr_end_pass(void)
 {
     if (!pass.active) { flush_pending_clears(); return; }
     split_trace();
+    pass_log_end();
     query_suspend();
     if (s_rp) vkCmdEndRenderPass(g.cmd[g.slot]);
     else g.end_rendering(g.cmd[g.slot]);
@@ -613,11 +678,20 @@ void vkr_set_targets(VkrImage *const *color, const VkImageView *color_views, uin
                      VkImageView depth_view)
 {
     uint32_t i;
-    int same = ncolor == pass.ncolor && depth == pass.depth && (!depth || depth_view == pass.depth_view);
-    for (i = 0; same && i < ncolor; i++)
-        if (color[i] != pass.color[i] || (color[i] && color_views[i] != pass.color_view[i])) same = 0;
+    int colours = ncolor == pass.ncolor, same;
+    VkImageView dv = depth ? (depth_view ? depth_view : depth->target) : VK_NULL_HANDLE;
+    for (i = 0; colours && i < ncolor; i++)
+        if (color[i] != pass.color[i] ||
+            (color[i] && (color_views && color_views[i] ? color_views[i] : color[i]->target) != pass.color_view[i]))
+            colours = 0;
+    same = colours && depth == (pass.depth_off ? NULL : pass.depth) && (!depth || dv == pass.depth_view);
     if (same) return;
+    if (colours && ncolor && keep_depth() && pass.depth) {
+        if (!depth) { pass.depth_off = 1; return; }                     /* the depth stays, unused */
+        if (pass.depth_off && depth == pass.depth && dv == pass.depth_view) { pass.depth_off = 0; return; }
+    }
     vkr_end_pass();
+    pass.depth_off = 0;
     for (i = 0; i < 4; i++) {
         pass.color[i] = i < ncolor ? color[i] : NULL;
         pass.color_view[i] = i < ncolor && color[i] ? (color_views && color_views[i] ? color_views[i] : color[i]->target)
@@ -626,7 +700,14 @@ void vkr_set_targets(VkrImage *const *color, const VkImageView *color_views, uin
     pass.ncolor = ncolor;
     while (pass.ncolor && !pass.color[pass.ncolor - 1]) pass.ncolor--;
     pass.depth = depth;
-    pass.depth_view = depth ? (depth_view ? depth_view : depth->target) : VK_NULL_HANDLE;
+    pass.depth_view = dv;
+    if (!depth && keep_depth() && pass.ncolor == 1 && pass.color[0] && pass.color[0] == s_pair_c &&
+        pass.color_view[0] == s_pair_cv && s_pair_d && s_pair_d->w >= pass.color[0]->w &&
+        s_pair_d->h >= pass.color[0]->h && s_pair_d->samples == pass.color[0]->samples) {
+        pass.depth = s_pair_d;          /* attached, off: the draws with this depth that usually follow continue */
+        pass.depth_view = s_pair_dv;
+        pass.depth_off = 1;
+    }
 }
 
 /* ---- the render-pass fallback ---- */
@@ -811,6 +892,11 @@ static int begin_pass(void)
         if (!h || pass.depth->h < h) h = pass.depth->h;
         pass.depth->busy = pass.depth->written = g.serial;
     }
+    pass_log_begin(w, h, pass.ncolor, pass.ncolor && pass.color[0] ? (uint32_t)pass.color[0]->format : 0,
+                   pass.depth ? (uint32_t)pass.depth->format : 0, (pass.pending_color & 1u) != 0,
+                   (pass.pending_ds & VK_IMAGE_ASPECT_DEPTH_BIT) != 0, st.draws,
+                   (const uint64_t[4]){ (uint64_t)(uintptr_t)pass.color[0], (uint64_t)pass.color_view[0],
+                                        (uint64_t)(uintptr_t)pass.depth, (uint64_t)pass.depth_view });
     pass.pending_color = 0;
     pass.pending_ds = 0;
     if (!w || !h) return 0;
@@ -869,6 +955,10 @@ static int begin_pass(void)
     pass.active = 1;
     pass.w = w;
     pass.h = h;
+    if (pass.ncolor == 1 && pass.color[0] && pass.depth && !pass.depth_off) {
+        s_pair_c = pass.color[0]; s_pair_cv = pass.color_view[0];
+        s_pair_d = pass.depth; s_pair_dv = pass.depth_view;
+    }
     st.passes++;
     query_resume();
     return 1;
@@ -907,7 +997,7 @@ void vkr_clear_targets(uint32_t color_mask, const float rgba[4], VkImageAspectFl
     for (i = 0; i < pass.ncolor; i++)
         if (pass.color[i]) { if (!w || pass.color[i]->w < w) w = pass.color[i]->w; if (!h || pass.color[i]->h < h) h = pass.color[i]->h; }
     if (pass.depth) { if (!w || pass.depth->w < w) w = pass.depth->w; if (!h || pass.depth->h < h) h = pass.depth->h; }
-    if (!pass.depth) ds = 0;
+    if (!pass.depth || pass.depth_off) ds = 0;
     else ds &= pass.depth->aspect;
     color_mask &= (1u << pass.ncolor) - 1;
     if (!color_mask && !ds) return;
@@ -1299,7 +1389,8 @@ void vkr_image_release(VkrImage *im)
     {
         uint32_t i;
         for (i = 0; i < 4; i++) if (pass.color[i] == im) { vkr_end_pass(); pass.color[i] = NULL; }
-        if (pass.depth == im) { vkr_end_pass(); pass.depth = NULL; }
+        if (pass.depth == im) { vkr_end_pass(); pass.depth = NULL; pass.depth_off = 0; }
+        if (s_pair_c == im || s_pair_d == im) s_pair_c = s_pair_d = NULL;
     }
     vkr_defer(image_free_fn, (ImageX *)im);
 }
@@ -2143,7 +2234,24 @@ static int prepare(VkrDraw *d)
     d->key.samples = pass.ncolor && pass.color[0] ? pass.color[0]->samples : pass.depth ? pass.depth->samples : 1;
     l = get_layout(sh, VK_SHADER_STAGE_ALL_GRAPHICS);
     if (!l) return 0;
-    p = get_pipeline(&d->key, sh, l);
+    if (pass.depth_off) {               /* a draw reading the depth it does not draw with: the depth comes off */
+        uint32_t st_, s_;
+        for (st_ = 0; st_ < VKD_STAGES && pass.depth; st_++)
+            for (s_ = 0; s_ < 16; s_++)
+                if (d->srv[st_][s_] && image_has_view(pass.depth, d->srv[st_][s_])) {
+                    vkr_end_pass();
+                    pass.depth = NULL; pass.depth_view = VK_NULL_HANDLE; pass.depth_off = 0;
+                    d->key.depth_format = 0;
+                    d->key.samples = pass.color[0] ? pass.color[0]->samples : 1;
+                    break;
+                }
+    }
+    if (pass.depth_off) {               /* the depth is attached for the pass's sake only */
+        VkrPipeKey k = d->key;
+        k.depth_test = k.depth_write = k.stencil_test = 0;
+        p = get_pipeline(&k, sh, l);
+    } else
+        p = get_pipeline(&d->key, sh, l);
     if (!p || !begin_pass()) return 0;
     c = vkr_cmd();
     vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
@@ -3030,7 +3138,7 @@ static void auto_scale_frame(void)
 
 void vkr_stats_frame(void)
 {
-    static int on = -1;
+    static int on = -1, s_ab = -1;
     static unsigned frames;
     static double t0;
     pcache_save(0);
@@ -3040,9 +3148,12 @@ void vkr_stats_frame(void)
     {
         double f = frames, dt = now_ms() - t0;
         fprintf(stderr, "[VKR-STATS] %.1f ms/frame | per frame: draws %.0f passes %.1f submits %.1f waits %.1f (%.1f ms) "
-                        "barriers %.1f uploads %.1f (%.0f KB) readbacks %.1f new pipelines %.1f feedback %.1f | GPU %.1f ms\n",
+                        "barriers %.1f uploads %.1f (%.0f KB) readbacks %.1f new pipelines %.1f feedback %.1f | GPU %.1f ms%s\n",
                 dt / f, st.draws / f, st.passes / f, st.submits / f, st.waits / f, st.wait_ms / f, st.barriers / f,
-                st.uploads / f, st.upload_bytes / f / 1024.0, st.readbacks / f, st.pipes / f, st.feedback / f, st.gpu_ms / f);
+                st.uploads / f, st.upload_bytes / f / 1024.0, st.readbacks / f, st.pipes / f, st.feedback / f, st.gpu_ms / f,
+                s_ab < 1 ? "" : s_ab_off ? " | ab off" : " | ab on");
+        if (s_ab < 0) s_ab = getenv("VKR_AB") && getenv("VKR_AB")[0] == '1';
+        if (s_ab == 1) s_ab_off = !s_ab_off;
     }
     memset(&st, 0, sizeof st);
     frames = 0;

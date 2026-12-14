@@ -191,6 +191,7 @@ typedef struct {
 void vkr_set_targets(VkrImage *const *color, const VkImageView *color_views, uint32_t ncolor,
                      VkrImage *depth, VkImageView depth_view);
 void vkr_end_pass(void);
+int vkr_ab_off(void);              /* VKR_AB=1 (test): this [VKR-STATS] window runs without the pass merging */
 int  vkr_in_pass(void);
 /* clears of the bound targets (inside the pass, or as the pass's load op) */
 void vkr_clear_targets(uint32_t color_mask, const float rgba[4], VkImageAspectFlags ds, float depth,

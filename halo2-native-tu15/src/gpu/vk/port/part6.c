@@ -187,8 +187,22 @@ static void gpu_work_checkpoint(void)
 {
     unsigned slot;
 
+    static int merge = -1;
     if (!s_work_operations)
         return;
+    /* A batch with no guest semaphore to release only bounds the work: the newest such batch grows instead of a
+     * new one starting. Eight of them filled the ring and its wait sent the batch in the middle of the frame's
+     * scene, which ends the render pass (on a tiler a store and load of the 3D picture: the onn at 2x, ~1 a frame).
+     * RECOMP_GPU_WORK_MERGE=0: a batch every 128 operations again. */
+    if (merge < 0) { const char *e = getenv("RECOMP_GPU_WORK_MERGE"); merge = !(e && e[0] == '0'); }
+    if (merge && !vkr_ab_off() && s_work_count) {
+        unsigned last = (s_work_head + s_work_count - 1) % MAX_GPU_WORK_BATCHES;
+        if (!s_work_release[last].address) {
+            s_work_events[last] = vkr_event();
+            s_work_operations = 0;
+            return;
+        }
+    }
     while (s_work_count == MAX_GPU_WORK_BATCHES)
         gpu_work_retire(1);
     slot = (s_work_head + s_work_count) % MAX_GPU_WORK_BATCHES;
