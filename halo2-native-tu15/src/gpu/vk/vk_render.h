@@ -47,7 +47,7 @@ void halo2_smaa_set_enabled(int enabled);
 int  halo2_smaa_enabled(void);
 void halo2_smaa_shutdown(void);
 
-/* tex_pack: hi-res replacements (none in the Vulkan build yet: always "no replacement") */
+/* tex_pack: hi-res replacements (vk_tex_pack.c): 1 found (a reference), 2 still loading, 0 none */
 int vkr_texpack_lookup(uint64_t hash, unsigned width, unsigned height, int cube, VkrImage **tex,
                        unsigned *levels, unsigned *lod_extra);
 

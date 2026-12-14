@@ -471,6 +471,7 @@ static void stack_trace(const char *what, WtEntry *tab, unsigned *total, unsigne
 VkCommandBuffer vkr_cmd(void) { g.recorded = 1; return g.cmd[g.slot]; }
 uint64_t vkr_serial(void) { return g.serial; }
 int vkr_recorded(void) { return g.recorded; }
+int vkr_has_bc(void) { return vkr.has_bc; }
 
 static void ring_retire(void);
 static void trace_arm(double wait_ms);

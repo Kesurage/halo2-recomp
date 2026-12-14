@@ -1787,10 +1787,13 @@ static int d3d_flip_readback(uint32_t color_va)
     return ok;
 }
 
+void app_menu_flip(void);   /* vk_stubs.c / the Android app's menu */
+
 static void d3d_flip(void)
 {
     s_pipe.valid = 0;
     pump_live_settings();
+    app_menu_flip();
     if (s_dev)
         gpu_work_begin();
     update_native_output(s_last_presented ? s_last_presented : s_cur);

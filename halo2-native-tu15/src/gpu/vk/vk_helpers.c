@@ -524,13 +524,4 @@ void halo2_smaa_shutdown(void) {}
 /* ======================================================================== */
 /* tex_pack: hi-res replacements                                            */
 /* ======================================================================== */
-/* VK-TODO: tex_pack.c's DDS loader onto vkr_image_create(_bc) + vkr_image_upload */
-int vkr_texpack_lookup(uint64_t hash, unsigned width, unsigned height, int cube, VkrImage **tex,
-                       unsigned *levels, unsigned *lod_extra)
-{
-    (void)hash; (void)width; (void)height; (void)cube;
-    if (tex) *tex = NULL;
-    if (levels) *levels = 0;
-    if (lod_extra) *lod_extra = 0;
-    return 0;
-}
+/* vkr_texpack_lookup: vk_tex_pack.c */

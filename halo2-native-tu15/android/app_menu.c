@@ -25,20 +25,24 @@ extern int g_h2_fov, g_h2_center_crosshair;     /* h2_interp.c */
 void halo2_gpu_set_motion_blur(int on);         /* gpu/vk port part5.c */
 float gpu_scale_value(void);                    /* gpu/render_scale.c */
 int gpu_scale_set_value(float scale);
+void halo2_gpu_set_hires(int on);              /* gpu/vk port part2.c: render thread */
+void texpack_set_active(int on);                /* gpu/vk/vk_tex_pack.c */
 
 int g_app_cutscene_fill = 1;                    /* app_android.c halo2_cutscene_view */
 
 typedef struct { const char *name; int value, lo, hi, step; } Setting;
 /* resolution: x100 (100 = the Xbox's 640x480 made wider, 200 = twice that each way) */
-enum { S_RES, S_FOV, S_CROSS, S_BLUR, S_CUT, S_COUNT };
+enum { S_RES, S_HIRES, S_FOV, S_CROSS, S_BLUR, S_CUT, S_COUNT };
 static Setting s_set[S_COUNT] = {
     { "resolution", 100, 100, 300, 50 },
+    { "hires_textures", 1, 0, 1, 1 },
     { "fov", 70, 60, 120, 5 },
     { "center_crosshair", 1, 0, 1, 1 },
     { "motion_blur", 0, 0, 1, 1 },
     { "cutscene_fill", 1, 0, 1, 1 },
 };
 static volatile int s_res_pending;              /* x100, 0 = none: made by app_menu_frame */
+static volatile int s_hires_pending;            /* 1 off, 2 on: made by app_menu_frame */
 static volatile int s_open, s_paused;
 
 static int settings_path(char *out, size_t n)
@@ -72,6 +76,10 @@ static void apply(int id, int boot)
     switch (id) {
     case S_RES:
         if (!boot) s_res_pending = v;
+        break;
+    case S_HIRES:
+        if (boot) texpack_set_active(v);        /* before the first texture */
+        else s_hires_pending = v ? 2 : 1;
         break;
     case S_FOV: g_h2_fov = v; break;
     case S_CROSS: g_h2_center_crosshair = v; break;
@@ -111,9 +119,23 @@ void app_menu_boot(void)
         s_set[S_CUT].value = getenv("RECOMP_HALO2_CUTSCENE_FILL")[0] != '0';
     for (i = 0; i < S_COUNT; i++)
         apply(i, 1);
-    fprintf(stderr, "[MENU] settings: resolution %.2fx, field of view %d, centred crosshair %d, motion blur %d, "
-            "full-screen cutscenes %d\n", s_set[S_RES].value / 100.0, s_set[S_FOV].value, s_set[S_CROSS].value,
+    fprintf(stderr, "[MENU] settings: resolution %.2fx, hi-res textures %d, field of view %d, centred crosshair %d, "
+            "motion blur %d, full-screen cutscenes %d\n", s_set[S_RES].value / 100.0, s_set[S_HIRES].value,
+            s_set[S_FOV].value, s_set[S_CROSS].value,
             s_set[S_BLUR].value, s_set[S_CUT].value);
+}
+
+/* Between frames on the render thread (part6.c d3d_flip, where the PC applies its settings): hi-res textures on or
+ * off. It drops cached textures, so never mid-frame: a draw still holding one crashed (a level, the switch turned
+ * off, on and off). */
+void app_menu_flip(void)
+{
+    int hr = s_hires_pending;
+    if (hr) {
+        s_hires_pending = 0;
+        halo2_gpu_set_hires(hr == 2);
+        fprintf(stderr, "[MENU] hi-res textures %s\n", hr == 2 ? "on" : "off");
+    }
 }
 
 /* Every frame on the game's render thread (app_android.c halo2_cutscene_view): a resolution chosen in the menu. The

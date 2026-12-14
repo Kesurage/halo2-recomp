@@ -30,6 +30,13 @@ public class MainActivity extends SDLActivity {
     static native String nativeSettingsGet();
     static native void nativeSettingSet(String name, int value);
     static native void nativeQuitGame();
+    /* app_texpack.c: the hi-res texture pack installer (TexturePackJob) */
+    static native String nativeTexPackParts();
+    static native String nativeInstallDir();
+    static native String nativeTexUnpack(String archive, String dest);
+    static native long nativeTexUnpacked(boolean reset);
+    static native void nativeTexStop();
+    static native void nativeTexInstalled();
 
     @Override
     protected String[] getLibraries() {
@@ -95,6 +102,8 @@ public class MainActivity extends SDLActivity {
         private boolean mQuitAsk;
         private TextView mHelp;
         private long mStickAt;
+        private Runnable mTick;
+        private boolean mPackAsk;
 
         SettingsMenu(MainActivity a) {
             super(a);
@@ -110,6 +119,7 @@ public class MainActivity extends SDLActivity {
         private static String label(String key) {
             switch (key) {
             case "resolution": return "Resolution";
+            case "hires_textures": return "Hi-res textures";
             case "fov": return "Field of view";
             case "center_crosshair": return "Centred crosshair";
             case "motion_blur": return "Motion blur";
@@ -122,6 +132,8 @@ public class MainActivity extends SDLActivity {
             switch (key) {
             case "resolution": return "How sharp the 3D view is: 1x is the Xbox's own size made wider. Higher costs more GPU; "
                     + "the game steps down by itself if the GPU falls behind.";
+            case "hires_textures": return "On: the texture pack's sharper textures (the pack goes in the game's "
+                    + "textures folder). They load in the background, so a new area shows the game's own for a moment.";
             case "fov": return "How wide the view is, in degrees across a 4:3 picture. 70 is the game's own.";
             case "center_crosshair": return "On: the view looks where you aim, so the crosshair is in the middle of the screen. "
                     + "Off: the game's own, a little below the middle.";
@@ -165,6 +177,11 @@ public class MainActivity extends SDLActivity {
                 r.step = Integer.parseInt(v[3]);
                 mRows.add(r);
             }
+            Row pack = new Row();
+            pack.key = "texture_pack"; pack.label = "Hi-res texture pack"; pack.action = true;
+            pack.help = "Downloads the hi-res texture pack from GitHub (the PC's pack, made smaller for this device as it "
+                    + "unpacks; about 1.7 GB once installed). You can keep playing; it resumes if stopped.";
+            mRows.add(pack);
             Row resume = new Row();
             resume.key = "resume"; resume.label = "Resume"; resume.help = "Back to the game."; resume.action = true;
             Row quit = new Row();
@@ -201,11 +218,11 @@ public class MainActivity extends SDLActivity {
                 t.setSingleLine(true);
                 LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
                         ViewGroup.LayoutParams.WRAP_CONTENT);
-                if (r.key.equals("resume")) lp.topMargin = (int) dp(10);
+                if (r.key.equals("texture_pack")) lp.topMargin = (int) dp(10);
                 t.setLayoutParams(lp);
                 t.setOnTouchListener((v, ev) -> {
                     if (ev.getAction() != MotionEvent.ACTION_UP) return true;
-                    if (mSel != idx) mQuitAsk = false;
+                    if (mSel != idx) { mQuitAsk = false; mPackAsk = false; }
                     mSel = idx;
                     if (r.action) choose();
                     else change(ev.getX() < v.getWidth() / 2f ? -1 : 1);
@@ -234,6 +251,14 @@ public class MainActivity extends SDLActivity {
             int width = (int) Math.min(dp(560), mAct.getResources().getDisplayMetrics().widthPixels * 0.9f);
             w.setLayout(width, ViewGroup.LayoutParams.WRAP_CONTENT);
             mSel = mRows.size() - 2;   /* Resume */
+            mTick = new Runnable() {    /* the pack's progress, while the menu is open */
+                @Override public void run() {
+                    if (!isShowing()) return;
+                    refresh();
+                    mHelp.postDelayed(this, 500);
+                }
+            };
+            mHelp.postDelayed(mTick, 500);
             refresh();
         }
 
@@ -254,7 +279,9 @@ public class MainActivity extends SDLActivity {
                 Row r = mRows.get(i);
                 boolean sel = i == mSel;
                 String text;
-                if (r.action) text = r.key.equals("quit") && mQuitAsk ? "Quit game?  Choose again to quit" : r.label;
+                if (r.key.equals("texture_pack"))
+                    text = r.label + "    " + (mPackAsk ? "Stop the download?  Choose again to stop" : TexturePackJob.status());
+                else if (r.action) text = r.key.equals("quit") && mQuitAsk ? "Quit game?  Choose again to quit" : r.label;
                 else text = r.label + "    " + (sel ? "◀ " : "") + valueText(r) + (sel ? " ▶" : "");
                 r.view.setText(text);
                 r.view.setTextColor(sel ? C_SEL_TEXT : C_TEXT);
@@ -278,6 +305,15 @@ public class MainActivity extends SDLActivity {
             Row r = mRows.get(mSel);
             if (!r.action) { change(1); return; }
             if (r.key.equals("resume")) { dismiss(); return; }
+            if (r.key.equals("texture_pack")) {
+                if (TexturePackJob.state == TexturePackJob.RUNNING) {
+                    if (!mPackAsk) { mPackAsk = true; return; }
+                    mPackAsk = false;
+                    TexturePackJob.requestStop();
+                } else if (TexturePackJob.state != TexturePackJob.DONE && !TexturePackJob.installed())
+                    TexturePackJob.start();
+                return;
+            }
             if (r.key.equals("quit")) {
                 if (!mQuitAsk) { mQuitAsk = true; return; }
                 dismiss();
@@ -288,6 +324,7 @@ public class MainActivity extends SDLActivity {
         private void move(int d) {
             mSel = (mSel + d + mRows.size()) % mRows.size();
             mQuitAsk = false;
+            mPackAsk = false;
         }
 
         /* The controller also goes on to SDL while the menu has the focus, so the game's controller state stays true:
