@@ -50,10 +50,18 @@ public class MainActivity extends SDLActivity {
             lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
             getWindow().setAttributes(lp);
         }
+        {   /* game files on a removable card (copied in on a PC): the native side runs from that folder (app_android.c) */
+            java.io.File[] dirs = getExternalFilesDirs(null);   /* also creates the app's folder on each volume */
+            for (int i = 1; dirs != null && i < dirs.length; i++)
+                if (dirs[i] != null && new java.io.File(dirs[i], "game_files/default.xbe").exists()) {
+                    try { android.system.Os.setenv("H2_CARD_DIR", dirs[i].getAbsolutePath(), true); }
+                    catch (android.system.ErrnoException e) { }
+                    break;
+                }
+        }
         super.onCreate(state);
         sSelf = this;
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);   /* no screen-off mid-match */
-        getExternalFilesDir(null);                                              /* creates the install folder */
     }
 
     /* The menu takes the window focus: SDL would take that as the app going to the background (the game's window

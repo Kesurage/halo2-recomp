@@ -8,6 +8,7 @@
  * The install folder is the app's internal files folder when game_files/ is there (copied in with run-as:
  *   tar -C <dir> -cf - game_files | adb shell run-as <package> tar -C files -xf -), else its external one:
  *   /sdcard/Android/data/<package>/files/   game_files/ (default.xbe, maps/...), data/ (saves, logs)
+ * or, when game_files/ is only on a removable card, the app's folder there: /storage/<card>/Android/data/<package>/files/
  */
 #include <pthread.h>
 #include <stdio.h>
@@ -132,6 +133,19 @@ int SDL_main(int argc, char **argv)
         struct stat sb;
         snprintf(tmp, sizeof tmp, "%s/game_files/default.xbe", internal);
         if (stat(tmp, &sb) == 0) ext = internal;
+    }
+    if (ext && ext != internal && getenv("H2_CARD_DIR")) {
+        /* game files on a removable card: the app's folder there, copied in on a PC (MainActivity finds it with
+         * getExternalFilesDirs: an app may not list /storage itself). Everything goes there then, the map cache
+         * too, for a device with little internal space. */
+        static char card[1024];
+        struct stat sb;
+        snprintf(card, sizeof card, "%s", getenv("H2_CARD_DIR"));
+        snprintf(tmp, sizeof tmp, "%s/game_files/default.xbe", ext);
+        if (stat(tmp, &sb) != 0) {
+            snprintf(tmp, sizeof tmp, "%s/game_files/default.xbe", card);
+            if (stat(tmp, &sb) == 0) { ext = card; internal = NULL; }
+        }
     }
     if (!ext) {
         SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Halo 2", "No storage folder for the game files.", NULL);
