@@ -5024,6 +5024,8 @@ typedef struct {
     int index_bucket;          /* bucket used at insert, or -1 */
     uint8_t cube, unsupported, indexed;
     uint8_t hires, lod_extra;       /* view is a texture-pack replacement (tex_pack.c) */
+    uint8_t btn_layout;             /* the Button Layout picture: 1 + the button style it was made in (h2_button_layout.c) */
+    uint8_t btn_profile;            /* btn_layout is the Edit Profile controller picture, not the Button Layout one */
     uint8_t wide_kind;              /* widescreen handling, WIDE_* (wide_kind_of) */
     /* With a hi-res replacement: the game's own texture, kept for a stage
      * with alpha kill (upscaling and BC7 move alpha off exactly 0). */
@@ -5816,6 +5818,75 @@ static void discard_tex(Tex *e)
     }
     memset(&s_tex[last], 0, sizeof s_tex[last]);
     s_ntex = last;
+}
+
+/* The Button Layout screen's controller picture (GitHub issue #29): the Controller S picture of
+ * ui\\...\\player_profile\\button_config (DXT3 256x256, known by the hash of its bytes) is drawn again in the
+ * style of the device in use (h2_button_layout.c: a DualShock 4, a Switch Pro Controller, key caps), with the
+ * label lines where that file puts the labels. 4x the size, so it is sharp at any resolution. */
+#define BTN_LAYOUT_HASH 0x31a557a50eb15e2dull
+/* The Edit Profile screen's controller (ui\\...\\player_profile\\edit_profile bitmap 0, DXT3 256x256, only in
+ * mainmenu): swapped the same way, for the same controller drawn without its label lines. */
+#define BTN_PROFILE_HASH 0x97181fe1a9bfb937ull
+extern int h2_btn_style(void);
+extern const uint8_t *h2_btn_layout_image(int style, int *size);
+extern const uint8_t *h2_btn_profile_image(int style, int *size);
+
+static int btn_layout_build(int style, int profile, ID3D11Texture2D **otex, ID3D11ShaderResourceView **osrv,
+                            unsigned *olevels)
+{
+    D3D11_TEXTURE2D_DESC td;
+    D3D11_SHADER_RESOURCE_VIEW_DESC sd;
+    ID3D11Texture2D *tex = NULL;
+    ID3D11ShaderResourceView *srv = NULL;
+    int size;
+    const uint8_t *img = profile ? h2_btn_profile_image(style, &size) : h2_btn_layout_image(style, &size);
+    unsigned levels = 0;
+    if (!img || !s_dev)
+        return 0;
+    while ((size >> levels) > 0) levels++;
+    memset(&td, 0, sizeof td);
+    td.Width = td.Height = (UINT)size;
+    td.MipLevels = 0;
+    td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+    td.MiscFlags = D3D11_RESOURCE_MISC_GENERATE_MIPS;
+    if (FAILED(ID3D11Device_CreateTexture2D(s_dev, &td, NULL, &tex)))
+        return 0;
+    memset(&sd, 0, sizeof sd);
+    sd.Format = td.Format;
+    sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    sd.Texture2D.MipLevels = (UINT)-1;
+    if (FAILED(ID3D11Device_CreateShaderResourceView(s_dev, (ID3D11Resource *)tex, &sd, &srv))) {
+        ID3D11Texture2D_Release(tex);
+        return 0;
+    }
+    ID3D11DeviceContext_UpdateSubresource(s_ctx, (ID3D11Resource *)tex, 0, NULL, img, (UINT)size * 4, 0);
+    ID3D11DeviceContext_GenerateMips(s_ctx, srv);
+    *otex = tex;
+    *osrv = srv;
+    *olevels = levels;
+    return 1;
+}
+
+/* At a flip: when the style changed, the picture is made again on its next use. */
+static void btn_layout_check(void)
+{
+    static int seen = -1;
+    int st = h2_btn_style(), i, n = 0;
+    if (st == seen)
+        return;
+    seen = st;
+    for (i = s_ntex - 1; i >= 0; --i)
+        if (s_tex[i].btn_layout && s_tex[i].btn_layout != st + 1) {
+            discard_tex(&s_tex[i]);
+            n++;
+        }
+    if (n)
+        fprintf(stderr, "[BUTTONS] Button Layout picture: style %d, %d cached copy(ies) dropped\n", st, n);
 }
 
 static void tex_reload_for_pack(int on)
@@ -7442,6 +7513,30 @@ static ID3D11ShaderResourceView *get_texture(const Nv2aTexture *t, int cube, uns
             e->lod_extra = 2;
             e->view_levels = flevels;
             s_st.tex_hires++;
+        }
+    }
+    if (!e->hires && t->width == 256 && t->height == 256 && !cube && layout.subresource[0][0].size == 65536u) {
+        uint64_t bh = hash_bytes(snapshot + layout.subresource[0][0].offset, 65536u);
+        int profile = bh == BTN_PROFILE_HASH ? 1 : bh == BTN_LAYOUT_HASH ? 0 : -1;
+        if (profile >= 0) {
+        int st = h2_btn_style();
+        ID3D11Texture2D *btex;
+        ID3D11ShaderResourceView *bsrv;
+        unsigned blevels;
+        e->btn_layout = (uint8_t)(st + 1);
+        e->btn_profile = (uint8_t)profile;
+        if (st && btn_layout_build(st, profile, &btex, &bsrv, &blevels)) {
+            e->orig_tex = e->tex;
+            e->orig_srv = e->srv;
+            e->orig_levels = e->uploaded_levels ? e->uploaded_levels : 1;
+            e->tex = btex;
+            e->srv = bsrv;
+            e->hires = 1;
+            e->lod_extra = 2;
+            e->view_levels = blevels;
+            s_st.tex_hires++;
+            fprintf(stderr, "[BUTTONS] %s picture drawn in style %d\n", profile ? "Edit Profile" : "Button Layout", st);
+        }
         }
     }
     /* G8B8 (water dudv maps) never takes a pack replacement: its bytes are signed offsets, which the upscaler
@@ -13020,6 +13115,7 @@ static void d3d_flip(void)
     rdoc_frame_hook();
     s_pipe.valid = 0;
     pump_live_settings();
+    btn_layout_check();
     if (s_dev) {
         gpu_d3d11_check_device(s_dev, S_OK, "completing flip");
         gpu_work_begin();

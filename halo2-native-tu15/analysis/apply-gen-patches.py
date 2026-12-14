@@ -1200,3 +1200,16 @@ patch(p53, 'loc_000D72D8: ;\n    eax = MEM32(edi + 8);\n',
       'loc_000D72D8: ;\n    eax = MEM32(edi + 8);\n    if (eax != 0xFFFFFFFFu && h2_widget_guard(_h2wobj, eax, ++_h2wn)) goto loc_000D72E0;   /* a list that loops */\n',
       'h2_widget_guard(_h2wobj, eax, ++_h2wn)')
 patch(p53, "#include <math.h>\n", "#include <math.h>\n\n" + 'int h2_widget_guard(uint32_t object, uint32_t next, uint32_t walked);\n', 'int h2_widget_guard(uint32_t object, uint32_t next, uint32_t walked);')
+
+# 54. Button prompts for the device in use (src/h2_buttons.c, issue #29). sub_0001F470 draws one character (cdecl:
+#     arg1 = font index at entry esp + 8, arg2 = the character at esp + 0xC); on a glyph cache miss it calls
+#     sub_0001F5A0, which decodes the glyph into a 16-bit A4R4G4B4 buffer at esp + 0x30 (header at MEM32(esp + 0x14):
+#     width +4, height +6) and copies it into the cache texture from loc_0001F926. h2_btn_char records the character,
+#     h2_btn_glyph may redraw the buffer before the copy.
+p54 = find('void sub_0001F470(void)\n')
+patch(p54, 'loc_0001F470: ;\n', 'loc_0001F470: ;\n    h2_btn_char(MEM32(esp + 0xC), MEM32(esp + 8));   /* button prompts (hand hook) */\n',
+      'h2_btn_char(MEM32(esp + 0xC), MEM32(esp + 8));')
+patch(p54, 'loc_0001F926: ;\n', 'loc_0001F926: ;\n    h2_btn_glyph(esp + 0x30, MEM32(esp + 0x14));   /* button prompts (hand hook) */\n',
+      'h2_btn_glyph(esp + 0x30, MEM32(esp + 0x14));')
+patch(p54, "#include <math.h>\n", "#include <math.h>\n\nvoid h2_btn_char(uint32_t ch, uint32_t font);\nvoid h2_btn_glyph(uint32_t buf, uint32_t hdr);\n",
+      'void h2_btn_glyph(uint32_t buf, uint32_t hdr);')

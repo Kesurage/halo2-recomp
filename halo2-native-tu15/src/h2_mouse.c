@@ -46,6 +46,8 @@
 #include "settings.h"
 #include "overlay.h"
 
+extern volatile LONG g_h2_input_kind;   /* overrides/xinput_device.c: the device player 1 used last */
+
 /* toolkit: input/mkb_input.h, input/keyboard.h, kernel/nvnet_nat.h */
 extern void mkb_set_enabled(int on);
 extern void mkb_set_mouse_only(int on);
@@ -207,6 +209,8 @@ void sub_0018A300_enter(void)
         s_last_turn = now;
         return;
     }
+    if (dx || dy)
+        InterlockedExchange(&g_h2_input_kind, 3);   /* button prompts: keyboard and mouse (h2_buttons.c) */
     /* Movement made while not playing (menus, a cutscene, a pause) is not a
      * turn: drop what built up before the first control update after it. */
     if (now - s_last_turn > 250) {

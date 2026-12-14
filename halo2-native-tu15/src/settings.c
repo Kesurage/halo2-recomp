@@ -78,6 +78,7 @@ void halo2_settings_defaults(Halo2Settings *s)
     s->syslink_consoles = 0;   /* recomp players */
     s->fov = 70;               /* the game's own */
     s->center_crosshair = 0;   /* the game's own */
+    s->button_prompts = 0;     /* follow the device */
     s->language = H2_LANG_EN;
     s->xlinkkai = 1;           /* used only while XLink Kai runs on this PC */
     s->motion_blur = 0;
@@ -88,12 +89,14 @@ static int clamp_fov(int v) { return v < 60 ? 60 : (v > 120 ? 120 : v); }
 
 /* h2_interp.c: the field of view and the centred crosshair, read every frame */
 extern int g_h2_fov, g_h2_center_crosshair;
+extern int g_h2_button_prompts;   /* h2_buttons.c */
 /* gpu/d3d11_backend.c: motion blur (read every frame) */
 extern void halo2_gpu_set_motion_blur(int on);
 static void view_settings(const Halo2Settings *s)
 {
     g_h2_fov = clamp_fov(s->fov);
     g_h2_center_crosshair = s->center_crosshair ? 1 : 0;
+    g_h2_button_prompts = s->button_prompts >= 0 && s->button_prompts <= 6 ? s->button_prompts : 0;
     halo2_gpu_set_motion_blur(s->motion_blur);
 }
 
@@ -172,6 +175,8 @@ int halo2_settings_load(Halo2Settings *s)
     s->xlinkkai = (int)GetPrivateProfileIntA("network", "xlinkkai", 1, path) != 0;
     s->fov = clamp_fov(cfg_get("fov", 70, path));
     s->center_crosshair = cfg_get("center_crosshair", 0, path) != 0;
+    s->button_prompts = cfg_get("button_prompts", 0, path);
+    if (s->button_prompts < 0 || s->button_prompts > 6) s->button_prompts = 0;
     s->motion_blur = cfg_get("motion_blur", 0, path) != 0;
     s->language = h2_lang_load(path);
     return 1;
@@ -212,6 +217,7 @@ int halo2_settings_save(const Halo2Settings *s)
     cfg_put("smooth_motion", s->smooth_motion ? 1 : 0, path);
     cfg_put("fov", clamp_fov(s->fov), path);
     cfg_put("center_crosshair", s->center_crosshair ? 1 : 0, path);
+    cfg_put("button_prompts", s->button_prompts >= 0 && s->button_prompts <= 6 ? s->button_prompts : 0, path);
     cfg_put("motion_blur", s->motion_blur ? 1 : 0, path);
     h2_lang_save(path, s->language);
     cfg_put_in("network", "syslink_consoles", s->syslink_consoles ? 1 : 0, path);
@@ -525,6 +531,7 @@ int halo2_settings_apply(const Halo2Settings *s, int save)
     t.smooth_motion = t.smooth_motion ? 1 : 0;
     t.fov = clamp_fov(t.fov);
     t.center_crosshair = t.center_crosshair ? 1 : 0;
+    if (t.button_prompts < 0 || t.button_prompts > 6) t.button_prompts = 0;
     if (t.language < 0 || t.language >= H2_LANG_COUNT) t.language = H2_LANG_EN;
     t.xlinkkai = t.xlinkkai ? 1 : 0;
     t.motion_blur = t.motion_blur ? 1 : 0;

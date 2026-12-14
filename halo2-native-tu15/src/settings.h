@@ -20,6 +20,8 @@ typedef struct Halo2Settings {
     int syslink_consoles; /* System Link with 0: recomp players (the shared key, default), 1: Xbox consoles and xemu
                            * (the key from the verified console identity's BIOS); offered only with that identity; at start */
     int fov;              /* field of view, degrees across at 4:3: 70 the game's own (default), 60-120 (h2_interp.c); live */
+    int button_prompts;   /* button icons (h2_buttons.c, issue #29): 0 follow the device used last (default), 1 Xbox,
+                           * 2 PlayStation, 3 Nintendo, 4 keyboard, 5 PlayStation 5, 6 Joy-Con; live */
     int center_crosshair; /* 0/1: the view looks where the player aims, so the crosshair is in the middle (h2_interp.c);
                            * default off (the game's own, about 5 degrees below the middle); live */
     int language;         /* h2_lang.h's H2_LANG_*: the game's text (the console language it reads at start: next start)

@@ -23,6 +23,7 @@
  * saw it. In order, the first pad connected is player 1, the second player 2.
  */
 
+#include <ctype.h>
 #include "xinput_xbox.h"
 #include "keyboard.h"
 #include "mkb_input.h"
@@ -265,6 +266,84 @@ void xbox_InputInit(void)
         ensure_init();
 }
 
+/* The device player 1 used last, for button prompts (src/h2_buttons.c, issue #29): -1 none yet, 0 Xbox pad,
+ * 1 PlayStation pad, 2 Nintendo pad, 3 keyboard and mouse, 4 PlayStation 5 pad, 5 Joy-Cons. h2_mouse.c sets 3 when the mouse turns the view. */
+volatile LONG g_h2_input_kind = -1;
+
+static int pad_state_active(const XBOX_INPUT_STATE *s)
+{
+    int i;
+    if (s->Gamepad.wButtons & 0x00FF)
+        return 1;
+    for (i = 0; i < 8; i++)
+        if (s->Gamepad.bAnalogButtons[i] > 64)
+            return 1;
+    return abs(s->Gamepad.sThumbLX) > 12000 || abs(s->Gamepad.sThumbLY) > 12000 ||
+           abs(s->Gamepad.sThumbRX) > 12000 || abs(s->Gamepad.sThumbRY) > 12000;
+}
+
+/* Case-blind "has this word" for pad names. */
+static int name_has(const char *name, const char *word)
+{
+    size_t i, j, n = strlen(word);
+    for (i = 0; name && name[i]; i++) {
+        for (j = 0; j < n && name[i + j] && tolower((unsigned char)name[i + j]) == word[j]; j++)
+            ;
+        if (j == n)
+            return 1;
+    }
+    return 0;
+}
+
+/* Which picture a Nintendo-style pad gets: Joy-Cons only when the pad calls itself a Joy-Con (Nintendo's or a
+ * third-party one); every other Switch pad, Nintendo's or not, gets the Pro Controller. -1: not a Switch pad. */
+static LONG switch_kind(SDL_Gamepad *g, int sdl_says_switch)
+{
+    const char *name = SDL_GetGamepadName(g);
+    if (name_has(name, "joy-con") || name_has(name, "joycon") || name_has(name, "joy con"))
+        return 5;
+    if (sdl_says_switch || SDL_GetGamepadVendor(g) == 0x057E || name_has(name, "switch") || name_has(name, "nintendo"))
+        return 2;
+    return -1;
+}
+
+/* the kind of the pad on port 0 that just answered */
+static LONG pad_kind(void)
+{
+    LONG k;
+    if (g_xi_ok[0])
+        return 0;
+    if (sp_pads[0]) {
+        switch (SDL_GetGamepadType(sp_pads[0])) {
+        case SDL_GAMEPAD_TYPE_PS3:
+        case SDL_GAMEPAD_TYPE_PS4:
+            return 1;
+        case SDL_GAMEPAD_TYPE_PS5:
+            return 4;
+        case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO:
+            return switch_kind(sp_pads[0], 1);     /* third-party pads SDL knows come here too */
+        case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_LEFT:
+        case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_RIGHT:
+        case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_PAIR:
+            return 5;
+        default:
+            k = switch_kind(sp_pads[0], 0);        /* a Switch pad SDL doesn't know: by vendor or name */
+            if (k >= 0)
+                return k;
+            break;
+        }
+    }
+    return 0;
+}
+
+static void note_keyboard(void)
+{
+    XBOX_INPUT_STATE kb;
+    if ((xbox_InputKeyboardPoll(&kb) && pad_state_active(&kb)) ||
+        xbox_FramebufferKeyDown(VK_LBUTTON) || xbox_FramebufferKeyDown(VK_RBUTTON))
+        InterlockedExchange(&g_h2_input_kind, 3);
+}
+
 /* XInput first, then an SDL pad on the same port. 1 when a pad answered. */
 static int pad_read(DWORD dwPort, XBOX_INPUT_STATE *pState, DWORD *xi_result)
 {
@@ -349,6 +428,7 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
     if (!pad_read(dwPort, pState, &result)) {
         g_controller_connected[dwPort] = FALSE;
         if (dwPort == 0) {
+            note_keyboard();
             /* Keyboard and mouse stand in for an absent pad, so the game is
              * playable with no controller plugged in. */
             int kb;
@@ -368,6 +448,12 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
 
     g_controller_connected[dwPort] = TRUE;
 
+    if (dwPort == 0) {
+        if (pad_state_active(pState))
+            InterlockedExchange(&g_h2_input_kind, pad_kind());
+        else
+            note_keyboard();
+    }
     if (dwPort == 0)
         keyboard_merge(pState);
 
