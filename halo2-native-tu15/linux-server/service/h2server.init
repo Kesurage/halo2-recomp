@@ -1,0 +1,70 @@
+#!/bin/sh
+### BEGIN INIT INFO
+# Provides:          h2server
+# Required-Start:    $network $remote_fs $syslog
+# Required-Stop:     $network $remote_fs $syslog
+# Should-Start:      tailscaled
+# Default-Start:     2 3 4 5
+# Default-Stop:      0 1 6
+# Short-Description: Halo 2 Recomp dedicated server
+# Description:       Runs the Halo 2 Recomp System Link dedicated server headless (no desktop, no tray).
+### END INIT INFO
+#
+# SysV init script (Devuan, Alpine with openrc's sysv support, Slackware, older Debian...). Installed by
+# install-service.sh as /etc/init.d/h2server. Settings: /etc/default/h2server.
+#   /etc/init.d/h2server start | stop | restart | status
+# The server's console output goes to $H2_DIR/data/logs/service.log; its console: "h2server console".
+
+NAME=h2server
+H2_DIR=/srv/halo2
+H2_USER=halo2
+H2_PROGRAM=/opt/h2server/h2server
+H2_ARGS=
+[ -r /etc/default/h2server ] && . /etc/default/h2server
+export H2_DIR H2_PROGRAM H2_ARGS H2_SERVER_NAME H2_GAME_ISO H2_MAPPACK_ISO H2_WEB_PASSWORD H2_WEB_PORT
+START=/opt/h2server/h2server-service
+PIDFILE=/run/$NAME.pid
+[ -d /run ] || PIDFILE=/var/run/$NAME.pid
+LOG="$H2_DIR/data/logs/service.log"
+
+running() {
+    [ -f "$PIDFILE" ] || return 1
+    pid=$(cat "$PIDFILE" 2>/dev/null)
+    [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+}
+
+do_start() {
+    if running; then echo "$NAME is already running (pid $(cat "$PIDFILE"))"; return 0; fi
+    [ -x "$START" ] || { echo "$NAME: $START not found"; return 1; }
+    mkdir -p "$H2_DIR/data/logs"
+    chown "$H2_USER" "$H2_DIR" "$H2_DIR/data" "$H2_DIR/data/logs" 2>/dev/null
+    printf 'Starting %s... ' "$NAME"
+    # The server in the background as $H2_USER, stdin closed (headless), its output in the log. The shell
+    # started by su writes the server's pid (exec keeps it) to a file root then moves into place.
+    tmp="$H2_DIR/data/logs/.$NAME.pid"
+    su -s /bin/sh "$H2_USER" -c "umask 022 && { \"$START\" </dev/null >>\"$LOG\" 2>&1 & echo \$! > \"$tmp\"; }" || { echo failed; return 1; }
+    mv -f "$tmp" "$PIDFILE"
+    sleep 1
+    if running; then echo "ok (pid $(cat "$PIDFILE"))"; else echo "failed: see $LOG"; return 1; fi
+}
+
+do_stop() {
+    if ! running; then echo "$NAME is not running"; rm -f "$PIDFILE"; return 0; fi
+    printf 'Stopping %s... ' "$NAME"
+    pid=$(cat "$PIDFILE")
+    kill -TERM "$pid"                   # the server writes its logs and quits
+    i=0
+    while kill -0 "$pid" 2>/dev/null && [ $i -lt 30 ]; do sleep 1; i=$((i + 1)); done
+    if kill -0 "$pid" 2>/dev/null; then kill -KILL "$pid"; echo "killed after 30 s"; else echo ok; fi
+    rm -f "$PIDFILE"
+}
+
+case "$1" in
+    start)   do_start ;;
+    stop)    do_stop ;;
+    restart|force-reload) do_stop; do_start ;;
+    status)
+        if running; then echo "$NAME is running (pid $(cat "$PIDFILE"))"; exit 0
+        else echo "$NAME is not running"; exit 3; fi ;;
+    *) echo "Usage: $0 {start|stop|restart|status}"; exit 2 ;;
+esac

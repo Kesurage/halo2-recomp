@@ -7,19 +7,22 @@
 # The disc images: mounted at /setup/halo2.iso and /setup/mappack.iso (the Unraid template's two picks), or put in
 # /halo2 itself (any *.iso). Or copy game_files/ from a Windows install into /halo2 instead.
 #
-# Build:  linux-server/docker/build.sh  (in WSL or on Linux, after linux-server/wsl_build.sh)
+# Build:  linux-server/docker/build.sh  (in WSL or on Linux): one architecture, or both (amd64 + arm64: Raspberry Pi)
+#         from the headless builds (-DH2_HEADLESS_SDL2, see build.sh).
 # Run:    see README.md next to this file. System Link finds games by LAN broadcast, so the
 #         container needs the host's network: --network host.
 FROM ubuntu:24.04
 
-# Run-time libraries of h2server (ldd): OpenSSL's libcrypto, and SDL2 + libepoxy, which the
-# shared toolkit links although the server opens no window and plays no sound. tzdata: log times in
-# the zone given by TZ (Unraid passes TZ=Region/City) or a mounted /etc/localtime.
+# Run-time libraries of the headless h2server (ldd): libc, libm and OpenSSL's libcrypto only (its SDL2 is a static
+# one with no window or sound drivers). tzdata: log times in the zone given by TZ (Unraid passes TZ=Region/City)
+# or a mounted /etc/localtime.
 RUN apt-get update \
- && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends libssl3t64 libsdl2-2.0-0 libepoxy0 ca-certificates tzdata \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends libssl3t64 ca-certificates tzdata \
  && rm -rf /var/lib/apt/lists/*
 
-COPY h2server halo2_import halo2_mappack /opt/h2server/
+# bin/amd64/ and bin/arm64/: the programs for each architecture (build.sh); buildx sets TARGETARCH.
+ARG TARGETARCH
+COPY bin/${TARGETARCH}/h2server bin/${TARGETARCH}/halo2_import bin/${TARGETARCH}/halo2_mappack /opt/h2server/
 COPY patches/ /opt/h2server/patches/
 COPY webui/index.html /opt/h2server/webui/index.html
 COPY profile-template/profile /opt/h2server/profile-template/profile

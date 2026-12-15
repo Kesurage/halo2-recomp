@@ -7,6 +7,11 @@ cmake_minimum_required(VERSION 3.20)
 project(h2server C)
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
+# System Link runs one simulation on every machine: a multiply-add fused into one FMA rounds differently from the
+# PC builds and splits the game. GCC and clang fuse by default on ARM64 (Raspberry Pi); x86 builds have no FMA
+# without -march, so this changes nothing there. (glibc's atan2 already matches; only Android needs det_math.c.)
+string(APPEND CMAKE_C_FLAGS " -ffp-contract=off")
+string(APPEND CMAKE_CXX_FLAGS " -ffp-contract=off")
 if(WIN32)
     message(FATAL_ERROR "linux-server is the Linux build; Windows uses the main CMakeLists.txt")
 endif()
@@ -14,6 +19,18 @@ endif()
 set(H2_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/..")
 set(XBOXRECOMP_DIR "${H2_ROOT}/../xboxrecomp-toolkit" CACHE PATH "Path to the xboxrecomp toolkit root directory")
 set(XBOXRECOMP_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+# H2_HEADLESS_SDL2: the prefix of a static SDL2 built with only its dummy video/audio drivers (no X11, Wayland,
+# PulseAudio...: see linux-server/headless/build_sdl2.sh). The server then needs only libc, libm and libcrypto: the
+# Raspberry Pi / ARM64 build and any machine with no desktop. The toolkit's OpenGL D3D8 layer is left out (as on
+# Android); the server never draws.
+set(H2_HEADLESS_SDL2 "" CACHE PATH "static headless SDL2 prefix (no desktop libraries)")
+if(H2_HEADLESS_SDL2)
+    set(SDL2_DIR ${H2_HEADLESS_SDL2}/lib/cmake/SDL2 CACHE PATH "" FORCE)
+    list(APPEND CMAKE_FIND_ROOT_PATH ${H2_HEADLESS_SDL2})
+    list(APPEND CMAKE_PREFIX_PATH ${H2_HEADLESS_SDL2})
+    set(XBOXRECOMP_BUILD_D3D8 OFF CACHE BOOL "" FORCE)
+    include_directories(${XBOXRECOMP_DIR}/src/d3d)
+endif()
 add_subdirectory(${XBOXRECOMP_DIR} ${CMAKE_BINARY_DIR}/xboxrecomp)
 
 file(GLOB H2_GEN_SOURCES CONFIGURE_DEPENDS "${H2_ROOT}/src/recomp/gen/*.c")

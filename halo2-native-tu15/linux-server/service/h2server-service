@@ -1,0 +1,22 @@
+#!/bin/sh
+# Starts the Halo 2 Recomp dedicated server headless, for systemd (h2server.service) and SysV init (h2server.init):
+# what docker-entrypoint.sh does in the container. Settings: /etc/default/h2server (read by the caller).
+#   H2_DIR      install folder (game_files/, data/)            default /srv/halo2
+#   H2_PROGRAM  the server program                             default: h2server beside this script
+#   H2_ARGS     extra arguments
+set -e
+here=$(dirname "$(readlink -f "$0")")
+[ -x "$here/h2server" ] || here=$(dirname "$here")     # run from the unpacked folder's service/ (not installed)
+: "${H2_DIR:=/srv/halo2}"
+: "${H2_PROGRAM:=$here/h2server}"
+export H2_DIR
+mkdir -p "$H2_DIR/data/webui" "$H2_DIR/data/profile-template"
+# The web page that matches this server program, and the profile copied for the server's own and the bots'.
+[ -f "$here/webui/index.html" ] && cp "$here/webui/index.html" "$H2_DIR/data/webui/index.html"
+[ -f "$here/profile-template/profile" ] && cp "$here/profile-template/profile" "$H2_DIR/data/profile-template/profile"
+if [ ! -f "$H2_DIR/game_files/default.xbe" ]; then
+    echo "[service] no game files yet in $H2_DIR: the server sets them up from your Halo 2 disc image (a few minutes)"
+fi
+cd "$H2_DIR"
+# -cli: no tray, no desktop; stdin is closed, so the typed console is off ("h2server console" still works).
+exec "$H2_PROGRAM" -cli $H2_ARGS

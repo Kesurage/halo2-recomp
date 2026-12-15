@@ -1,0 +1,40 @@
+# Halo 2 Recomp dedicated server as a systemd service (headless: no desktop, no tray).
+#
+# Installed by install-service.sh, or by hand:
+#   sudo cp h2server.service /etc/systemd/system/ && sudo systemctl daemon-reload
+#   sudo systemctl enable --now h2server
+# Settings: /etc/default/h2server (install folder, user, server name, extra arguments).
+#
+#   systemctl status h2server        is it running
+#   journalctl -u h2server -f        its log (the server's console output)
+#   h2server console                 its console (run as the service user, in the install folder or with H2_DIR)
+[Unit]
+Description=Halo 2 Recomp dedicated server (System Link)
+Documentation=https://github.com/dalves408/halo2-recomp
+Wants=network-online.target
+After=network-online.target tailscaled.service
+
+[Service]
+Type=simple
+# The user: install-service.sh --user NAME changes these two lines (or: systemctl edit h2server).
+User=halo2
+Group=halo2
+EnvironmentFile=-/etc/default/h2server
+Environment=H2_DIR=/srv/halo2
+# H2_DIR from /etc/default/h2server wins over the line above (EnvironmentFile= beats Environment=).
+# h2server-service refreshes the web page and profile template, then runs "h2server -cli" (no tray, no desktop).
+ExecStart=/opt/h2server/h2server-service
+# SIGTERM: the server writes its logs and quits; a match in progress ends for everyone.
+KillSignal=SIGTERM
+TimeoutStopSec=30
+Restart=on-failure
+RestartSec=10
+UMask=0022
+# The server only needs its install folder and the network.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+StandardInput=null
+
+[Install]
+WantedBy=multi-user.target

@@ -328,9 +328,23 @@ static void win_settle_placeholders(void)
  * RAM mirrors to GUEST_VMEM_TOP, or 0 when the switch is off or the mirrors
  * already reach past it. Only when this is non-zero does the layout below
  * differ from the stock one. */
+int xbox_ext_vma_on(void)   /* guest_vmem.c asks too */
+{
+    const char *e = getenv("RECOMP_EXT_VMA");
+#if defined(__aarch64__) && defined(__linux__) && !defined(__ANDROID__)
+    /* ARM64 Linux (Raspberry Pi OS): on unless RECOMP_EXT_VMA=0. Its kernels give a process 39-bit addresses
+     * (512 GB), and the top-down placement of the stock span leaves the upper guest window (the NV2A, MCPX and
+     * flash apertures at 0xF0000000 and up) past the top: they fail to map and the first D3D register read
+     * faults. Holding the whole 4 GB window makes the kernel place all of it below the limit (2026-12-14). */
+    return !e || e[0] != '0';
+#else
+    return e != NULL;
+#endif
+}
+
 static uint64_t ext_vma_span(uint64_t mirror_top)
 {
-    if (!getenv("RECOMP_EXT_VMA") || mirror_top >= GUEST_VMEM_TOP)
+    if (!xbox_ext_vma_on() || mirror_top >= GUEST_VMEM_TOP)
         return 0;
     return GUEST_VMEM_TOP - mirror_top;
 }
