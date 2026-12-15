@@ -19,6 +19,9 @@ writes the settings file `/etc/default/h2server`, and starts the server. On the 
 `game_files/` from your disc image (a few minutes). Instead of the disc images you can copy
 `game_files/` from a Halo 2 Recomp install into `/srv/halo2/` before starting.
 
+If ufw or firewalld is on, it opens UDP 30740 (System Link) and TCP 8080 (the web page); `--no-firewall`
+leaves the firewall alone. Other firewalls: open those two ports yourself, or players will not see the server.
+
 Options: `--dir <folder>`, `--user <name>`, `--no-start`. Running it again updates the program and keeps
 your settings. `--uninstall` removes the service and `/opt/h2server` and keeps the install folder.
 
@@ -38,8 +41,9 @@ Stopping sends SIGTERM: the server writes its logs and quits (a match in progres
 `/etc/default/h2server`: install folder, user, server name, disc images, web page password and port,
 extra arguments. The server's own settings (playlist, bots, options) are in `/srv/halo2/data/server.ini`.
 
-The web page (port 8080) stays off until it has a password: `H2_WEB_PASSWORD=` in
-`/etc/default/h2server`, or `[web] password=` in `server.ini`.
+The web page runs on port 8080 (`http://<server address>:8080/`). With no password set, the first visit asks you to
+create one (from a device on your own network); it is saved in `server.ini`. You can also set it beforehand:
+`H2_WEB_PASSWORD=` in `/etc/default/h2server`, or `[web] password=` in `server.ini`.
 
 Players on the same network see the server in System Link. Over a VPN (Tailscale, ZeroTier, NetBird),
 see the main README's VPN section.

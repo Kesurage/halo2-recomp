@@ -70,6 +70,8 @@ set(H2_SERVER_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/server_main.c
     ${CMAKE_CURRENT_SOURCE_DIR}/tray_linux.c
     ${CMAKE_CURRENT_SOURCE_DIR}/disc_setup.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/prof_linux.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/firewall_linux.c
 )
 add_executable(h2server ${H2_SERVER_SOURCES} $<TARGET_OBJECTS:h2_gen>)
 target_include_directories(h2server BEFORE PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/compat)

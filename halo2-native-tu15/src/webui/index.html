@@ -52,9 +52,13 @@ details { border-top:1px solid var(--line); padding:8px 0; } summary { cursor:po
 <body>
 <div id="login"><div><form id="loginForm">
   <h1>Halo 2 Recomp server</h1>
+  <div id="setupNote" class="muted" style="display:none;margin-bottom:10px">This server has no password yet. Create one
+    to manage it from a browser (players, playlist, bots, settings). It is saved in the server's data/server.ini.</div>
   <div class="muted" id="pwWhere">Password</div>
   <input id="pw" type="password" autocomplete="current-password" autofocus>
-  <button class="primary" type="submit">Log in</button>
+  <div id="pw2Box" style="display:none"><div class="muted" style="margin-top:8px">Password again</div>
+  <input id="pw2" type="password" autocomplete="new-password"></div>
+  <button class="primary" type="submit" id="loginBtn">Log in</button>
   <div class="muted" style="margin-top:10px">This device stays signed in after this.<span id="qrHint"></span></div>
   <div id="loginErr" class="bad" style="margin-top:10px"></div>
 </form>
@@ -185,8 +189,21 @@ async function loadPubInfo() {
 }
 // the server says whether it has a tray icon (the Windows server; the Linux / Docker one has none) and where the
 // password is set (a Docker / Unraid container setting, or server.ini)
+let SETUP = false;
 function showLogin(h) {
   h = h || {};
+  SETUP = !!h.setup;      // no password yet: create one (POST /api/setup)
+  $("setupNote").style.display = SETUP ? "" : "none";
+  $("pw2Box").style.display = SETUP ? "" : "none";
+  $("loginBtn").textContent = SETUP ? "Create password" : "Log in";
+  $("pw").autocomplete = SETUP ? "new-password" : "current-password";
+  if (SETUP) {
+    $("pwWhere").textContent = "New password (at least 6 characters)";
+    $("qrHint").textContent = "";
+    $("login").style.display = "grid"; $("pw").focus();
+    loadPubInfo();
+    return;
+  }
   $("pwWhere").textContent = h.pw === "container" ? "Password (the Web page password in the container's settings, H2_WEB_PASSWORD)"
                                                   : "Password (server.ini, [web] password)";
   $("qrHint").textContent = h.tray ? " No password at all: scan the QR Code from the server's tray icon." : "";
@@ -221,6 +238,15 @@ $("bSignOthers").onclick = async () => {
 };
 $("loginForm").onsubmit = async e => {
   e.preventDefault();
+  if (SETUP) {
+    if ($("pw").value.length < 6) { $("loginErr").textContent = "Use at least 6 characters."; return; }
+    if ($("pw").value !== $("pw2").value) { $("loginErr").textContent = "The two passwords are not the same."; return; }
+    try { await api("/api/setup", { password: $("pw").value }); }
+    catch (x) { $("loginErr").textContent = x.message; if (/already set/.test(x.message)) showLogin({}); return; }
+    $("pw").value = ""; $("pw2").value = ""; $("loginErr").textContent = "";
+    location.reload();
+    return;
+  }
   try { await api("/api/login", { password: $("pw").value }); $("login").style.display = "none"; $("pw").value = ""; start(); }
   catch (x) { $("loginErr").textContent = x.message; }
 };

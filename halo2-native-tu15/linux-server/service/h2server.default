@@ -18,8 +18,8 @@ H2_PROGRAM=/opt/h2server/h2server
 #H2_GAME_ISO=/path/to/Halo2.iso
 #H2_MAPPACK_ISO=/path/to/MapPack.iso
 
-# The web page (kick, ban, playlist, options): off until it has a password. Either here or in
-# $H2_DIR/data/server.ini ([web] password=...). Keep this file readable by root only if you set it here.
+# The web page (kick, ban, playlist, options) on port 8080. With no password, its first visit asks you to create
+# one (saved in $H2_DIR/data/server.ini). Or set it here, or in server.ini ([web] password=...). Keep this file readable by root only if you set it here.
 #H2_WEB_PASSWORD=
 #H2_WEB_PORT=8080
 

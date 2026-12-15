@@ -1,12 +1,15 @@
 /* h2_server_web.inc: the dedicated server's web page (dev, 2026-12-07). Included at the end of h2_server.c, so it
  * uses that file's state (playlist, screens, guest calls).
  *
- * data\server.ini [web]: enabled (1), port (8080), password (required: no password, no web page).
+ * data\server.ini [web]: enabled (1), port (8080), password. No password yet (a new headless server; the user,
+ * 2026-12-15): the page still runs and its first visit asks for a new one (POST /api/setup, from this machine or a
+ * private network address only), which is saved in server.ini; nothing else answers until then.
  * Reachable from the LAN. Login sets an HttpOnly SameSite=Strict cookie; every POST also needs the header X-H2: 1.
  * Five wrong passwords from one address lock it out for a minute.
  *
  * The page itself is data\webui\index.html. The API (JSON out, form-encoded in):
  *   POST /api/login password=        POST /api/logout
+ *   POST /api/setup password=        the first password, only while there is none
  *   GET  /api/state                  status, lobby players, match players, playlist, bans
  *   GET  /api/tables                 maps and game types
  *   GET  /api/catalog                the game's option catalog (setting index, name, values), read in the lobby
@@ -637,8 +640,16 @@ static int web_has_tray(void) { return 1; }
 #else
 static int web_has_tray(void) { return 0; }
 #endif
+static int h2_server_web_set_password_from(const char *pw, const char *where);
+static void dev_new(uint32_t ip, const char *ua, const char *how, char *ck, int ckn);
+static const char *web_pw_where(void)
+{
+    return !s_web_pw[0] ? "no password yet: create it on the page" : s_web_pw_env ? "password in the container's settings"
+                                                                    : "password in " SRV_INI_TXT " [web]";
+}
 static const char *web_login_hint(void)
 {
+    if (!s_web_pw[0]) return "{\"error\":\"login\",\"setup\":1}";   /* no password yet: the page offers to create one */
 #ifdef _WIN32
     return s_web_pw_env ? "{\"error\":\"login\",\"tray\":1,\"pw\":\"container\"}" : "{\"error\":\"login\",\"tray\":1,\"pw\":\"ini\"}";
 #else
@@ -1099,11 +1110,37 @@ static void handle(SOCKET c, WebReq *q)
     }
     if (strncmp(path, "/api/", 5)) { reply(c, 404, "text/plain", "not found", 9, NULL); return; }
     if (!strcmp(q->method, "POST") && !q->xh2) { reply_json(c, 403, "{\"error\":\"missing X-H2 header\"}"); return; }
+    if (!strcmp(path, "/api/setup") && !strcmp(q->method, "POST")) {
+        /* the first password, from the page (a headless server: no tray, no desktop). Only while there is none, and
+         * only from this machine or a private network (10/8, 172.16/12, 192.168/16, 100.64/10 Tailscale/VPN,
+         * 169.254/16, 127/8): a port forwarded to the internet cannot be claimed from outside. */
+        static volatile LONG s_setup_busy;
+        unsigned a0 = q->ip & 255, a1 = (q->ip >> 8) & 255;
+        int lan = a0 == 10 || a0 == 127 || (a0 == 172 && a1 >= 16 && a1 < 32) || (a0 == 192 && a1 == 168)
+               || (a0 == 100 && a1 >= 64 && a1 < 128) || (a0 == 169 && a1 == 254);
+        char pw[160], ck[160] = "";
+        form_get(q->body ? q->body : "", "password", pw, sizeof pw);
+        if (s_web_pw[0]) { reply_json(c, 409, "{\"error\":\"a password is already set: log in with it\"}"); return; }
+        if (!lan) { reply_json(c, 403, "{\"error\":\"create the password from a device on the server's own network\"}"); return; }
+        if (strlen(pw) < 6) { reply_json(c, 400, "{\"error\":\"use at least 6 characters\"}"); return; }
+        if (InterlockedCompareExchange(&s_setup_busy, 1, 0) != 0) { reply_json(c, 409, "{\"error\":\"try again\"}"); return; }
+        if (s_web_pw[0] || h2_server_web_set_password_from(pw, "the web page")) {
+            InterlockedExchange(&s_setup_busy, 0);
+            reply_json(c, 400, "{\"error\":\"that password cannot be used: try another one\"}");
+            return;
+        }
+        InterlockedExchange(&s_setup_busy, 0);
+        srv_log("web: the password was created from %u.%u.%u.%u\n", a0, a1, (q->ip >> 16) & 255, q->ip >> 24);
+        dev_new(q->ip, q->ua, "password", ck, sizeof ck);
+        reply(c, 200, "application/json", "{\"ok\":true}", 11, ck);
+        return;
+    }
     if (!strcmp(path, "/api/login") && !strcmp(q->method, "POST")) {
         WebFail *f = fail_slot(q->ip);
         char pw[160], tok[40], ck[160];
         if (f->fails >= 5 && (LONG)(GetTickCount() - f->until) < 0) { reply_json(c, 429, "{\"error\":\"too many tries: wait a minute\"}"); return; }
         form_get(q->body ? q->body : "", "password", pw, sizeof pw);
+        if (!s_web_pw[0]) { reply_json(c, 401, web_login_hint()); return; }   /* none yet: create one (/api/setup) */
         if (!pw_equal(pw, s_web_pw)) {
             f->fails++;
             if (f->fails >= 5) { f->until = GetTickCount() + 60000; srv_log("web: 5 wrong passwords from %u.%u.%u.%u: locked for a minute\n",
@@ -1157,7 +1194,7 @@ static void handle(SOCKET c, WebReq *q)
             }
         }
         LeaveCriticalSection(&s_dev_cs);
-        if (d < 0) { reply_json(c, 401, web_login_hint()); return; }
+        if (d < 0 || !s_web_pw[0]) { reply_json(c, 401, web_login_hint()); return; }   /* no password: nobody is in */
         me = d;
     }
     if (!strcmp(path, "/api/logout")) {
@@ -1393,12 +1430,12 @@ static DWORD WINAPI web_thread(void *arg)
                 if (!f->ifa_addr || f->ifa_addr->sa_family != AF_INET) continue;
                 ip = (unsigned char *)&((struct sockaddr_in *)f->ifa_addr)->sin_addr;
                 if (ip[0] == 127) continue;
-                srv_log("web: open http://%u.%u.%u.%u:%d/ (password in data/server.ini [web])\n", ip[0], ip[1], ip[2], ip[3], s_web_port);
+                srv_log("web: open http://%u.%u.%u.%u:%d/ (%s)\n", ip[0], ip[1], ip[2], ip[3], s_web_port, web_pw_where());
                 shown++;
             }
             freeifaddrs(ifs);
         }
-        if (!shown) srv_log("web: open http://<this machine's address>:%d/ (password in data/server.ini [web])\n", s_web_port);
+        if (!shown) srv_log("web: open http://<this machine's address>:%d/ (%s)\n", s_web_port, web_pw_where());
     }
 #else
     {   /* the addresses to open */
@@ -1410,7 +1447,7 @@ static DWORD WINAPI web_thread(void *arg)
             for (r = res; r; r = r->ai_next) {
                 struct sockaddr_in *sa = (struct sockaddr_in *)r->ai_addr;
                 unsigned char *ip = (unsigned char *)&sa->sin_addr;
-                srv_log("web: open http://%u.%u.%u.%u:%d/ (password in " SRV_INI_TXT " [web])\n", ip[0], ip[1], ip[2], ip[3], s_web_port);
+                srv_log("web: open http://%u.%u.%u.%u:%d/ (%s)\n", ip[0], ip[1], ip[2], ip[3], s_web_port, web_pw_where());
             }
             freeaddrinfo(res);
         }
@@ -1444,17 +1481,16 @@ static void web_start(void)
     devs_load();
     InterlockedExchange(&s_mod_ready, 1);   /* bans apply with or without the web page */
     if (!s_web_on) return;
-    if (!s_web_pw[0]) {
-        srv_log("web: off: set a password in " SRV_INI_TXT " ([web] password=...) to manage the server from a browser\n");
-        return;
-    }
+    if (!s_web_pw[0])
+        srv_log("web: no password yet: open the page below in a browser on your network and create one there "
+                "(or set [web] password= in " SRV_INI_TXT ")\n");
     s_web_thread_up = 1;
     CreateThread(NULL, 0, web_thread, NULL, 0, NULL);
 }
 /* the tray's "Open UI (Create Password to Enable)" (tray_linux.c, 2026-12-09): save the password in data\server.ini
  * ([web] enabled=1, password=...) and turn the page on now, without a restart. 0 = done; -1 = not a usable
  * password (empty, too long, or a line break: one ini line). */
-int h2_server_web_set_password(const char *pw)
+static int h2_server_web_set_password_from(const char *pw, const char *where)
 {
     size_t n = pw ? strlen(pw) : 0;
     if (!n || n >= sizeof s_web_pw || strpbrk(pw, "\r\n")) return -1;
@@ -1462,10 +1498,11 @@ int h2_server_web_set_password(const char *pw)
     WritePrivateProfileStringA("web", "password", pw, s_ini);
     snprintf(s_web_pw, sizeof s_web_pw, "%s", pw);
     s_web_on = 1;
-    srv_log("web: a password was set from the tray: the web page is on (port %d)\n", s_web_port);
+    srv_log("web: a password was set from %s: the web page is on (port %d)\n", where, s_web_port);
     if (!s_web_thread_up) {
         s_web_thread_up = 1;
         CreateThread(NULL, 0, web_thread, NULL, 0, NULL);
     }
     return 0;
 }
+int h2_server_web_set_password(const char *pw) { return h2_server_web_set_password_from(pw, "the tray"); }

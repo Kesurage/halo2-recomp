@@ -4,13 +4,14 @@
 #
 #   sudo ./service/install-service.sh [--dir /srv/halo2] [--user halo2] [--name "My Halo 2 Server"]
 #                                     [--iso /path/Halo2.iso] [--mappack-iso /path/MapPack.iso] [--no-start]
-#                                     [--init systemd|sysv]
+#                                     [--init systemd|sysv] [--no-firewall]
 #   sudo ./service/install-service.sh --uninstall      (keeps the install folder: game files, settings, profiles)
 #
 # Puts the program in /opt/h2server, makes the user and the install folder, writes /etc/default/h2server (only
-# when there is none yet: an update keeps your settings), and enables and starts the service.
+# when there is none yet: an update keeps your settings), opens UDP 30740 (System Link) and TCP 8080 (web page) when
+# ufw or firewalld is on, and enables and starts the service.
 set -e
-DIR=/srv/halo2 USER_NAME=halo2 NAME= ISO= MPISO= START=1 UNINSTALL=0 INIT=
+DIR=/srv/halo2 USER_NAME=halo2 NAME= ISO= MPISO= START=1 UNINSTALL=0 INIT= FIREWALL=1
 while [ $# -gt 0 ]; do
     case "$1" in
         --dir) DIR=$2; shift ;;
@@ -19,9 +20,10 @@ while [ $# -gt 0 ]; do
         --iso) ISO=$2; shift ;;
         --mappack-iso) MPISO=$2; shift ;;
         --no-start) START=0 ;;
+        --no-firewall) FIREWALL=0 ;;           # leave ufw / firewalld alone
         --init) INIT=$2; shift ;;              # systemd or sysv (default: systemd if it is running)
         --uninstall) UNINSTALL=1 ;;
-        -h|--help) sed -n '2,12p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,14p' "$0"; exit 0 ;;
         *) echo "unknown option: $1 (--help)"; exit 2 ;;
     esac
     shift
@@ -81,6 +83,17 @@ if [ ! -f /etc/default/h2server ]; then
     echo "Wrote /etc/default/h2server."
 else
     echo "Kept /etc/default/h2server (your settings)."
+fi
+
+# the firewall: System Link (UDP 30740) and the web page (TCP 8080) in, when ufw or firewalld is on
+if [ $FIREWALL = 1 ]; then
+    if command -v ufw >/dev/null && grep -q '^ENABLED=yes' /etc/ufw/ufw.conf 2>/dev/null; then
+        ufw allow 30740/udp comment 'Halo 2 Recomp System Link' >/dev/null && ufw allow 8080/tcp comment 'Halo 2 Recomp server web page' >/dev/null \
+            && echo "Opened UDP 30740 and TCP 8080 in ufw."
+    elif command -v firewall-cmd >/dev/null && systemctl is-active --quiet firewalld 2>/dev/null; then
+        firewall-cmd --permanent --add-port=30740/udp >/dev/null && firewall-cmd --permanent --add-port=8080/tcp >/dev/null \
+            && firewall-cmd --reload >/dev/null && echo "Opened UDP 30740 and TCP 8080 in firewalld."
+    fi
 fi
 
 # the service

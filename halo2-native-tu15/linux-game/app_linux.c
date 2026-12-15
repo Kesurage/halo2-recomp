@@ -329,6 +329,10 @@ int main(int argc, char **argv)
         extern void shader_share_start(void);
         shader_share_start();       /* asks once, then sends new shaders only after a yes (shader_share.c) */
     }
+    {
+        extern void linux_menu_firewall_start(void);
+        linux_menu_firewall_start();    /* a firewall dropping System Link answers: asked once (linux_menu.c) */
+    }
     fprintf(stderr, "[APP] SDL %d.%d.%d, video %s%s\n", SDL_VERSIONNUM_MAJOR(SDL_GetVersion()),
             SDL_VERSIONNUM_MINOR(SDL_GetVersion()), SDL_VERSIONNUM_MICRO(SDL_GetVersion()),
             SDL_GetCurrentVideoDriver() ? SDL_GetCurrentVideoDriver() : "?",

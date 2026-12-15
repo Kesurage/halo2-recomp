@@ -18,6 +18,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "../src/gpu/vk/vk_overlay.h"
 #include "menu_font.h"
@@ -64,6 +65,14 @@ static const Text TEXTS[] = {
       "Only shader settings are sent: nothing about you or this PC." },
 };
 static const char *SHARE_NO_HELP = "Nothing is sent. You can change this later in this menu (Share new shaders).";
+/* the one-time firewall question (firewall_linux.c) */
+int h2_fw_blocked(void);
+int h2_fw_allow(void);
+void h2_fw_remember(const char *what);
+const char *h2_fw_command(void);
+const char *h2_fw_tool(void);
+static char s_fw_no_help[200];
+static volatile int s_fw_done, s_fw_refull;     /* the allow thread finished; full screen comes back then */
 static const Text T_FULLSCREEN = { "", "Full screen", "The game fills the screen, or runs in a window. F11 or "
                                    "Alt+Enter switch too." };
 static const Text T_CLOSE = { "", "CLOSE MENU", "Back to the game." };
@@ -124,7 +133,8 @@ static int s_open;              /* the menu shows */
 static int s_releasing;         /* closed, the game still held until the pad is let go */
 static int s_sel;               /* the selected row */
 static int s_quit;              /* a Yes/No prompt shows: 1 quit (No by default), 2 the one-time "share new shaders?"
-                                   (Yes first, as Android's); s_quit_yes: Yes selected */
+                                   (Yes first, as Android's), 3 the one-time "allow System Link through the
+                                   firewall?" (Yes first); s_quit_yes: Yes selected */
 static int s_quit_yes;
 static int s_dirty = 1;
 static int s_keyboard_style;    /* the prompts show keys (the last input was the keyboard) */
@@ -362,7 +372,10 @@ static void draw_menu(void)
         chamfer(U(32), top, pw - U(32), bot, U(8), C_HELP_BG, C_HELP_EDGE, U(1.5f) > 0 ? U(1.5f) : 1);
         t = s_quit ? NULL : row_text(s_sel);
         text_wrap(U(46), top + U(10), pw - U(92),
-                  t ? t->help : s_quit == 2 ? (s_quit_yes ? setting_text("share_shaders")->help : SHARE_NO_HELP) : "",
+                  t ? t->help : s_quit == 2 ? (s_quit_yes ? setting_text("share_shaders")->help : SHARE_NO_HELP)
+                  : s_quit == 3 ? (s_quit_yes ? "Your system asks for your password (a window may open behind the "
+                                   "game), then System Link games from other machines show up." : s_fw_no_help)
+                  : "",
                   (float)U(17), C_DIM, U(23), 2);
     }
 
@@ -379,17 +392,22 @@ static void draw_menu(void)
 
     /* the quit prompt over the list */
     if (s_quit) {
-        int share = s_quit == 2;
+        int share = s_quit >= 2, fw = s_quit == 3;
         int bw = U(share ? 600 : 440), bh = U(share ? 250 : 170), bx = (pw - bw) / 2, by = U(share ? 110 : 160), i;
-        const char *q = share ? "Share new shaders?" : "Quit Halo 2?";
+        const char *q = fw ? "Allow System Link through the firewall?" : share ? "Share new shaders?" : "Quit Halo 2?";
         chamfer(bx, by, bx + bw, by + bh, U(18), C_PANEL, C_LIT_EDGE, U(2) > 0 ? U(2) : 1);
         text(bx + (bw - text_w(q, (float)U(26))) / 2, by + U(22), q, (float)U(26), C_WHITE);
-        if (share)
+        if (fw) {
+            char m[240];
+            snprintf(m, sizeof m, "This PC's firewall (%s) blocks the answers of other machines, so their System Link "
+                     "games and servers do not show here. Yes opens UDP port 30740 for the game.", h2_fw_tool());
+            text_wrap(bx + U(30), by + U(66), bw - U(60), m, (float)U(17), C_TEXT, U(23), 3);
+        } else if (share)
             text_wrap(bx + U(30), by + U(66), bw - U(60),
                       "Shaders the game builds while you play can be sent to the project, so later versions "
                       "have them ready and the game stutters less for everyone.", (float)U(17), C_TEXT, U(23), 3);
         for (i = 0; i < 2; i++) {
-            const char *s = i ? (share ? "YES, SHARE" : "YES") : "NO";
+            const char *s = i ? (fw ? "YES, ALLOW" : share ? "YES, SHARE" : "YES") : "NO";
             int w = U(share ? 180 : 140), x0 = bx + bw / 2 + (i ? U(20) : -U(20) - w);
             int y0 = by + bh - U(78), on = s_quit_yes == i;
             chamfer(x0, y0, x0 + w, y0 + U(44), U(8), on ? C_LIT : C_HELP_BG, on ? C_LIT_EDGE : C_EDGE,
@@ -607,8 +625,31 @@ static void share_answer(int yes)
     close_menu();
 }
 
+static void *fw_allow_thread(void *arg)
+{
+    (void)arg;
+    h2_fw_allow();
+    s_fw_done = 1;
+    return NULL;
+}
+
+static void fw_answer(int yes)
+{
+    fprintf(stderr, "[FIREWALL] the player said %s\n", yes ? "yes" : "no");
+    close_menu();
+    if (yes) {
+        pthread_t t;
+        /* the password window is the system's: out of full screen while it shows (back when it is done) */
+        if (app_linux_fullscreen(-1) == 1 && app_linux_fullscreen(0) == 0) s_fw_refull = 1;
+        if (pthread_create(&t, NULL, fw_allow_thread, NULL) == 0) pthread_detach(t);
+    } else {
+        h2_fw_remember("the player said no in the game");
+    }
+}
+
 static void press(void)
 {
+    if (s_quit == 3) { fw_answer(s_quit_yes); return; }
     if (s_quit == 2) { share_answer(s_quit_yes); return; }
     if (s_quit) {
         if (s_quit_yes) {
@@ -631,7 +672,8 @@ static void press(void)
 
 static void back(void)
 {
-    if (s_quit == 2) share_answer(0);
+    if (s_quit == 3) fw_answer(0);
+    else if (s_quit == 2) share_answer(0);
     else if (s_quit) { s_quit = 0; s_dirty = 1; }
     else close_menu();
 }
@@ -697,9 +739,46 @@ int linux_menu_ask_share(void)
     return shown;
 }
 
+/* the one-time firewall question: 1 when it shows now, 0 while the menu or the shader build is up */
+static int linux_menu_ask_firewall(void)
+{
+    int shown = 0;
+    pthread_mutex_lock(&s_lock);
+    if (!s_open && !s_releasing && !s_bld_showing) {
+        snprintf(s_fw_no_help, sizeof s_fw_no_help, "Other machines' games will not show. To allow it later, in a "
+                 "terminal: %s", h2_fw_command());
+        open_menu();
+        s_quit = 3;
+        s_quit_yes = 1;
+        shown = 1;
+        fprintf(stderr, "[FIREWALL] asking the player\n");
+    }
+    pthread_mutex_unlock(&s_lock);
+    return shown;
+}
+
+/* 20 s after the start (past the start screens), once: a firewall that drops System Link answers is asked about */
+static void *fw_check_thread(void *arg)
+{
+    (void)arg;
+    sleep(20);
+    if (!h2_fw_blocked()) return NULL;
+    fprintf(stderr, "[FIREWALL] %s is on and may drop System Link answers (UDP 30740); by hand: %s\n",
+            h2_fw_tool(), h2_fw_command());
+    while (!linux_menu_ask_firewall()) sleep(3);
+    return NULL;
+}
+
+void linux_menu_firewall_start(void)
+{
+    pthread_t t;
+    if (pthread_create(&t, NULL, fw_check_thread, NULL) == 0) pthread_detach(t);
+}
+
 /* An event from the main loop. Returns 1 when the menu took it (the game must not see it). */
 int linux_menu_event(const SDL_Event *e)
 {
+    if (s_fw_done && s_fw_refull) { s_fw_refull = 0; app_linux_fullscreen(1); }
     int took = 0;
     pthread_mutex_lock(&s_lock);
     if (s_bld_showing && !s_open &&

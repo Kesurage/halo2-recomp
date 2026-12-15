@@ -252,6 +252,146 @@ static void trim(char *s)
     z = s + strlen(s);
     while (z > s && (z[-1] == ' ' || z[-1] == '\t' || z[-1] == '\r' || z[-1] == '\n')) *--z = 0;
 }
+/* ---- server.ini as a filled-in template (user, 2026-12-14: "they just need to enter the fields") ----
+ * Every setting is in the file with a comment and its value (default when it was not set), so nobody has to look
+ * a name up. Done once per file, at the start (marker: the first line); after that the console and the web page
+ * change single keys, which keeps these comments. A file from before: its values, the playlist and any key or
+ * section this list does not know are kept as they were. */
+#define SRV_INI_MARK "; Halo 2 Recomp dedicated server settings"
+typedef struct { const char *sec, *key, *def, *help; } SrvIniKey;
+static const SrvIniKey s_ini_keys[] = {
+    { "server", "enabled", "1", "1: this install is a dedicated server. Leave it at 1." },
+    { "server", "name", "", "The server's name in the System Link game list (empty: asked on the first start,\n"
+                            "; or the H2_SERVER_NAME setting)." },
+    { "server", "min_players", "1", "Players from other machines needed before a match starts (1-15)." },
+    { "server", "start_delay", "15", "Seconds in the lobby, once enough players are in, before the countdown." },
+    { "server", "countdown", "10", "The start countdown, in seconds (3 or more)." },
+    { "server", "host", "spectator", "The server's own player: spectator (never spawns) or bot." },
+    { "server", "bots", "0", "Bot players on this machine, 0-4 (with 4 the server's own player is a bot too)." },
+    { "server", "bot_limit", "16", "No more bots join once the lobby has this many players (2-16)." },
+    { "server", "shuffle", "0", "1: play the playlist in a random order." },
+    { "server", "score", "-1", "Score to win, for playlist entries without score= (-1: the game type's own)." },
+    { "server", "time", "-1", "Time limit in minutes, for entries without time= (-1: the game type's own, 0: none)." },
+    { "server", "peers", "", "Players' addresses over a VPN (Tailscale, ZeroTier, NetBird), which does not carry\n"
+                             "; the LAN broadcast: host or host:port, comma-separated. Empty: only the LAN and\n"
+                             "; players heard from." },
+    { "web", "enabled", "1", "1: the web page (kick, ban, playlist, options) is on. 0: off." },
+    { "web", "port", "8080", "Its port: http://<this machine>:8080/" },
+    { "web", "password", "", "Its password. Empty: the page asks you to create one the first time you open it. (H2_WEB_PASSWORD overrides it.)" },
+};
+static int srv_ini_known(const char *sec, const char *key, size_t kn)
+{
+    int i;
+    for (i = 0; i < (int)(sizeof s_ini_keys / sizeof s_ini_keys[0]); i++)
+        if (!_stricmp(s_ini_keys[i].sec, sec) && strlen(s_ini_keys[i].key) == kn && !_strnicmp(s_ini_keys[i].key, key, kn))
+            return 1;
+    return 0;
+}
+static void srv_sb_add(char **b, size_t *n, size_t *cap, const char *t)
+{
+    size_t l = strlen(t);
+    if (*n + l + 1 > *cap) { *cap = (*n + l + 1) * 2; *b = (char *)realloc(*b, *cap); }
+    memcpy(*b + *n, t, l + 1);
+    *n += l;
+}
+static void srv_ini_template(void)
+{
+#if defined(_WIN32)
+#define SRV_NL "\r\n"
+#else
+#define SRV_NL "\n"
+#endif
+    FILE *f;
+    char *old = NULL, *o = NULL, *xs = NULL, *xw = NULL, *pl = NULL, *other = NULL, *p, sec[64] = "";
+    size_t on = 0, oc = 0, xsn = 0, xsc = 0, xwn = 0, xwc = 0, pn = 0, pc = 0, otn = 0, otc = 0;
+    long len = 0;
+    int i;
+    if ((f = fopen(s_ini, "rb")) != NULL) {
+        fseek(f, 0, SEEK_END); len = ftell(f); fseek(f, 0, SEEK_SET);
+        old = (char *)calloc(1, (size_t)len + 1);
+        if (old) len = (long)fread(old, 1, (size_t)len, f);
+        fclose(f);
+        if (old && !strncmp(old, SRV_INI_MARK, strlen(SRV_INI_MARK))) { free(old); return; }
+    }
+    /* sort the old file's lines: unknown [server] / [web] keys, the playlist, other sections */
+    for (p = old; p && *p; ) {
+        char *e = strchr(p, '\n'), line[1100], *q;
+        size_t l = e ? (size_t)(e - p) : strlen(p);
+        if (l >= sizeof line) l = sizeof line - 1;
+        memcpy(line, p, l); line[l] = 0;
+        while (l && (line[l - 1] == '\r' || line[l - 1] == ' ' || line[l - 1] == '\t')) line[--l] = 0;
+        p = e ? e + 1 : NULL;
+        for (q = line; *q == ' ' || *q == '\t'; q++) ;
+        if (*q == '[') {
+            char *c = strchr(q, ']');
+            snprintf(sec, sizeof sec, "%.*s", c ? (int)(c - q - 1) : 0, q + 1);
+            if (_stricmp(sec, "server") && _stricmp(sec, "web") && _stricmp(sec, "playlist")) {
+                srv_sb_add(&other, &otn, &otc, line); srv_sb_add(&other, &otn, &otc, SRV_NL);
+            }
+            continue;
+        }
+        if (!*q) continue;
+        if (!_stricmp(sec, "playlist")) { srv_sb_add(&pl, &pn, &pc, line); srv_sb_add(&pl, &pn, &pc, SRV_NL); continue; }
+        if (!_stricmp(sec, "server") || !_stricmp(sec, "web")) {
+            char *eq = strchr(q, '=');
+            size_t kn;
+            if (*q == ';' || *q == '#' || !eq) continue;          /* old comments: the template has its own */
+            for (kn = (size_t)(eq - q); kn && (q[kn - 1] == ' ' || q[kn - 1] == '\t'); kn--) ;
+            if (srv_ini_known(sec, q, kn)) continue;
+            if (!_stricmp(sec, "server")) { srv_sb_add(&xs, &xsn, &xsc, q); srv_sb_add(&xs, &xsn, &xsc, SRV_NL); }
+            else { srv_sb_add(&xw, &xwn, &xwc, q); srv_sb_add(&xw, &xwn, &xwc, SRV_NL); }
+            continue;
+        }
+        srv_sb_add(&other, &otn, &otc, line); srv_sb_add(&other, &otn, &otc, SRV_NL);
+    }
+    srv_sb_add(&o, &on, &oc, SRV_INI_MARK SRV_NL
+        "; Fill in the values after the = signs and restart the server. Lines starting with ; are notes." SRV_NL
+        "; The console (h2server console, or the server window) and the web page change these too." SRV_NL);
+    for (i = 0; i < (int)(sizeof s_ini_keys / sizeof s_ini_keys[0]); i++) {
+        const SrvIniKey *k = &s_ini_keys[i];
+        char v[1024], t[1400];
+        if (i == 0 || strcmp(k->sec, s_ini_keys[i - 1].sec)) {
+            if (i) {
+                if (!strcmp(s_ini_keys[i - 1].sec, "server") && xs) srv_sb_add(&o, &on, &oc, xs);
+                if (!strcmp(s_ini_keys[i - 1].sec, "web") && xw) srv_sb_add(&o, &on, &oc, xw);
+            }
+            snprintf(t, sizeof t, SRV_NL "[%s]" SRV_NL, k->sec);
+            srv_sb_add(&o, &on, &oc, t);
+        }
+        GetPrivateProfileStringA(k->sec, k->key, k->def, v, sizeof v, s_ini);
+        snprintf(t, sizeof t, "; %s" SRV_NL "%s=%s" SRV_NL, k->help, k->key, v);
+#if defined(_WIN32)
+        {   /* the help's own line breaks: CRLF on Windows */
+            char u[1500]; int a, b2 = 0;
+            for (a = 0; t[a] && b2 < (int)sizeof u - 2; a++) {
+                if (t[a] == '\n' && (a == 0 || t[a - 1] != '\r')) u[b2++] = '\r';
+                u[b2++] = t[a];
+            }
+            u[b2] = 0;
+            srv_sb_add(&o, &on, &oc, u);
+        }
+#else
+        srv_sb_add(&o, &on, &oc, t);
+#endif
+    }
+    if (xw) srv_sb_add(&o, &on, &oc, xw);
+    srv_sb_add(&o, &on, &oc, SRV_NL
+        "; The matches, played in order: <n>=<game type> | <map>, then any of" SRV_NL
+        ";   bot or spectator (the server's own player), score=N, time=M (minutes), o<option>=<value>" SRV_NL
+        "; Examples:" SRV_NL
+        ";   1=Slayer | Lockout" SRV_NL
+        ";   2=Team Slayer | Midship | score=50 | time=10" SRV_NL
+        ";   3=Oddball | Ivory Tower | bot" SRV_NL
+        "; No entries: Slayer on every map without vehicles. The web page edits this list too." SRV_NL
+        "[playlist]" SRV_NL);
+    if (pl) srv_sb_add(&o, &on, &oc, pl);
+    if (other) { srv_sb_add(&o, &on, &oc, SRV_NL); srv_sb_add(&o, &on, &oc, other); }
+    if ((f = fopen(s_ini, "wb")) != NULL) { fwrite(o, 1, on, f); fclose(f); }
+    srv_log(old ? "server.ini: filled in as a template (every setting with a note; values kept)\n"
+                : "server.ini: made, with every setting and a note on each\n");
+    free(old); free(o); free(xs); free(xw); free(pl); free(other);
+#undef SRV_NL
+}
 static void load_config(void)
 {
     static char buf[65536];
@@ -1287,6 +1427,7 @@ void h2_server_init(void)
     done = 1;
     log_init();
     InitializeCriticalSection(&s_list_cs);
+    srv_ini_template();
     load_config();
     if (h2_server_headless()) FreeConsole();   /* a console build: the frame's terminal goes away (h2_server_ui.inc) */
     s_prev_filter = g_usb_gamepad_report_filter;

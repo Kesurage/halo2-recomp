@@ -107,6 +107,8 @@ set(H2_GAME_SOURCES
     ${H2_SERVER}/server_main.c
     ${H2_SERVER}/tray_linux.c
     ${H2_SERVER}/disc_setup.c
+    ${H2_SERVER}/firewall_linux.c
+    ${H2_SERVER}/prof_linux.c
     ${H2_ROOT}/android/app_menu.c
     ${CMAKE_CURRENT_SOURCE_DIR}/app_linux.c
     ${CMAKE_CURRENT_SOURCE_DIR}/linux_menu.c

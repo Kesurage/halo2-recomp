@@ -51,7 +51,8 @@ Or with compose (`docker-compose.yml` here, also on the release page): `docker c
   after that the name is kept in `data/server.ini` (`[server] name=`) and can be changed on the
   web page.
 - The web page is at `http://<host>:8080/`. Its password is in `data/server.ini` under `[web]`,
-  or set it with `-e H2_WEB_PASSWORD=...`. With no password the page is off.
+  or set it with `-e H2_WEB_PASSWORD=...`. With no password the page asks you to create one on your first visit
+  (from your own network only; it is then saved in data/server.ini).
 
 Optional settings (`-e NAME=value`):
 

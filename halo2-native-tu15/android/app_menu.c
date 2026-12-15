@@ -75,6 +75,14 @@ static volatile int s_res_pending;              /* scale x100, 0 = none: made by
 static volatile int s_hires_pending;            /* 1 off, 2 on: made by app_menu_frame */
 static volatile int s_open, s_paused;
 
+/* The Bot row is for testing (the user, 2026-12-14): in the menu only when env.txt has H2_BOT (any value) or
+ * H2_TEST_MENU=1. Otherwise the bot stays off, also when an earlier test build saved bot=1. */
+static int bot_row_shown(void)
+{
+    const char *b = getenv("H2_BOT"), *t = getenv("H2_TEST_MENU");
+    return (b && *b) || (t && t[0] == '1');
+}
+
 static int settings_path(char *out, size_t n)
 {
     const char *d = getenv("H2_DIR");
@@ -220,6 +228,7 @@ void app_menu_boot(void)
         s_set[S_FPS].value = getenv("RECOMP_HALO2_SINGLE_VBLANK")[0] == '1';
     if (getenv("H2_BOT"))                       /* test: 1 = bot on */
         s_set[S_BOT].value = getenv("H2_BOT")[0] == '1';
+    if (!bot_row_shown()) s_set[S_BOT].value = 0;   /* no Bot row: no bot */
     if (getenv("RECOMP_HALO2_CENTER_CROSSHAIR"))
         s_set[S_CROSS].value = getenv("RECOMP_HALO2_CENTER_CROSSHAIR")[0] != '0';
     if (getenv("RECOMP_HALO2_CUTSCENE_FILL"))
@@ -418,9 +427,11 @@ JNIEXPORT jstring JNICALL Java_org_halo2recomp_game_MainActivity_nativeSettingsG
     int i;
     (void)c;
     out[0] = 0;
-    for (i = 0; i < S_COUNT && n < sizeof out; i++)
+    for (i = 0; i < S_COUNT && n < sizeof out; i++) {
+        if (i == S_BOT && !bot_row_shown()) continue;   /* a test row (bot_row_shown) */
         n += (size_t)snprintf(out + n, sizeof out - n, "%s=%d,%d,%d,%d;", s_set[i].name, s_set[i].value,
                               s_set[i].lo, s_set[i].hi, s_set[i].step);
+    }
     return (*env)->NewStringUTF(env, out);
 }
 

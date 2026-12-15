@@ -664,7 +664,8 @@ static void ui_web(void)
     GetPrivateProfileStringA("web", "password", "", pw, sizeof pw, s_ini);
     if (!GetPrivateProfileIntA("web", "enabled", 1, s_ini) || !pw[0]) {
         if (s_ui_cli) {
-            ui_append("  The web page is off. Set a password in " SRV_INI_TXT " ([web] password=...), then restart the server.\n");
+            ui_append("  The web page has no password yet: open it in a browser (the address is in the log) and create one there,\n"
+                      "  or set [web] password= in " SRV_INI_TXT ".\n");
             return;
         }
         ui_pw_show();                   /* "Open UI (Create Password to Enable)", as the Linux tray */

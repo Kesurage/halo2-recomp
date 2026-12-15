@@ -347,6 +347,13 @@ int main(int argc, char **argv)
         return 1;
     }
     h2_server_linux_prep();         /* server.log, the server's name, its profiles (h2_server_ui.inc) */
+    {   /* a desktop firewall that drops System Link answers: players would not see this server (firewall_linux.c) */
+        extern int h2_fw_blocked(void);
+        extern const char *h2_fw_tool(void), *h2_fw_command(void);
+        if (h2_fw_blocked())
+            fprintf(stderr, "[SERVER] firewall: %s is on; if players do not see this server, open UDP 30740 (and TCP "
+                            "8080 for the web page): %s\n", h2_fw_tool(), h2_fw_command());
+    }
 #else
     if (h2_disc_setup(root, 0)) return 1;
     if (setup_only) {   /* the Linux game's AppImage: its own progress window, then the game */
@@ -412,6 +419,10 @@ int main(int argc, char **argv)
     signal(SIGPIPE, SIG_IGN);       /* a web client that hangs up mid-reply */
     signal(SIGTERM, on_stop);
     signal(SIGINT, on_stop);
+    {   /* H2_PROF=<seconds>: where the CPU time goes (prof_linux.c) */
+        extern void h2_prof_start(void);
+        h2_prof_start();
+    }
 
     fprintf(stderr, "[BOOT] Halo 2 dedicated server (Linux) in %s\n", root);
     if (!load_file("game_files/default.xbe", &xbe, &xbe_size)) {
