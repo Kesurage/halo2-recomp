@@ -362,6 +362,98 @@ void rpz_flip(uint32_t draws)
     if (tick - s_last_flush > 500) { fflush(s_csv); s_last_flush = tick; }
 }
 
+#elif defined(__ANDROID__)
+/* The Android experiment (local branch `android`): the same per-frame CSV as Windows (RECOMP_PERF_CSV), from
+ * CLOCK_MONOTONIC (ticks are nanoseconds) and the two threads' CPU clocks, so a tablet run compares column for
+ * column with a PC perf log. */
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+int g_rpz_on = -1;
+static volatile int64_t s_ticks[RPZ_COUNT], s_counts[RPZ_COUNT];
+static int64_t s_prev_ticks[RPZ_COUNT], s_prev_counts[RPZ_COUNT];
+static FILE *s_csv;
+static uint64_t s_t0, s_last_flip, s_last_flush;
+static clockid_t s_main_clk, s_ack_clk;
+static int s_main_have, s_ack_have;
+static uint64_t s_main_ns, s_ack_ns;
+static uint32_t s_flip_no;
+static const char *const s_names[RPZ_COUNT] = {
+    "ack_pass", "ack_idle", "pb_walk", "flip_held", "readback", "present",
+    "draw", "draw_pixel", "draw_tex", "draw_vertex", "draw_submit", "gpu_wait",
+    "shader_compile", "tex_upload", "clear", "fb_present", "guest_gpu_wait",
+    "user0", "user1", "user2", "user3",
+};
+uint64_t rpz_now(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
+}
+static void rpz_open(void)
+{
+    const char *path = getenv("RECOMP_PERF_CSV");
+    int i;
+    if (!path || !*path) { g_rpz_on = 0; return; }
+    s_csv = fopen(path, "w");
+    if (!s_csv) { fprintf(stderr, "[PERF] cannot open RECOMP_PERF_CSV %s\n", path); g_rpz_on = 0; return; }
+    s_t0 = s_last_flip = rpz_now();
+    fprintf(s_csv, "flip,t_launch_ms,t_us,frame_ms,draws,main_cpu_ms,ack_cpu_ms");
+    for (i = 0; i < RPZ_COUNT; i++) fprintf(s_csv, ",%s_ms,%s_n", s_names[i], s_names[i]);
+    fprintf(s_csv, ",ab\n");
+    fflush(s_csv);
+    g_rpz_on = 1;
+    fprintf(stderr, "[PERF] per-frame zones -> %s\n", path);
+}
+int rpz_ab_off(int bit) { (void)bit; return 0; }
+void rpz_add(RpzZone z, uint64_t ticks) { __atomic_add_fetch(&s_ticks[z], (int64_t)ticks, __ATOMIC_RELAXED); __atomic_add_fetch(&s_counts[z], 1, __ATOMIC_RELAXED); }
+void rpz_count(RpzZone z, uint64_t n) { __atomic_add_fetch(&s_counts[z], (int64_t)n, __ATOMIC_RELAXED); }
+void rpz_init_main_thread(void)
+{
+    if (!s_main_have) s_main_have = pthread_getcpuclockid(pthread_self(), &s_main_clk) == 0;
+    if (g_rpz_on < 0) rpz_open();
+}
+void rpz_register_ack_thread(void)
+{
+    if (!s_ack_have) s_ack_have = pthread_getcpuclockid(pthread_self(), &s_ack_clk) == 0;
+    if (g_rpz_on < 0) rpz_open();
+}
+void rpz_usage_report(void) {}
+void rpz_disk_read(uint64_t bytes, uint64_t ticks, void *handle) { (void)bytes; (void)ticks; (void)handle; }
+static double thread_ms(int have, clockid_t c, uint64_t *prev)
+{
+    struct timespec t;
+    uint64_t ns;
+    double ms;
+    if (!have || clock_gettime(c, &t) != 0) return -1;
+    ns = (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
+    ms = *prev ? (double)(ns - *prev) / 1e6 : 0;
+    *prev = ns;
+    return ms;
+}
+void rpz_flip(uint32_t draws)
+{
+    uint64_t now;
+    int i;
+    if (g_rpz_on <= 0 || !s_csv) return;
+    now = rpz_now();
+    s_flip_no++;
+    fprintf(s_csv, "%u,%.1f,%llu,%.3f,%u,%.3f,%.3f", s_flip_no, (double)(now - s_t0) / 1e6,
+            (unsigned long long)(now / 1000), (double)(now - s_last_flip) / 1e6, draws,
+            thread_ms(s_main_have, s_main_clk, &s_main_ns), thread_ms(s_ack_have, s_ack_clk, &s_ack_ns));
+    for (i = 0; i < RPZ_COUNT; i++) {
+        int64_t t = s_ticks[i], n = s_counts[i];
+        fprintf(s_csv, ",%.3f,%lld", (double)(t - s_prev_ticks[i]) / 1e6, (long long)(n - s_prev_counts[i]));
+        s_prev_ticks[i] = t; s_prev_counts[i] = n;
+    }
+    fprintf(s_csv, ",0\n");
+    s_last_flip = now;
+    if (now - s_last_flush > 500000000ull) { fflush(s_csv); s_last_flush = now; }
+}
+
 #else  /* not Windows: zones compile to nothing */
 int g_rpz_on = 0;
 uint64_t rpz_now(void) { return 0; }

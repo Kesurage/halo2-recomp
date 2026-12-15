@@ -24,6 +24,8 @@ else()
     # (fb_present_sdl.c), which then also pumps the events the game
     # controllers are read from.
     find_package(SDL2 REQUIRED)
-    target_sources(xbox_video PRIVATE fb_present_sdl.c)
+    if(NOT XBOXRECOMP_SDL3)     # SDL3 builds (the Linux game) bring their own window: no framebuffer window here
+        target_sources(xbox_video PRIVATE fb_present_sdl.c)
+    endif()
     target_link_libraries(xbox_video PUBLIC SDL2::SDL2)
 endif()

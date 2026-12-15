@@ -32,10 +32,14 @@ extern ptrdiff_t xbox_GetMemoryOffset(void);
 
 /* Windows (a VEH decodes the trapped access) and Linux x86-64 (the title's SIGSEGV handler, through
  * xbox_PosixMmioFault): the Linux dedicated server, 2026-12-08. Other hosts get the stubs at the end. */
-#if defined(_WIN32) || (defined(__x86_64__) && defined(__linux__))
+#if defined(_WIN32) || (defined(__x86_64__) && defined(__linux__)) || (defined(__aarch64__) && defined(__linux__))
 #if !defined(_WIN32)
 #  define NVNET_POSIX 1
-#  include "../platform/mmio_decode_x86_64.h"
+#  if defined(__aarch64__)      /* Android/Linux arm64 (the android branch's test server): the A64 decoder, as OHCI's */
+#    include "../platform/mmio_decode_a64.h"
+#  else
+#    include "../platform/mmio_decode_x86_64.h"
+#  endif
 #  include <unistd.h>
 #  define NVNET_TLS __thread
 #else
@@ -248,6 +252,39 @@ void xbox_ConsoleMac(uint8_t mac[6])
         memcpy(mac, xbox_ConsoleEeprom() + 0x40, 6);
         return;
     }
+#ifdef NVNET_POSIX
+    {   /* RECOMP_MAC_FILE (the Linux game sets it to <install>/data/net_mac.txt): a MAC made once for this install
+         * and kept there. Every Steam Deck is named "steamdeck" out of the box, so the host-name MAC below would be
+         * the same on two Decks and a server drops the second one's frames as the first one's (as on Android, all
+         * "localhost": 94ebed1). 00:50:F2 + three random bytes. */
+        const char *path = getenv("RECOMP_MAC_FILE");
+        if (path && *path) {
+            char line[64] = "";
+            FILE *f = fopen(path, "r");
+            if (f) {
+                if (!fgets(line, sizeof line, f)) line[0] = 0;
+                fclose(f);
+            }
+            if (sscanf(line, "%x:%x:%x:%x:%x:%x", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5]) != 6) {
+                unsigned char r[3] = { 0, 0, 0 };
+                FILE *u = fopen("/dev/urandom", "rb");
+                if (!u || fread(r, 1, 3, u) != 3) { r[0] ^= (unsigned char)getpid(); r[1] ^= (unsigned char)(getpid() >> 8); }
+                if (u) fclose(u);
+                v[0] = 0x00; v[1] = 0x50; v[2] = 0xF2; v[3] = r[0]; v[4] = r[1]; v[5] = r[2];
+                if ((f = fopen(path, "w")) != NULL) {
+                    fprintf(f, "%02X:%02X:%02X:%02X:%02X:%02X\n", v[0], v[1], v[2], v[3], v[4], v[5]);
+                    fclose(f);
+                }
+                fprintf(stderr, "  [NVNET] System Link MAC made for this install (%s)\n", path);
+            }
+            {
+                int i;
+                for (i = 0; i < 6; i++) mac[i] = (uint8_t)v[i];
+            }
+            return;
+        }
+    }
+#endif
     {
         char name[256];
         DWORD n = sizeof name;
@@ -689,9 +726,15 @@ int xbox_NvnetHandleMmio(void *ctx, uint32_t va)
         return 0;
 #ifdef NVNET_POSIX
     /* from a signal handler (xbox_PosixMmioFault), as OHCI's: stdio deliberately, see apu_mmio_hook.c */
+#  if defined(__aarch64__)
+    ok = mmio_emulate_a64((ucontext_t *)ctx, va - NIC_BASE, NULL, nic_read, nic_write);
+    if (!ok && s_undecoded++ < 20) {
+        const uint8_t *ip = (const uint8_t *)(uintptr_t)A64_CTX_PC((ucontext_t *)ctx);
+#  else
     ok = mmio_emulate_x86_64((ucontext_t *)ctx, va - NIC_BASE, NULL, nic_read, nic_write);
     if (!ok && s_undecoded++ < 20) {
         const uint8_t *ip = (const uint8_t *)(uintptr_t)((ucontext_t *)ctx)->uc_mcontext.gregs[REG_RIP];
+#  endif
         fprintf(stderr, "  [NVNET] undecoded access at +0x%03X: %02X %02X %02X %02X %02X %02X\n",
                 va - NIC_BASE, ip[0], ip[1], ip[2], ip[3], ip[4], ip[5]);
     }

@@ -5,7 +5,25 @@
 #ifndef XBOX_INPUT_KEYBOARD_SDL_H
 #define XBOX_INPUT_KEYBOARD_SDL_H
 
+#ifdef XBOXRECOMP_SDL3
+/* SDL3 (the Linux game): SDL2's names for what keyboard_sdl.c uses; the keycode values are the same */
+#include <SDL3/SDL.h>
+#define SDLK_a SDLK_A
+#define SDLK_z SDLK_Z
+#define SDLK_BACKQUOTE SDLK_GRAVE
+#define SDLK_QUOTE SDLK_APOSTROPHE
+#define KMOD_GUI SDL_KMOD_GUI
+#define SDL_KEYDOWN SDL_EVENT_KEY_DOWN
+#define SDL_KEYUP SDL_EVENT_KEY_UP
+#define SDL_MOUSEBUTTONDOWN SDL_EVENT_MOUSE_BUTTON_DOWN
+#define SDL_MOUSEBUTTONUP SDL_EVENT_MOUSE_BUTTON_UP
+#define XBR_KEYSYM(ev) ((ev)->key.key)
+#define XBR_KEYMOD(ev) ((ev)->key.mod)
+#else
 #include <SDL.h>
+#define XBR_KEYSYM(ev) ((ev)->key.keysym.sym)
+#define XBR_KEYMOD(ev) ((ev)->key.keysym.mod)
+#endif
 
 #ifdef __cplusplus
 extern "C" {

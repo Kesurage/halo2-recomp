@@ -409,6 +409,38 @@ static int pad_read(DWORD dwPort, XBOX_INPUT_STATE *pState, DWORD *xi_result)
     return (int)result;
 }
 
+#ifdef H2_LINUX_GAME
+/* The Linux game (linux-game/linux_menu.c): Back reaches the game a quarter second late, so Back held with Start
+ * (the settings menu; the Steam Deck's View + Menu) never reaches it as a Back press: in the game's menus Back
+ * goes back a screen (the main menu asked "Sign out?", WSL test 2026-12-14). Held longer, it is the game's again;
+ * a tap shorter than that is passed on when let go, for the game's next 3 reads of the pad and at least 120 ms (at
+ * a low frame rate the game reads it less often than that). */
+#define BACK_CHORD_MS 250
+static ULONGLONG s_back_since[XBOX_MAX_CONTROLLERS], s_back_tap_until[XBOX_MAX_CONTROLLERS];
+static int s_back_chord[XBOX_MAX_CONTROLLERS], s_back_tap_reads[XBOX_MAX_CONTROLLERS];
+
+static void back_chord(DWORD port, XBOX_INPUT_STATE *s)
+{
+    ULONGLONG now = GetTickCount64();
+    WORD *b = &s->Gamepad.wButtons;
+    if (*b & XBOX_GAMEPAD_BACK) {
+        if (!s_back_since[port]) s_back_since[port] = now;
+        if (*b & XBOX_GAMEPAD_START) s_back_chord[port] = 1;
+        *b &= (WORD)~XBOX_GAMEPAD_START;    /* as below: Start with Back held is the menu's, never the game's */
+        if (s_back_chord[port] || now - s_back_since[port] < BACK_CHORD_MS) *b &= (WORD)~XBOX_GAMEPAD_BACK;
+    } else {
+        if (s_back_since[port] && !s_back_chord[port] && now - s_back_since[port] < BACK_CHORD_MS)
+        { s_back_tap_until[port] = now + 120; s_back_tap_reads[port] = 3; }
+        s_back_since[port] = 0;
+        s_back_chord[port] = 0;
+        if (now < s_back_tap_until[port] || s_back_tap_reads[port] > 0) {
+            *b |= XBOX_GAMEPAD_BACK;
+            if (s_back_tap_reads[port] > 0) s_back_tap_reads[port]--;
+        }
+    }
+}
+#endif
+
 DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
 {
     DWORD result = ERROR_DEVICE_NOT_CONNECTED;
@@ -447,6 +479,9 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
     }
 
     g_controller_connected[dwPort] = TRUE;
+#ifdef H2_LINUX_GAME
+    back_chord(dwPort, pState);
+#endif
 
     /* Prompts follow whichever pad is in use: with pads on several ports (an idle PlayStation pad on port 1's
      * place, the Xbox pad played on port 2) the game takes any of them. */

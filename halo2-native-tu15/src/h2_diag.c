@@ -740,6 +740,14 @@ static int game_path(uint32_t va, char *out, size_t cap)
     return 0;
 }
 
+/* 1 while a map other than the main menu is loaded (a match, a mission, their loading screen); 0 in the menus
+ * and before the first map. The Vulkan renderer's automatic resolution step keeps a size for each. */
+int h2_game_in_map(void)
+{
+    char cur[128];
+    return game_path(GAME_SCENARIO, cur, sizeof cur) && !strstr(cur, "mainmenu");
+}
+
 static void game_maps(void)
 {
     static char last_map[128], last_lobby[128];

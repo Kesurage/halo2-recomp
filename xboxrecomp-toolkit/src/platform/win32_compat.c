@@ -1054,7 +1054,11 @@ static void *thread_trampoline(void *arg)
         for (i = 0; i < (int)(8 * sizeof s_process_mask) && i < CPU_SETSIZE; i++)
             if (s_process_mask & ((DWORD_PTR)1 << i))
                 CPU_SET(i, &set);
+#if defined(__ANDROID__)
+        sched_setaffinity(0, sizeof set, &set);      /* bionic has no pthread_*affinity_np: this thread */
+#else
         pthread_setaffinity_np(pthread_self(), sizeof set, &set);
+#endif
     }
 #endif
 
@@ -1171,7 +1175,9 @@ BOOL TerminateThread(HANDLE h, DWORD exitCode)
 {
     w32_object *o = obj_from_handle(h);
     if (!o || o->kind != K_THREAD) return FALSE;
+#if !defined(__ANDROID__)                           /* bionic has no pthread_cancel: the thread is only marked ended */
     pthread_cancel(o->thread);
+#endif
     pthread_mutex_lock(&o->lock);
     o->exit_code = exitCode;
     o->exited    = 1;
@@ -1207,6 +1213,10 @@ DWORD_PTR SetThreadAffinityMask(HANDLE h, DWORD_PTR mask)
         DWORD_PTR prev = 0;
         cpu_set_t set;
         int i;
+#if defined(__ANDROID__)
+#define pthread_getaffinity_np(t, n, s) sched_getaffinity(pthread_gettid_np(t), (n), (s))
+#define pthread_setaffinity_np(t, n, s) sched_setaffinity(pthread_gettid_np(t), (n), (s))
+#endif
         if (pthread_getaffinity_np(th, sizeof set, &set) == 0)
             for (i = 0; i < (int)(8 * sizeof prev) && i < CPU_SETSIZE; i++)
                 if (CPU_ISSET(i, &set))
@@ -1759,6 +1769,9 @@ VOID SecureZeroMemory(PVOID ptr, SIZE_T cnt)
 {
 #if defined(__APPLE__)
     memset_s(ptr, cnt, 0, cnt);
+#elif defined(__ANDROID__)
+    volatile unsigned char *p = (volatile unsigned char *)ptr;
+    while (cnt--) *p++ = 0;
 #else
     explicit_bzero(ptr, cnt);
 #endif
@@ -2157,6 +2170,34 @@ LPVOID MapViewOfFileEx(HANDLE mapping, DWORD access, DWORD offHigh, DWORD offLow
     }
     view_register(p, len);
     return p;
+}
+
+/* POSIX only, for the memory layout: map a view (or zeroed private memory, mapping NULL) over a range the
+ * caller already holds as its own reservation, in one mmap(MAP_FIXED). Freeing the slice first and mapping
+ * with MAP_FIXED_NOREPLACE left a gap another thread's mmap could take (the Moto G Stylus's driver threads
+ * did, about one start in two: "Mirror N: FAILED", then a fault in that mirror). MAP_FIXED replaces only
+ * what is there, and the caller guarantees that is its own reservation. */
+LPVOID xbox_MapOverReserved(HANDLE mapping, SIZE_T count, LPVOID baseAddr)
+{
+#if defined(__APPLE__)
+    if (mapping) return MapViewOfFileEx(mapping, FILE_MAP_ALL_ACCESS, 0, 0, count, baseAddr);
+    return VirtualAlloc(baseAddr, count, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+#else
+    void *p;
+    if (mapping) {
+        w32_object *o = obj_from_handle(mapping);
+        if (!o || o->kind != K_FILEMAP) { SetLastError(ERROR_INVALID_HANDLE); return NULL; }
+        p = mmap(baseAddr, count, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, o->fd, 0);
+    } else {
+        p = mmap(baseAddr, count, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    }
+    if (p == MAP_FAILED || p != baseAddr) {
+        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+        return NULL;
+    }
+    view_register(p, count);
+    return p;
+#endif
 }
 
 LPVOID MapViewOfFile(HANDLE mapping, DWORD access, DWORD offHigh, DWORD offLow, SIZE_T count)

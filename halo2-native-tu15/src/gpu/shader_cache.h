@@ -12,6 +12,8 @@ void gpu_pscache_store(const char *source, size_t length, const char *name, cons
                        const char *target, unsigned flags, const void *bytes, size_t size);
 /* The cache folder (NULL when off), and whether an entry exists without reading it. */
 const wchar_t *gpu_pscache_directory(void);
+/* Writes a shipped pack's entries the folder lacks (shader_cache.c). */
+int gpu_pscache_import_pack(const wchar_t *pack_path);
 int gpu_pscache_has(const char *source, size_t length, const char *name, const char *entry,
                     const char *target, unsigned flags);
 

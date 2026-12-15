@@ -4410,7 +4410,16 @@ static int xvs_pack(Nv2aXVsBatch *vb, uint32_t n, uint32_t mask, uint32_t *count
                         return 0;
                     src = mem + at;
                 }
-                memcpy(dst, src, fbs[j]);
+                /* fixed sizes inline: a call per vertex attribute (4-8 bytes) was 300,000 a second on the X55 */
+                switch (fbs[j]) {
+                case 2:  memcpy(dst, src, 2); break;
+                case 4:  memcpy(dst, src, 4); break;
+                case 6:  memcpy(dst, src, 6); break;
+                case 8:  memcpy(dst, src, 8); break;
+                case 12: memcpy(dst, src, 12); break;
+                case 16: memcpy(dst, src, 16); break;
+                default: memcpy(dst, src, fbs[j]); break;
+                }
             }
         }
         vb->streams[0].data = s_xvc_buf;

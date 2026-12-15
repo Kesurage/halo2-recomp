@@ -1,0 +1,395 @@
+/*
+ * app_linux.c - the Linux desktop game's entry (Steam Deck first): SDL3 opens the window, the Vulkan renderer
+ * (src/gpu/vk, the Android port's direct renderer) presents to it, and the game runs on its own thread
+ * (linux-server/server_main.c built with H2_APP: the game itself, not the server). Pads, sound and keys are SDL3
+ * (overrides/xinput_device.c + sdl3_pad.inc, toolkit apu_sdl3.c and keyboard_sdl.c).
+ *
+ * The install folder (everything lives there: game files, saves, settings, logs; never ~/.local or ~/.config) is
+ * $H2_DIR when set (the AppImage's AppRun sets it to the folder the AppImage is in), else this program's folder.
+ *   <install>/game_files/   default.xbe, maps/...   (disc_setup.c imports them from a disc image)
+ *   <install>/data/         saves, logs, identity
+ *   <install>/settings.txt  resolution, frame rate, FOV, ... (android/app_menu.c, shared with the Android app)
+ *   <install>/env.txt       test settings, one NAME=value a line
+ *
+ * Window: full screen by default (always under gamescope: Steam Deck game mode, or Steam Big Picture);
+ * H2_WINDOWED=1 starts in a window; F11 or Alt+Enter toggles.
+ */
+#define _GNU_SOURCE
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <vulkan/vulkan.h>
+#include <SDL3/SDL.h>
+#include <SDL3/SDL_vulkan.h>
+
+/* Hooks the generated code may call before this tree's sources define them: 0 is "as the original code". */
+__attribute__((weak)) int h2_coop_fx_linger(uint32_t handle) { (void)handle; return 0; }
+__attribute__((weak)) int h2_widget_guard(uint32_t object, uint32_t next, uint32_t walked)
+{
+    (void)object; (void)next; (void)walked;
+    return 0;
+}
+
+int h2_game_main(int argc, char **argv);
+extern float g_h2_wide_fov;                     /* the 3D camera's widening (gen patch 7) */
+void halo2_gpu_set_ui_squeeze(float squeeze);   /* the 2D layer back into the middle 4:3 */
+void gpu_scale_set_widescreen(float picture_aspect);
+void vkr_output_set_vzoom(float z);
+void vkr_output_set_window(void *native_window);
+void vkr_want_window(void);
+extern int g_app_cutscene_fill;                 /* android/app_menu.c */
+void app_menu_frame(void);
+void app_menu_boot(void);
+void app_menu_request(void);
+void xbox_InputSdlEvent(const SDL_Event *ev);   /* toolkit input/keyboard_sdl.c */
+int linux_menu_event(const SDL_Event *e);       /* linux_menu.c: 1 when the settings menu took it */
+
+static SDL_Window *s_window;
+static float s_wide_full = 1.0f, s_squeeze_full = 1.0f, s_cut_amount;
+
+/* ---- the Vulkan presenter's window hooks (src/gpu/vk/vk_core.c, vk_output.c) ---- */
+const char *const *vkr_desktop_instance_exts(uint32_t *n)
+{
+    Uint32 c = 0;
+    const char *const *x = SDL_Vulkan_GetInstanceExtensions(&c);
+    *n = x ? (uint32_t)c : 0;
+    return x;
+}
+
+int vkr_desktop_create_surface(void *instance, void *win, void *surface_out)
+{
+    if (!win) return 0;
+    if (!SDL_Vulkan_CreateSurface((SDL_Window *)win, (VkInstance)instance, NULL, (VkSurfaceKHR *)surface_out)) {
+        fprintf(stderr, "[APP] SDL_Vulkan_CreateSurface: %s\n", SDL_GetError());
+        return 0;
+    }
+    return 1;
+}
+
+void vkr_desktop_window_size(void *win, int *w, int *h)
+{
+    *w = *h = 0;
+    if (win) SDL_GetWindowSizeInPixels((SDL_Window *)win, w, h);
+}
+
+/* Cutscenes fill the screen (as android/app_android.c and the PC's settings.c halo2_cutscene_view). */
+void halo2_cutscene_view(float amount)
+{
+    float g;
+    app_menu_frame();                   /* every frame on the render thread: a resolution chosen in settings */
+    if (!g_app_cutscene_fill || !(amount > 0.01f))
+        amount = 0.0f;
+    if (amount > 1.0f)
+        amount = 1.0f;
+    if (amount == s_cut_amount)
+        return;
+    s_cut_amount = amount;
+    if (s_wide_full <= 1.0f)
+        return;
+    g = 1.0f + (s_wide_full - 1.0f) * (1.0f - amount);
+    g_h2_wide_fov = g;
+    halo2_gpu_set_ui_squeeze(amount > 0.0f ? 1.0f : s_squeeze_full);
+    vkr_output_set_vzoom(s_wide_full / g);
+}
+
+/* The picture's shape: the display's (16:10 on the Steam Deck), 4:3 to 21:9. RECOMP_MAX_ASPECT caps it,
+ * RECOMP_VIDEO_WIDESCREEN=0 keeps 4:3. */
+static void widescreen_boot(int w, int h)
+{
+    float aspect = w > 0 && h > 0 ? (float)(w > h ? w : h) / (float)(w > h ? h : w) : 4.0f / 3.0f;
+    if (aspect < 4.0f / 3.0f) aspect = 4.0f / 3.0f;
+    {
+        const char *m = getenv("RECOMP_MAX_ASPECT");
+        float cap = m && atof(m) > 1.3 ? (float)atof(m) : 64.0f / 27.0f;
+        if (aspect > cap) aspect = cap;
+    }
+    if (getenv("RECOMP_VIDEO_WIDESCREEN") && getenv("RECOMP_VIDEO_WIDESCREEN")[0] == '0') aspect = 4.0f / 3.0f;
+    if (aspect > 1.34f) {
+        g_h2_wide_fov = aspect * 0.75f;
+        halo2_gpu_set_ui_squeeze(4.0f / 3.0f / aspect);
+    }
+    gpu_scale_set_widescreen(aspect);
+    s_wide_full = g_h2_wide_fov;
+    s_squeeze_full = aspect > 1.34f ? 4.0f / 3.0f / aspect : 1.0f;
+    setenv("RECOMP_GPU_PHYSICAL_TEXTURE_READS", "1", 0);   /* the texture shortcuts (main.c sets it on Windows) */
+    fprintf(stderr, "[APP] display %dx%d: picture %.3f, rendered at %sx\n", w, h, aspect,
+            getenv("RECOMP_GPU_SCALE") ? getenv("RECOMP_GPU_SCALE") : "1");
+}
+
+static void give_window(void)
+{
+    vkr_output_set_window(s_window);
+}
+
+static int under_gamescope(void)
+{
+    const char *d = getenv("XDG_CURRENT_DESKTOP");
+    return getenv("GAMESCOPE_WAYLAND_DISPLAY") != NULL || (d && strstr(d, "gamescope") != NULL) ||
+           (getenv("SteamDeck") && getenv("SteamDeck")[0] == '1');
+}
+
+static void toggle_fullscreen(void)
+{
+    int fs = (SDL_GetWindowFlags(s_window) & SDL_WINDOW_FULLSCREEN) != 0;
+    if (under_gamescope()) return;      /* gamescope owns the screen */
+    SDL_SetWindowFullscreen(s_window, !fs);
+    if (fs) SDL_ShowCursor(); else SDL_HideCursor();
+    fprintf(stderr, "[APP] %s\n", fs ? "windowed" : "full screen");
+}
+
+/* the settings menu's "Full screen" row (linux_menu.c): -1 asks; returns the state, -1 under gamescope (no row) */
+int app_linux_fullscreen(int set)
+{
+    int fs;
+    if (under_gamescope() || !s_window) return -1;
+    fs = (SDL_GetWindowFlags(s_window) & SDL_WINDOW_FULLSCREEN) != 0;
+    if (set >= 0 && set != fs) { toggle_fullscreen(); fs = set; }
+    return fs;
+}
+
+static void quit_now(void)
+{
+    /* _exit, not exit: exit()'s teardown ran while the game, renderer and driver threads were still going (a crash
+     * at every quit on Android, 2026-12-12). What the teardown did that matters is done here. */
+    extern void vkr_pcache_save_now(void);
+    extern void nvlink_close(void);
+    extern void xbox_PathQuitCleanup(void);
+    fprintf(stderr, "[APP] quit\n");
+    vkr_pcache_save_now();
+    nvlink_close();
+    xbox_PathQuitCleanup();
+    fflush(NULL);
+    _exit(0);
+}
+
+static void *game_thread(void *arg)
+{
+    static char *argv[] = { "halo2", "-cli", NULL };
+    int rc;
+    (void)arg;
+    rc = h2_game_main(2, argv);
+    fprintf(stderr, "[APP] the game ended (%d)\n", rc);
+    fflush(NULL);
+    _exit(rc);
+    return NULL;
+}
+
+/* the install folder: $H2_DIR, else this program's folder */
+static int install_dir(char *out, size_t n)
+{
+    const char *d = getenv("H2_DIR");
+    char *sl;
+    ssize_t r;
+    if (d && *d) {
+        snprintf(out, n, "%s", d);
+        return 1;
+    }
+    r = readlink("/proc/self/exe", out, n - 1);
+    if (r <= 0) return 0;
+    out[r] = 0;
+    if ((sl = strrchr(out, '/')) != NULL) *sl = 0;
+    setenv("H2_DIR", out, 1);       /* GetModuleFileNameA (win_shim.c) and app_menu.c follow it */
+    return 1;
+}
+
+static void read_env_txt(const char *dir)
+{
+    char path[4200], line[512];
+    FILE *f;
+    snprintf(path, sizeof path, "%s/env.txt", dir);
+    if ((f = fopen(path, "r")) == NULL) return;
+    while (fgets(line, sizeof line, f)) {
+        char *eq = strchr(line, '='), *end = line + strcspn(line, "\r\n");
+        *end = 0;
+        if (!eq || line[0] == '#') continue;
+        *eq = 0;
+        setenv(line, eq + 1, 1);
+        fprintf(stderr, "[APP] env.txt: %s=%s\n", line, eq + 1);
+    }
+    fclose(f);
+}
+
+/* Test only (H2_VPAD=<file>): a virtual Xbox pad driven by lines read from that file (a FIFO): a, b, x, y, start,
+ * back, up, down, left, right, lb, rb (a press), backstart (Back held, Start pressed). For testing the controller
+ * path where there is no pad (WSL); the game and the settings menu see it as any pad. */
+static SDL_Joystick *s_vpad;
+
+static void vpad_press(const int *buttons, int n)
+{
+    int i;
+    for (i = 0; i < n; i++) { SDL_SetJoystickVirtualButton(s_vpad, buttons[i], true); SDL_Delay(n > 1 ? 120 : 0); }
+    SDL_Delay(180);
+    for (i = n - 1; i >= 0; i--) SDL_SetJoystickVirtualButton(s_vpad, buttons[i], false);
+    SDL_Delay(120);
+}
+
+static void *vpad_thread(void *path)
+{
+    static const struct { const char *name; int b; } names[] = {
+        { "a", SDL_GAMEPAD_BUTTON_SOUTH }, { "b", SDL_GAMEPAD_BUTTON_EAST }, { "x", SDL_GAMEPAD_BUTTON_WEST },
+        { "y", SDL_GAMEPAD_BUTTON_NORTH }, { "start", SDL_GAMEPAD_BUTTON_START }, { "back", SDL_GAMEPAD_BUTTON_BACK },
+        { "up", SDL_GAMEPAD_BUTTON_DPAD_UP }, { "down", SDL_GAMEPAD_BUTTON_DPAD_DOWN },
+        { "left", SDL_GAMEPAD_BUTTON_DPAD_LEFT }, { "right", SDL_GAMEPAD_BUTTON_DPAD_RIGHT },
+        { "lb", SDL_GAMEPAD_BUTTON_LEFT_SHOULDER }, { "rb", SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER },
+    };
+    char line[64];
+    for (;;) {
+        FILE *f = fopen((const char *)path, "r");
+        if (!f) { SDL_Delay(500); continue; }
+        while (fgets(line, sizeof line, f)) {
+            size_t i, n = strcspn(line, "\r\n ");
+            line[n] = 0;
+            if (!strcmp(line, "backstart")) {
+                int bs[2] = { SDL_GAMEPAD_BUTTON_BACK, SDL_GAMEPAD_BUTTON_START };
+                vpad_press(bs, 2);
+            }
+            for (i = 0; i < sizeof names / sizeof names[0]; i++)
+                if (!strcmp(line, names[i].name)) vpad_press(&names[i].b, 1);
+            fprintf(stderr, "[VPAD] %s\n", line);
+        }
+        fclose(f);
+    }
+    return NULL;
+}
+
+static void vpad_start(void)
+{
+    const char *path = getenv("H2_VPAD");
+    SDL_VirtualJoystickDesc d;
+    SDL_JoystickID id;
+    pthread_t t;
+    if (!path || !*path) return;
+    SDL_INIT_INTERFACE(&d);
+    d.type = SDL_JOYSTICK_TYPE_GAMEPAD;
+    d.vendor_id = 0x045E;       /* an Xbox 360 pad, as Steam Input's virtual pad */
+    d.product_id = 0x028E;
+    d.naxes = SDL_GAMEPAD_AXIS_COUNT;
+    d.nbuttons = SDL_GAMEPAD_BUTTON_COUNT;
+    d.name = "Halo 2 test pad";
+    id = SDL_AttachVirtualJoystick(&d);
+    s_vpad = id ? SDL_OpenJoystick(id) : NULL;
+    if (!s_vpad) { fprintf(stderr, "[VPAD] %s\n", SDL_GetError()); return; }
+    fprintf(stderr, "[VPAD] virtual pad on, commands from %s\n", path);
+    pthread_create(&t, NULL, vpad_thread, (void *)path);
+}
+
+int main(int argc, char **argv)
+{
+    char dir[4096];
+    pthread_t t;
+    pthread_attr_t attr;
+    SDL_Event e;
+    SDL_WindowFlags flags = SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
+    int fullscreen, dw = 0, dh = 0;
+    (void)argc; (void)argv;
+
+    setvbuf(stdout, NULL, _IONBF, 0);
+    setvbuf(stderr, NULL, _IONBF, 0);
+    if (!install_dir(dir, sizeof dir)) {
+        fprintf(stderr, "halo2: cannot find the install folder\n");
+        return 1;
+    }
+    fprintf(stderr, "[APP] install folder %s\n", dir);
+    /* the AppImage's helpers, no window: -dialog (tray_linux.c's GTK dialogs) and -setup (disc_setup.c: the game
+     * files from the disc images, progress as [SETUP] lines), both in server_main.c */
+    if (argc >= 2 && (!strcmp(argv[1], "-dialog") || !strcmp(argv[1], "-setup") || !strcmp(argv[1], "--setup")))
+        return h2_game_main(argc, argv);
+    read_env_txt(dir);
+    {   /* this install's own System Link MAC, kept in data/net_mac.txt when there is no console EEPROM (toolkit
+         * nvnet.c xbox_ConsoleMac; RECOMP_XBOX_MAC in env.txt still wins) */
+        char p[4200];
+        snprintf(p, sizeof p, "%s/data", dir);
+        mkdir(p, 0755);
+        snprintf(p, sizeof p, "%s/data/net_mac.txt", dir);
+        setenv("RECOMP_MAC_FILE", p, 0);
+    }
+    /* Hold the whole 4 GB guest window in one reservation (toolkit xbox_memory_layout.c ext_vma_span), as the
+     * Android app does: SDL's Vulkan window loads the GPU drivers before the game maps its memory, and
+     * libvulkan_radeon landed on host base + 0x80000000, the contiguous window (WSL, 2026-12-14). */
+    setenv("RECOMP_EXT_VMA", "1", 0);
+    /* the keyboard as the pad on port 0 (Enter START, Z/X/C/V A/B/X/Y, WASD + IJKL the sticks, 1/3 the triggers):
+     * mouse aim is not ported yet, so without it a desktop with no controller could not leave the title screen.
+     * A real pad on port 0 keeps working (merged on top); RECOMP_KEYBOARD=0 in env.txt turns it off. */
+    setenv("RECOMP_KEYBOARD", "1", 0);
+
+    SDL_SetAppMetadata("Halo 2 Recomp", NULL, "io.github.dalves408.halo2recomp");
+    SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
+    SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");      /* Ctrl+C in a terminal ends the game */
+    SDL_SetHint(SDL_HINT_VIDEO_ALLOW_SCREENSAVER, "0");
+    if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD | SDL_INIT_AUDIO | SDL_INIT_EVENTS)) {
+        fprintf(stderr, "[APP] SDL_Init: %s\n", SDL_GetError());
+        return 1;
+    }
+    vpad_start();
+    {
+        extern void shader_share_start(void);
+        shader_share_start();       /* asks once, then sends new shaders only after a yes (shader_share.c) */
+    }
+    fprintf(stderr, "[APP] SDL %d.%d.%d, video %s%s\n", SDL_VERSIONNUM_MAJOR(SDL_GetVersion()),
+            SDL_VERSIONNUM_MINOR(SDL_GetVersion()), SDL_VERSIONNUM_MICRO(SDL_GetVersion()),
+            SDL_GetCurrentVideoDriver() ? SDL_GetCurrentVideoDriver() : "?",
+            under_gamescope() ? " (gamescope)" : "");
+    {
+        const SDL_DisplayMode *dm = SDL_GetDesktopDisplayMode(SDL_GetPrimaryDisplay());
+        if (dm && dm->w > 0 && dm->h > 0) { dw = dm->w; dh = dm->h; }
+    }
+    fullscreen = under_gamescope() || !(getenv("H2_WINDOWED") && getenv("H2_WINDOWED")[0] == '1');
+    if (fullscreen) flags |= SDL_WINDOW_FULLSCREEN;
+    s_window = SDL_CreateWindow("Halo 2", fullscreen && dw ? dw : 1280, fullscreen && dh ? dh : 800, flags);
+    if (!s_window) {
+        fprintf(stderr, "[APP] SDL_CreateWindow: %s\n", SDL_GetError());
+        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Halo 2", SDL_GetError(), NULL);
+        return 1;
+    }
+    if (fullscreen) SDL_HideCursor();
+    vkr_want_window();
+    app_menu_boot();                    /* settings.txt: the resolution, before widescreen_boot */
+    widescreen_boot(dw ? dw : 1280, dh ? dh : 800);
+    give_window();
+
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 64u << 20);    /* the game's thread: as a desktop main thread, and more */
+    if (pthread_create(&t, &attr, game_thread, NULL) != 0) {
+        fprintf(stderr, "[APP] cannot start the game thread\n");
+        return 1;
+    }
+    for (;;) {
+        if (!SDL_WaitEvent(&e)) continue;
+        if (linux_menu_event(&e)) continue;
+        switch (e.type) {
+        case SDL_EVENT_QUIT:
+            quit_now();
+            break;
+        case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
+        case SDL_EVENT_WINDOW_RESTORED:
+        case SDL_EVENT_WINDOW_SHOWN:
+            give_window();      /* a new swapchain at the window's size */
+            break;
+        case SDL_EVENT_KEY_DOWN:
+            if (!e.key.repeat && (e.key.key == SDLK_F11 || (e.key.key == SDLK_RETURN && (e.key.mod & SDL_KMOD_ALT)))) {
+                toggle_fullscreen();
+                break;
+            }
+            xbox_InputSdlEvent(&e);
+            break;
+        case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
+            /* the settings (the PC's F1 menu): Back held with Start */
+            if (e.gbutton.button == SDL_GAMEPAD_BUTTON_START) {
+                SDL_Gamepad *gp = SDL_GetGamepadFromID(e.gbutton.which);
+                if (gp && SDL_GetGamepadButton(gp, SDL_GAMEPAD_BUTTON_BACK))
+                    app_menu_request();
+            }
+            break;
+        default:
+            if (e.type == SDL_EVENT_KEY_UP || e.type == SDL_EVENT_MOUSE_BUTTON_DOWN || e.type == SDL_EVENT_MOUSE_BUTTON_UP ||
+                e.type == SDL_EVENT_WINDOW_FOCUS_LOST || e.type == SDL_EVENT_WINDOW_HIDDEN ||
+                e.type == SDL_EVENT_WINDOW_MINIMIZED)
+                xbox_InputSdlEvent(&e);
+            break;
+        }
+    }
+}

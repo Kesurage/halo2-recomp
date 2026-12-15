@@ -32,7 +32,9 @@
 #include "h2_layout.h"
 #include "gen/recomp_types.h"
 #include <math.h>
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
 #include <xmmintrin.h>
+#endif
 #ifdef H2_LINUX_SERVER
 #include <sys/statvfs.h>
 #endif
@@ -1240,11 +1242,22 @@ static void tick_stack_clear(void)
 static void sse_mode_reset(void)
 {
     static unsigned said;
+#if defined(__aarch64__)
+    /* ARM64 (the Android experiment): FPCR's FZ (bit 24) and RMode (bits 22-23) are MXCSR's FTZ and RC */
+    unsigned long long fpcr;
+    __asm__ volatile("mrs %0, fpcr" : "=r"(fpcr));
+    if (!(fpcr & 0x01C00000ull)) return;
+    if (said < 8) { said++; coop_log("[COOP] host FPCR was %08llX at a lockstep tick; FZ and rounding set back\n", fpcr); }
+    fpcr &= ~0x01C00000ull;
+    __asm__ volatile("msr fpcr, %0" : : "r"(fpcr));
+    return;
+#else
     unsigned csr = _mm_getcsr();
     if ((csr & ~0x3Fu) == 0x1F80u) return;
     if (said < 8) { said++; coop_log("[COOP] host MXCSR was %08X at a lockstep tick (FTZ %u DAZ %u RC %u); set back to 1F80\n",
                                      csr, (csr >> 15) & 1, (csr >> 6) & 1, (csr >> 13) & 3); }
     _mm_setcsr(0x1F80u);
+#endif
 }
 /* The game has a second, "local" random seed ([0x4F3CD8]+4) seeded from the clock and drawn by effects and the
  * renderer between ticks, so it is different on every PC. Some game-tick code draws from it too: 2026-12-05 auto24 on
