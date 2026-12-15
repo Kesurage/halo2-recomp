@@ -3,7 +3,7 @@
   "tabs": ["DISPLAY", "GRAPHICS", "GAMEPLAY", "NETWORK", "CONTROLS"],
   "settings": [
     {"id": "scale", "c": "SCALE", "tab": "DISPLAY", "label": "Render scale", "ini": "display/resolution_scale",
-     "choices": [["Native", 0], ["1x", 1], ["2x", 2], ["3x", 3], ["4x", 4], ["5x", 5]], "default": 1, "wrap": false,
+     "choices": [["Native", 0], ["1x", 1], ["2x", 2], ["3x", 3], ["4x", 4], ["5x", 5]], "default": 0, "wrap": false,
      "help": "Draws the game sharper. Native matches the window's size; higher needs a faster graphics card."},
     {"id": "fullscreen", "c": "FULLSCREEN", "tab": "DISPLAY", "label": "Fullscreen", "ini": "display/fullscreen",
      "choices": "toggle", "default": 0,

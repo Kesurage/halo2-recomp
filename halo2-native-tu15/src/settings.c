@@ -36,7 +36,8 @@ static void pending_init(void)
     s_pending_inited = 1;
 }
 
-/* resolution_scale: 0 = Native (the output's own resolution), 1..5 = 640x480 times n */
+/* resolution_scale: 0 = Native (the output's own resolution), 1..5 = 640x480 times n. Native is the default (the
+ * user, 2026-12-14: match the display by default, as the Linux game); a settings.ini that has a value keeps it. */
 static int clamp_scale(int v)
 {
     if (v < 0) return 1;
@@ -63,7 +64,7 @@ void halo2_settings_defaults(Halo2Settings *s)
 {
     if (!s)
         return;
-    s->resolution_scale = 1;
+    s->resolution_scale = 0;
     s->fullscreen = 0;
     s->vsync = 1;
     s->anisotropy = 1;
@@ -158,7 +159,7 @@ int halo2_settings_load(Halo2Settings *s)
     halo2_settings_ini_path(path, sizeof path);
     if (!path[0])
         return 0;
-    s->resolution_scale = clamp_scale(cfg_get("resolution_scale", 1, path));
+    s->resolution_scale = clamp_scale(cfg_get("resolution_scale", 0, path));
     s->fullscreen = cfg_get("fullscreen", 0, path) != 0;
     s->vsync = cfg_get("vsync", 1, path) != 0;
     s->anisotropy = clamp_aniso(cfg_get("anisotropy", 1, path));

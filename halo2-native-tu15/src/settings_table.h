@@ -50,7 +50,7 @@ static const char *const su_txt_mouse_invert[] = { "Off", "On" };
 static const int su_val_mouse_invert[] = { 0, 1 };
 const char *const su_tab_name[SU_TAB_COUNT] = { "DISPLAY", "GRAPHICS", "GAMEPLAY", "NETWORK", "CONTROLS" };
 const SuRow su_rows[SU_COUNT] = {
-    { SU_TAB_DISPLAY, "Render scale", "display", "resolution_scale", 6, su_txt_scale, su_val_scale, 1, 0, 0,
+    { SU_TAB_DISPLAY, "Render scale", "display", "resolution_scale", 6, su_txt_scale, su_val_scale, 0, 0, 0,
       "Draws the game sharper. Native matches the window's size; higher needs a faster graphics card." },
     { SU_TAB_DISPLAY, "Fullscreen", "display", "fullscreen", 2, su_txt_fullscreen, su_val_fullscreen, 0, 0, 1,
       "Fills the whole screen instead of a window." },
