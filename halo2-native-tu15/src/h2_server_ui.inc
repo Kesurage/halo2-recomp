@@ -484,6 +484,7 @@ int h2_server_console_client(int argc, char **argv)
     }
 }
 #else
+int h2_server_web_set_password(const char *pw);    /* h2_server_web.inc */
 static DWORD WINAPI cmd_pipe_thread(void *arg)
 {
     char name[64];
@@ -500,7 +501,12 @@ static DWORD WINAPI cmd_pipe_thread(void *arg)
             if (ReadFile(h, in, sizeof in - 1, &got, NULL) || GetLastError() == ERROR_MORE_DATA) {
                 Sb o = {0};
                 in[got] = 0;
-                cmd_run(in, &o);
+                if (!memcmp(in, "\x01webpw\x02", 7)) {
+                    /* the tray's "Open UI (Create Password to Enable)" (frame process, ui_pw_save): set it here,
+                     * where the web page runs; not a console command, so it is never echoed or logged */
+                    sb_s(&o, h2_server_web_set_password(in + 7) == 0 ? "ok" : "bad");
+                    SecureZeroMemory(in, sizeof in);
+                } else cmd_run(in, &o);
                 if (!o.p) sb_s(&o, "");
                 WriteFile(h, o.p, (DWORD)(o.n > 65000 ? 65000 : o.n), &w, NULL);
                 FlushFileBuffers(h);
@@ -649,6 +655,7 @@ static int ui_call(const char *line, char *out, int outn)
     out[got] = 0;
     return 1;
 }
+static void ui_pw_show(void);
 static void ui_web(void)
 {
     char pw[8] = "", url[96];
@@ -659,9 +666,7 @@ static void ui_web(void)
             ui_append("  The web page is off. Set a password in " SRV_INI_TXT " ([web] password=...), then restart the server.\n");
             return;
         }
-        MessageBoxA(s_con && IsWindowVisible(s_con) ? s_con : NULL,
-                    "The web page is off. Set a password in " SRV_INI_TXT ":\n\n[web]\nenabled=1\nport=8080\npassword=...\n\nthen restart the server.",
-                    "Halo 2 server", MB_ICONINFORMATION);
+        ui_pw_show();                   /* "Open UI (Create Password to Enable)", as the Linux tray */
         return;
     }
     {   /* with a one-time sign-in code: this PC's browser is signed in without the password */
@@ -1180,6 +1185,28 @@ static int ui_name_save(void)
     if (err) { snprintf(s_nm_err, sizeof s_nm_err, "Not saved: %s.", err); InvalidateRect(s_nm, NULL, FALSE); return 0; }
     return 1;
 }
+/* an edit box placed by its window's WM_PAINT: on the first paint it moves from its 10x10 start (the name window's
+ * first start showed only the last letter, selected, 2026-12-14): when it actually moves, scroll its text back to
+ * the start and repaint it */
+static void ui_place_edit(HWND e, int x, int y, int w, int h)
+{
+    RECT cur;
+    POINT p;
+    GetWindowRect(e, &cur);
+    p.x = cur.left; p.y = cur.top;
+    ScreenToClient(GetParent(e), &p);
+    if (p.x == x && p.y == y && cur.right - cur.left == w && cur.bottom - cur.top == h) return;
+    MoveWindow(e, x, y, w, h, TRUE);
+    {   /* its text was set (and selected) while it was 10 pixels wide: that scrolled it to its last letter, and a
+         * wider box keeps the scroll. Back to the start, then the same selection (it fits now, so no scroll). */
+        DWORD s0 = 0, s1 = 0;
+        SendMessageW(e, EM_GETSEL, (WPARAM)&s0, (LPARAM)&s1);
+        SendMessageW(e, EM_SETSEL, 0, 0);
+        SendMessageW(e, EM_SCROLLCARET, 0, 0);
+        SendMessageW(e, EM_SETSEL, s0, s1);
+    }
+    RedrawWindow(e, NULL, NULL, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_UPDATENOW);
+}
 static void ui_name_paint(HWND h, HDC dc)
 {
     const UiFonts *f = &s_nm_f;
@@ -1208,8 +1235,8 @@ static void ui_name_paint(HWND h, HDC dc)
     SetRect(&s_nm_ok, r.right - pad - ui_px(f, 150), r.bottom - ui_px(f, 62), r.right - pad, r.bottom - ui_px(f, 22));
     ui_button(dc, f, &s_nm_ok, "OK", 1, s_nm_hover);
     /* the edit box sits inside the chamfered box */
-    MoveWindow(s_nm_edit, box.left + ui_px(f, 14), box.top + ui_px(f, 10), box.right - box.left - ui_px(f, 28),
-               box.bottom - box.top - ui_px(f, 18), FALSE);
+    ui_place_edit(s_nm_edit, box.left + ui_px(f, 14), box.top + ui_px(f, 10), box.right - box.left - ui_px(f, 28),
+                  box.bottom - box.top - ui_px(f, 18));
 }
 static WNDPROC s_nm_edit_old;
 static LRESULT CALLBACK ui_name_edit_proc(HWND h, UINT m, WPARAM w, LPARAM l)
@@ -1318,6 +1345,186 @@ static void ui_name_show(int first)
     }
 }
 
+/* ---- Open UI (Create Password to Enable): the web page's password (user, 2026-12-14: as the Linux tray) ----
+ * Two password boxes; OK saves it in server.ini through the game process (h2_server_web_set_password), which turns
+ * the web page on at once, then the page opens in the browser, signed in. */
+static HWND s_pw, s_pw_e1, s_pw_e2;
+static UiFonts s_pw_f;
+static RECT s_pw_ok, s_pw_b1, s_pw_b2;
+static int s_pw_hover;
+static char s_pw_err[96];
+static HBRUSH s_pw_edit_bg;
+static WNDPROC s_pw_edit_old;
+static int ui_pw_save(void)
+{
+    WCHAR w1[130], w2[130];
+    char msg[160], r[16] = "";
+    int i, n;
+    s_pw_err[0] = 0;
+    GetWindowTextW(s_pw_e1, w1, 130);
+    GetWindowTextW(s_pw_e2, w2, 130);
+    n = (int)wcslen(w1);
+    if (!n) snprintf(s_pw_err, sizeof s_pw_err, "Type a password.");
+    else if (wcscmp(w1, w2)) snprintf(s_pw_err, sizeof s_pw_err, "The two passwords are not the same. Try again.");
+    else if (n > 120) snprintf(s_pw_err, sizeof s_pw_err, "Too long: up to 120 characters.");
+    else {
+        for (i = 0; i < n && w1[i] >= 32 && w1[i] < 127; i++) ;
+        if (i < n) snprintf(s_pw_err, sizeof s_pw_err, "Use letters, numbers and symbols on the keyboard only.");
+        else {
+            memcpy(msg, "\x01webpw\x02", 7);
+            for (i = 0; i < n; i++) msg[7 + i] = (char)w1[i];
+            msg[7 + n] = 0;
+            if (!ui_call(msg, r, sizeof r)) snprintf(s_pw_err, sizeof s_pw_err, "The server is not answering. Try again in a moment.");
+            else if (strcmp(r, "ok")) snprintf(s_pw_err, sizeof s_pw_err, "That password cannot be used. Try another one.");
+            SecureZeroMemory(msg, sizeof msg);
+        }
+    }
+    SecureZeroMemory(w1, sizeof w1);
+    SecureZeroMemory(w2, sizeof w2);
+    if (!s_pw_err[0] && !strcmp(r, "ok")) return 1;
+    InvalidateRect(s_pw, NULL, FALSE);
+    return 0;
+}
+static void ui_pw_done(void)
+{
+    DestroyWindow(s_pw);
+    Sleep(500);                         /* the page's listener starts */
+    ui_web();
+}
+static void ui_pw_paint(HWND h, HDC dc)
+{
+    const UiFonts *f = &s_pw_f;
+    RECT r, band, t;
+    int pad = ui_px(f, 26), y;
+    GetClientRect(h, &r);
+    ui_background(dc, &r);
+    SetBkMode(dc, TRANSPARENT);
+    SetRect(&band, r.left + ui_px(f, 10), r.top + ui_px(f, 12), r.right - ui_px(f, 10), r.top + ui_px(f, 70));
+    ui_header(dc, f, &band, "WEB PAGE PASSWORD", NULL, 0, 0, 0, 0, NULL);
+    y = band.bottom + ui_px(f, 16);
+    SetRect(&t, r.left + pad, y, r.right - pad, y + ui_px(f, 48));
+    ui_text(dc, f->body, RGB(242, 246, 251), &t,
+            "Create a password for the server's web page. You use it to sign in from a browser on this PC or another one on your network.",
+            DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
+    y = t.bottom + ui_px(f, 12);
+    SetRect(&s_pw_b1, r.left + pad, y, r.right - pad, y + ui_px(f, 44));
+    ui_chamfer(dc, &s_pw_b1, ui_px(f, 6), RGB(6, 24, 54), RGB(38, 92, 156));
+    y = s_pw_b1.bottom + ui_px(f, 8);
+    SetRect(&t, r.left + pad, y, r.right - pad, y + ui_px(f, 20));
+    ui_text(dc, f->fine, RGB(120, 150, 186), &t, "Password again:", DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
+    y = t.bottom + ui_px(f, 4);
+    SetRect(&s_pw_b2, r.left + pad, y, r.right - pad, y + ui_px(f, 44));
+    ui_chamfer(dc, &s_pw_b2, ui_px(f, 6), RGB(6, 24, 54), RGB(38, 92, 156));
+    y = s_pw_b2.bottom + ui_px(f, 10);
+    SetRect(&t, r.left + pad, y, r.right - pad, y + ui_px(f, 22));
+    if (s_pw_err[0]) ui_text(dc, f->fine, RGB(255, 120, 110), &t, s_pw_err, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
+    else ui_text(dc, f->fine, RGB(120, 150, 186), &t, "Saved in server\\server.ini. The web page turns on right away.",
+                 DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
+    SetRect(&s_pw_ok, r.right - pad - ui_px(f, 150), r.bottom - ui_px(f, 62), r.right - pad, r.bottom - ui_px(f, 22));
+    ui_button(dc, f, &s_pw_ok, "OK", 1, s_pw_hover);
+    ui_place_edit(s_pw_e1, s_pw_b1.left + ui_px(f, 14), s_pw_b1.top + ui_px(f, 10), s_pw_b1.right - s_pw_b1.left - ui_px(f, 28),
+                  s_pw_b1.bottom - s_pw_b1.top - ui_px(f, 18));
+    ui_place_edit(s_pw_e2, s_pw_b2.left + ui_px(f, 14), s_pw_b2.top + ui_px(f, 10), s_pw_b2.right - s_pw_b2.left - ui_px(f, 28),
+                  s_pw_b2.bottom - s_pw_b2.top - ui_px(f, 18));
+}
+static LRESULT CALLBACK ui_pw_edit_proc(HWND h, UINT m, WPARAM w, LPARAM l)
+{
+    if (m == WM_KEYDOWN && w == VK_RETURN) {
+        if (h == s_pw_e1) SetFocus(s_pw_e2);
+        else if (ui_pw_save()) ui_pw_done();
+        return 0;
+    }
+    if (m == WM_KEYDOWN && w == VK_TAB) { SetFocus(h == s_pw_e1 ? s_pw_e2 : s_pw_e1); return 0; }
+    if (m == WM_KEYDOWN && w == VK_ESCAPE) { PostMessageW(s_pw, WM_CLOSE, 0, 0); return 0; }
+    if (m == WM_CHAR && (w == '\r' || w == 27 || w == '\t')) return 0;
+    return CallWindowProcW(s_pw_edit_old, h, m, w, l);
+}
+static LRESULT CALLBACK ui_pw_proc(HWND h, UINT m, WPARAM w, LPARAM l)
+{
+    switch (m) {
+    case WM_ERASEBKGND: return 1;
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(h, &ps), mem;
+        RECT r;
+        HBITMAP bm;
+        GetClientRect(h, &r);
+        mem = CreateCompatibleDC(dc);
+        bm = CreateCompatibleBitmap(dc, r.right, r.bottom);
+        SelectObject(mem, bm);
+        ui_pw_paint(h, mem);
+        BitBlt(dc, 0, 0, r.right, r.bottom, mem, 0, 0, SRCCOPY);
+        DeleteDC(mem);
+        DeleteObject(bm);
+        EndPaint(h, &ps);
+        return 0;
+    }
+    case WM_CTLCOLOREDIT:
+        SetTextColor((HDC)w, RGB(242, 246, 251));
+        SetBkColor((HDC)w, RGB(6, 24, 54));
+        return (LRESULT)s_pw_edit_bg;
+    case WM_MOUSEMOVE: {
+        POINT p = { (short)LOWORD(l), (short)HIWORD(l) };
+        int hv = PtInRect(&s_pw_ok, p);
+        if (hv != s_pw_hover) { s_pw_hover = hv; InvalidateRect(h, &s_pw_ok, FALSE); }
+        return 0;
+    }
+    case WM_LBUTTONDOWN: {
+        POINT p = { (short)LOWORD(l), (short)HIWORD(l) };
+        if (PtInRect(&s_pw_ok, p)) { if (ui_pw_save()) ui_pw_done(); }
+        else SetFocus(PtInRect(&s_pw_b2, p) ? s_pw_e2 : s_pw_e1);
+        return 0;
+    }
+    case WM_ACTIVATE: if (LOWORD(w) != WA_INACTIVE) SetFocus(s_pw_e1); return 0;
+    case WM_CLOSE: DestroyWindow(h); return 0;
+    case WM_DESTROY:
+        s_pw = NULL;
+        ui_fonts_free(&s_pw_f);
+        if (s_pw_edit_bg) { DeleteObject(s_pw_edit_bg); s_pw_edit_bg = NULL; }
+        return 0;
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+static void ui_pw_show(void)
+{
+    WNDCLASSW wc;
+    float sc;
+    if (s_pw) { ShowWindow(s_pw, SW_SHOW); SetForegroundWindow(s_pw); return; }
+    s_pw_err[0] = 0; s_pw_hover = 0;
+    sc = ui_qr_scale();
+    ui_fonts_make(&s_pw_f, sc);
+    s_pw_edit_bg = CreateSolidBrush(RGB(6, 24, 54));
+    memset(&wc, 0, sizeof wc);
+    wc.lpfnWndProc = ui_pw_proc;
+    wc.hInstance = GetModuleHandleW(NULL);
+    wc.hIcon = s_ui_icon_big;
+    wc.hCursor = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW);
+    wc.lpszClassName = L"H2ServerWebPw";
+    RegisterClassW(&wc);
+    {
+        RECT r = { 0, 0, (LONG)(520 * sc), (LONG)(400 * sc) };
+        AdjustWindowRect(&r, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, FALSE);
+        s_pw = CreateWindowExW(0, wc.lpszClassName, L"Halo 2 server - web page password",
+                               WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN,
+                               CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, NULL, NULL, wc.hInstance, NULL);
+    }
+    if (!s_pw) { ui_fonts_free(&s_pw_f); return; }
+    if (s_ui_icon) SendMessageW(s_pw, WM_SETICON, ICON_SMALL, (LPARAM)s_ui_icon);
+    s_pw_e1 = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | ES_PASSWORD, 0, 0, 10, 10, s_pw,
+                              NULL, wc.hInstance, NULL);
+    s_pw_e2 = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | ES_PASSWORD, 0, 0, 10, 10, s_pw,
+                              NULL, wc.hInstance, NULL);
+    SendMessageW(s_pw_e1, WM_SETFONT, (WPARAM)s_pw_f.head, TRUE);
+    SendMessageW(s_pw_e2, WM_SETFONT, (WPARAM)s_pw_f.head, TRUE);
+    SendMessageW(s_pw_e1, EM_SETLIMITTEXT, 120, 0);
+    SendMessageW(s_pw_e2, EM_SETLIMITTEXT, 120, 0);
+    s_pw_edit_old = (WNDPROC)SetWindowLongPtrW(s_pw_e1, GWLP_WNDPROC, (LONG_PTR)ui_pw_edit_proc);
+    SetWindowLongPtrW(s_pw_e2, GWLP_WNDPROC, (LONG_PTR)ui_pw_edit_proc);
+    ShowWindow(s_pw, SW_SHOW);
+    SetForegroundWindow(s_pw);
+    SetFocus(s_pw_e1);
+}
+
 static void ui_menu(int x, int y)
 {
     HMENU m = CreatePopupMenu();
@@ -1325,7 +1532,16 @@ static void ui_menu(int x, int y)
     int web;
     GetPrivateProfileStringA("web", "password", "", pw, sizeof pw, s_ini);
     web = GetPrivateProfileIntA("web", "enabled", 1, s_ini) && pw[0];
-    AppendMenuW(m, MF_STRING, UI_ID_OPEN, web ? L"Open UI" : L"Open UI (off: no password in server\\server.ini)");
+    {   /* the server's state first, greyed, as the Linux tray's menu (and this icon's tooltip) */
+        char tip[200], line[240];
+        WCHAR *wl;
+        if (!ui_call("tip", tip, sizeof tip) || !tip[0]) snprintf(tip, sizeof tip, "starting");
+        tip[strcspn(tip, "\r\n")] = 0;
+        snprintf(line, sizeof line, "Halo 2 server: %s", tip);
+        if ((wl = ui_wide(line)) != NULL) { AppendMenuW(m, MF_STRING | MF_GRAYED, 0, wl); free(wl); }
+        AppendMenuW(m, MF_SEPARATOR, 0, NULL);
+    }
+    AppendMenuW(m, MF_STRING, UI_ID_OPEN, web ? L"Open UI" : L"Open UI (Create Password to Enable)");
     AppendMenuW(m, MF_STRING, UI_ID_QR, L"QR Code");
     AppendMenuW(m, MF_STRING, UI_ID_CONSOLE, L"Console");
     AppendMenuW(m, MF_STRING, UI_ID_NAME, L"Server Name");
