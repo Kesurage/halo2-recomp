@@ -15,6 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <fcntl.h>
 #include <unistd.h>
 #include <SDL.h>
 #include <SDL_syswm.h>
@@ -178,6 +179,32 @@ int SDL_main(int argc, char **argv)
             }
             fclose(f);
         }
+    }
+    if (!getenv("RECOMP_XBOX_MAC")) {
+        /* each install its own System Link MAC. Without a console EEPROM the toolkit makes it from the host name
+         * (nvnet.c xbox_ConsoleMac), and every Android device is "localhost": two phones looked like one machine,
+         * so a server took the second one's frames for the first one's on another path and dropped them (Moto G
+         * and ECOPAD on Tower, 2026-12-14). Three random bytes once, kept in data/net_mac.txt. */
+        char path[1024], mac[64] = "";
+        unsigned v[6];
+        FILE *f;
+        snprintf(path, sizeof path, "%s/data", ext);
+        mkdir(path, 0700);
+        snprintf(path, sizeof path, "%s/data/net_mac.txt", ext);
+        if ((f = fopen(path, "r")) != NULL) {
+            if (!fgets(mac, sizeof mac, f)) mac[0] = 0;
+            fclose(f);
+            mac[strcspn(mac, "\r\n")] = 0;
+        }
+        if (sscanf(mac, "%x:%x:%x:%x:%x:%x", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5]) != 6) {
+            unsigned char r[3] = { 0, 0, 0 };
+            int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+            if (fd >= 0) { if (read(fd, r, sizeof r) != (ssize_t)sizeof r) r[0] ^= (unsigned char)getpid(); close(fd); }
+            snprintf(mac, sizeof mac, "00:50:F2:%02X:%02X:%02X", r[0], r[1], r[2]);
+            if ((f = fopen(path, "w")) != NULL) { fprintf(f, "%s\n", mac); fclose(f); }
+            fprintf(stderr, "[APP] System Link MAC made for this install (data/net_mac.txt)\n");
+        }
+        setenv("RECOMP_XBOX_MAC", mac, 1);
     }
     /* the APK's starter list of combiner shaders (assets/shader_keys.bin) and pack of compiled vertex shaders
      * (assets/shader_vs_pack.bin): beside the game files, where the renderer reads them at launch
