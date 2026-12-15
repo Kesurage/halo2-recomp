@@ -33,3 +33,9 @@ void halo2_gpu_set_blur_zoomed(int zoomed) { (void)zoomed; }
 /* h2_mouse.c */
 void h2_mouse_live_menu(int live) { (void)live; }
 void sub_0018A300_enter(void) {}
+
+/* h2_buttons.c (button prompts) and h2_draw_distance.c: the server draws no text and keeps the map's own model
+ * distances, so the hooks in the generated code and h2_interp.c have nothing to do here */
+void h2_btn_char(uint32_t ch, uint32_t font) { (void)ch; (void)font; }
+void h2_btn_glyph(uint32_t buf, uint32_t hdr) { (void)buf; (void)hdr; }
+void h2_draw_distance_frame(void) {}
