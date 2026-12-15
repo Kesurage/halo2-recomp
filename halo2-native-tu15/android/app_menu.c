@@ -88,6 +88,30 @@ static void settings_save(void)
 
 static int clampi(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
 
+/* The "Server address" setting: one line in <H2_DIR>/data/server_address.txt (host[:port], several with commas) */
+void nvlink_set_extra_peers(const char *peers);  /* toolkit nvnet_link.c */
+static int server_address_path(char *out, size_t n)
+{
+    const char *d = getenv("H2_DIR");
+    int w;
+    if (!d || !*d) return 0;
+    w = snprintf(out, n, "%s/data/server_address.txt", d);
+    return w > 0 && (size_t)w < n;
+}
+static int server_address_read(char *out, size_t n)
+{
+    char p[1100];
+    FILE *f;
+    size_t k;
+    out[0] = 0;
+    if (!server_address_path(p, sizeof p) || !(f = fopen(p, "r"))) return 0;
+    if (!fgets(out, (int)n, f)) out[0] = 0;
+    fclose(f);
+    k = strlen(out);
+    while (k && (out[k - 1] == '\n' || out[k - 1] == '\r' || out[k - 1] == ' ')) out[--k] = 0;
+    return 1;
+}
+
 /* The scale x100 that matches the display: its shorter side (the game runs landscape) over the game's 480 lines,
  * 1x at least and 3x at most (render_scale.c's top). */
 static int match_display_x100(void)
@@ -174,6 +198,19 @@ void app_menu_boot(void)
         s_set[S_CUT].value = getenv("RECOMP_HALO2_CUTSCENE_FILL")[0] != '0';
     for (i = 0; i < S_COUNT; i++)
         apply(i, 1);
+    {   /* System Link over a VPN (nvnet_link.c): machines heard over one are remembered in data/vpn_peers.txt and
+         * searched from the start; the "Server address" setting (data/server_address.txt) is searched too */
+        const char *d = getenv("H2_DIR");
+        if (d && *d) {
+            char addr[256];
+            snprintf(p, sizeof p, "%s/data/vpn_peers.txt", d);
+            if (!getenv("RECOMP_NET_PEERS_FILE")) setenv("RECOMP_NET_PEERS_FILE", p, 1);
+            if (server_address_read(addr, sizeof addr) && addr[0]) {
+                nvlink_set_extra_peers(addr);
+                fprintf(stderr, "[MENU] server address set (searched besides the Wi-Fi)\n");
+            }
+        }
+    }
     fprintf(stderr, "[MENU] settings: resolution %s (%.2fx), %d fps, hi-res textures %d, field of view %d, centred crosshair %d, "
             "motion blur %d, full-screen cutscenes %d, show fps %d, bot %d, share shaders %d%s\n", s_set[S_RES].value ? "match display" : "1x",
             atof(getenv("RECOMP_GPU_SCALE")), s_set[S_FPS].value ? 60 : 30, s_set[S_HIRES].value,
@@ -316,6 +353,38 @@ JNIEXPORT jint JNICALL Java_org_halo2recomp_game_MainActivity_nativeSettingValue
         if (!strcmp(k, s_set[i].name)) v = s_set[i].value;
     (*env)->ReleaseStringUTFChars(env, name, k);
     return v;
+}
+
+/* The "Server address" row: the saved address ("" = none) */
+JNIEXPORT jstring JNICALL Java_org_halo2recomp_game_MainActivity_nativeServerAddress(JNIEnv *env, jclass c)
+{
+    char a[256];
+    (void)c;
+    server_address_read(a, sizeof a);
+    return (*env)->NewStringUTF(env, a);
+}
+
+/* ... and a new one: saved, and searched from the next frame sent ("" clears it) */
+JNIEXPORT void JNICALL Java_org_halo2recomp_game_MainActivity_nativeServerAddressSet(JNIEnv *env, jclass c, jstring addr)
+{
+    const char *s = (*env)->GetStringUTFChars(env, addr, NULL);
+    char p[1100], v[256];
+    size_t i, k = 0;
+    FILE *f;
+    (void)c;
+    if (!s) return;
+    for (i = 0; s[i] && k < sizeof v - 1; i++)  /* letters, digits and . : - , only (an address or a name) */
+        if ((s[i] >= 'a' && s[i] <= 'z') || (s[i] >= 'A' && s[i] <= 'Z') || (s[i] >= '0' && s[i] <= '9') ||
+            s[i] == '.' || s[i] == ':' || s[i] == '-' || s[i] == ',')
+            v[k++] = s[i];
+    v[k] = 0;
+    (*env)->ReleaseStringUTFChars(env, addr, s);
+    if (server_address_path(p, sizeof p)) {
+        if (!v[0]) remove(p);
+        else if ((f = fopen(p, "w")) != NULL) { fprintf(f, "%s\n", v); fclose(f); }
+    }
+    nvlink_set_extra_peers(v);
+    fprintf(stderr, "[MENU] server address %s\n", v[0] ? "set" : "cleared");
 }
 
 /* frames presented so far (the FPS display, MainActivity) */

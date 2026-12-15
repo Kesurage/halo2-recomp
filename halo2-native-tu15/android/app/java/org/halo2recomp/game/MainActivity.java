@@ -36,6 +36,8 @@ public class MainActivity extends SDLActivity {
     static native int nativeSettingValue(String name);
     static native int nativeFrameCount();
     static native void nativeQuitGame();
+    static native String nativeServerAddress();
+    static native void nativeServerAddressSet(String addr);
     /* app_texpack.c: the hi-res texture pack installer (TexturePackJob) */
     static native String nativeTexPackParts();
     static native String nativeInstallDir();
@@ -268,6 +270,11 @@ public class MainActivity extends SDLActivity {
                 mRows.add(r);
             }
             if (!mShareAsk) {
+                Row srv = new Row();
+                srv.key = "server_address"; srv.label = "Server address"; srv.action = true;
+                srv.help = "Games on this Wi-Fi are found by themselves, and over Tailscale once a PC or server in your "
+                        + "tailnet runs the game. To reach one directly, choose this and type its address (100.x.y.z) or name.";
+                mRows.add(srv);
                 Row pack = new Row();
                 pack.key = "texture_pack"; pack.label = "Hi-res texture pack"; pack.action = true;
                 pack.help = "Downloads the hi-res texture pack from GitHub (the PC's pack, made smaller for this device as it "
@@ -328,7 +335,7 @@ public class MainActivity extends SDLActivity {
                 t.setSingleLine(true);
                 LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
                         ViewGroup.LayoutParams.WRAP_CONTENT);
-                if (r.key.equals("texture_pack")) lp.topMargin = (int) dp(10);
+                if (r.key.equals("server_address")) lp.topMargin = (int) dp(10);
                 t.setLayoutParams(lp);
                 t.setOnTouchListener((v, ev) -> {
                     if (ev.getAction() != MotionEvent.ACTION_UP) return true;
@@ -391,6 +398,11 @@ public class MainActivity extends SDLActivity {
                 String text;
                 if (r.key.equals("texture_pack"))
                     text = r.label + "    " + (mPackAsk ? "Stop the download?  Choose again to stop" : TexturePackJob.status());
+                else if (r.key.equals("server_address")) {
+                    String a = "";
+                    try { a = nativeServerAddress(); } catch (Throwable t) { }
+                    text = r.label + "    " + (a == null || a.isEmpty() ? "Automatic" : a);
+                }
                 else if (r.action) text = r.key.equals("quit") && mQuitAsk ? "Quit game?  Choose again to quit" : r.label;
                 else text = r.label + "    " + (sel ? "◀ " : "") + valueText(r) + (sel ? " ▶" : "");
                 r.view.setText(text);
@@ -428,6 +440,7 @@ public class MainActivity extends SDLActivity {
                 dismiss();
                 return;
             }
+            if (r.key.equals("server_address")) { askServerAddress(); return; }
             if (r.key.equals("texture_pack")) {
                 if (TexturePackJob.state == TexturePackJob.RUNNING) {
                     if (!mPackAsk) { mPackAsk = true; return; }
@@ -442,6 +455,26 @@ public class MainActivity extends SDLActivity {
                 dismiss();
                 nativeQuitGame();
             }
+        }
+
+        /* the address typed on the on-screen keyboard: OK saves it, Automatic clears it */
+        private void askServerAddress() {
+            final android.widget.EditText e = new android.widget.EditText(getContext());
+            String cur = "";
+            try { cur = nativeServerAddress(); } catch (Throwable t) { }
+            e.setText(cur);
+            e.setSingleLine(true);
+            e.setHint("100.86.141.26 or tower");
+            e.setInputType(android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_VARIATION_URI);
+            new android.app.AlertDialog.Builder(getContext())
+                    .setTitle("Server address")
+                    .setMessage("A server's or friend's address over Tailscale (or another VPN), or its name. "
+                            + "Several: separate them with commas.")
+                    .setView(e)
+                    .setPositiveButton("OK", (d, w) -> { nativeServerAddressSet(e.getText().toString().trim()); refresh(); })
+                    .setNeutralButton("Automatic", (d, w) -> { nativeServerAddressSet(""); refresh(); })
+                    .setNegativeButton("Cancel", null)
+                    .show();
         }
 
         private void move(int d) {

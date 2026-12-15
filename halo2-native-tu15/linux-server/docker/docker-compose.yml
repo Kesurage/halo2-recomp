@@ -10,6 +10,7 @@ services:
     volumes:
       - /srv/halo2:/halo2
       - /etc/localtime:/etc/localtime:ro   # log times in the host's time zone
+      - /var/run/tailscale:/var/run/tailscale   # the host's Tailscale (if it runs it): players in the tailnet find the server
     environment:
       H2_SERVER_NAME: "Halo 2 Server"   # the name players see, used on the first start only
     restart: on-failure
