@@ -1630,7 +1630,7 @@ static int d3d_readback_ex(uint32_t color_va, int present)
         static int skip = -1;
         if (skip < 0) {
             const char *e = getenv("VKR_NO_FLIP_READBACK");
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(H2_LINUX_GAME)     /* the Linux game shows GPU images only too */
             skip = !(e && e[0] == '0');
 #else
             skip = e && e[0] == '1';
@@ -1796,6 +1796,17 @@ static void d3d_flip(void)
     s_pipe.valid = 0;
     pump_live_settings();
     app_menu_flip();
+    {   /* VKR_AB_SCALE (vk_core.c): the render scale in turn */
+        extern int vkr_ab_scale_x100(void);
+        static float start = -1.0f;
+        static int last = -1;
+        int want = vkr_ab_scale_x100();
+        if (want >= 0 && want != last) {
+            if (start < 0.0f) start = gpu_scale_value();
+            last = want;
+            gpu_scale_set_value(want ? want / 100.0f : start);
+        }
+    }
     if (vkr_ab_hires() >= 0) {
         static int abetc = -1, last = -1;
         if (abetc < 0) abetc = getenv("VKR_AB_ETC") && getenv("VKR_AB_ETC")[0] == '1';

@@ -29,8 +29,9 @@ void halo2_overlay_notice(const char *text, int ms) { (void)ms; if (text) fprint
 /* the D3D11 back end */
 #ifndef H2_VULKAN
 void halo2_gpu_set_blur_near(float units) { (void)units; }
-void halo2_gpu_set_blur_zoomed(int zoomed) { (void)zoomed; }
 #endif
+/* the Vulkan renderer has no zoomed-blur switch yet (Windows #28 fix): weak so a later port wins */
+__attribute__((weak)) void halo2_gpu_set_blur_zoomed(int zoomed) { (void)zoomed; }
 
 /* h2_mouse.c */
 void h2_mouse_live_menu(int live) { (void)live; }
@@ -56,7 +57,7 @@ void sub_0018A300_enter(void) {}
 
 /* h2_buttons.c (button prompts) and h2_draw_distance.c: the server draws no text and keeps the map's own model
  * distances, so the hooks in the generated code and h2_interp.c have nothing to do here (the games build the real files) */
-#ifndef H2_APP
+#if !defined(H2_APP) || defined(H2_ANDROID)   /* the Android builds don't build h2_buttons.c either */
 void h2_btn_char(uint32_t ch, uint32_t font) { (void)ch; (void)font; }
 void h2_btn_glyph(uint32_t buf, uint32_t hdr) { (void)buf; (void)hdr; }
 void h2_draw_distance_frame(void) {}

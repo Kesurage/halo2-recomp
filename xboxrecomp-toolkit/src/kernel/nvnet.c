@@ -252,6 +252,39 @@ void xbox_ConsoleMac(uint8_t mac[6])
         memcpy(mac, xbox_ConsoleEeprom() + 0x40, 6);
         return;
     }
+#ifdef NVNET_POSIX
+    {   /* RECOMP_MAC_FILE (the Linux game sets it to <install>/data/net_mac.txt): a MAC made once for this install
+         * and kept there. Every Steam Deck is named "steamdeck" out of the box, so the host-name MAC below would be
+         * the same on two Decks and a server drops the second one's frames as the first one's (as on Android, all
+         * "localhost": 94ebed1). 00:50:F2 + three random bytes. */
+        const char *path = getenv("RECOMP_MAC_FILE");
+        if (path && *path) {
+            char line[64] = "";
+            FILE *f = fopen(path, "r");
+            if (f) {
+                if (!fgets(line, sizeof line, f)) line[0] = 0;
+                fclose(f);
+            }
+            if (sscanf(line, "%x:%x:%x:%x:%x:%x", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5]) != 6) {
+                unsigned char r[3] = { 0, 0, 0 };
+                FILE *u = fopen("/dev/urandom", "rb");
+                if (!u || fread(r, 1, 3, u) != 3) { r[0] ^= (unsigned char)getpid(); r[1] ^= (unsigned char)(getpid() >> 8); }
+                if (u) fclose(u);
+                v[0] = 0x00; v[1] = 0x50; v[2] = 0xF2; v[3] = r[0]; v[4] = r[1]; v[5] = r[2];
+                if ((f = fopen(path, "w")) != NULL) {
+                    fprintf(f, "%02X:%02X:%02X:%02X:%02X:%02X\n", v[0], v[1], v[2], v[3], v[4], v[5]);
+                    fclose(f);
+                }
+                fprintf(stderr, "  [NVNET] System Link MAC made for this install (%s)\n", path);
+            }
+            {
+                int i;
+                for (i = 0; i < 6; i++) mac[i] = (uint8_t)v[i];
+            }
+            return;
+        }
+    }
+#endif
     {
         char name[256];
         DWORD n = sizeof name;

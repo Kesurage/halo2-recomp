@@ -464,7 +464,7 @@ public class MainActivity extends SDLActivity {
             try { cur = nativeServerAddress(); } catch (Throwable t) { }
             e.setText(cur);
             e.setSingleLine(true);
-            e.setHint("100.86.141.26 or tower");
+            e.setHint("100.64.0.1 or myserver");
             e.setInputType(android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_VARIATION_URI);
             new android.app.AlertDialog.Builder(getContext())
                     .setTitle("Server address")

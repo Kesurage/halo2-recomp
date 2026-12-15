@@ -348,8 +348,11 @@ int main(int argc, char **argv)
     }
     h2_server_linux_prep();         /* server.log, the server's name, its profiles (h2_server_ui.inc) */
 #else
-    (void)setup_only;
     if (h2_disc_setup(root, 0)) return 1;
+    if (setup_only) {   /* the Linux game's AppImage: its own progress window, then the game */
+        fprintf(stderr, "[SETUP] done: the game files are ready\n");
+        return 0;
+    }
     h2_diag_start_log();
 #endif
 

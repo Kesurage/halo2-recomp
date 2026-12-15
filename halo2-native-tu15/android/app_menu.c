@@ -4,13 +4,19 @@
  * (xbox_input_hold, the toolkit's xinput_device.c), and a single-player campaign is paused with its sound muted,
  * as the PC menu does. Settings: <install>/settings.txt, one name=value a line, applied at start (app_menu_boot) and
  * as they change; the resolution change is made on the game's render thread at its next frame (app_menu_frame). */
+#ifdef __ANDROID__
 #include <jni.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
 #include <stddef.h>
+#ifdef __ANDROID__
 #include <SDL.h>
+#else
+#include <SDL3/SDL.h>       /* the Linux desktop game (linux-game/) is SDL3 */
+#endif
 
 #ifndef JNIEXPORT
 #define JNIEXPORT __attribute__((visibility("default")))
@@ -36,7 +42,9 @@ typedef struct { const char *name; int value, lo, hi, step; } Setting;
 /* resolution: 0 = 1x (the Xbox's 640x480 made wider), 1 = match the display (its height over 480: a 720-line phone
  * 1.5x). Only these two: a scale above the screen's own draws pixels it cannot show (the Moto G 5G at 2x: 2133x960
  * for a 1600x720 screen, 78% more pixels for the same picture; user, 2026-12-14). settings.txt of older builds kept
- * the scale x100: 100 reads as 1x, more as match display. */
+ * the scale x100: 100 reads as 1x, more as match display.
+ * The desktop (Linux) also has 2..9 = 1.5x..5x in half steps (the user, 2026-12-14: up to 5x for strong GPUs; a
+ * GTX 980M held 60 fps at 4x with the GPU a third busy). The menu lists Match display first (linux_menu.c). */
 /* frame_rate: 0 = 30 fps (the game's own), 1 = 60 (a frame every vblank; smooth motion, h2_interp.c, moves the
  * in-between frames). Retroid Pocket 5 (Adreno 650) held 60 at 2.25x with the GPU half busy; slower phones stay 30. */
 /* share_shaders: 1 = new shaders this device builds are posted to the project's form (ShaderShare.java), asked once
@@ -47,7 +55,11 @@ typedef struct { const char *name; int value, lo, hi, step; } Setting;
 enum { S_RES, S_FPS, S_SHOWFPS, S_HIRES, S_FOV, S_CROSS, S_BLUR, S_CUT, S_BOT, S_SHARE, S_COUNT, S_ASKED = S_COUNT,
        S_ALL };
 static Setting s_set[S_ALL] = {
+#ifdef __ANDROID__
     { "resolution", 0, 0, 1, 1 },
+#else
+    { "resolution", 1, 0, 9, 1 },       /* the desktop (Steam Deck 1280x800 -> 1.67x): match the display */
+#endif
     { "frame_rate", 0, 0, 1, 1 },
     { "show_fps", 0, 0, 1, 1 },
     { "hires_textures", 1, 0, 1, 1 },
@@ -116,13 +128,29 @@ static int server_address_read(char *out, size_t n)
  * 1x at least and 3x at most (render_scale.c's top). */
 static int match_display_x100(void)
 {
-    SDL_DisplayMode m;
     int h;
+#ifdef __ANDROID__
+    SDL_DisplayMode m;
     if (SDL_GetDesktopDisplayMode(0, &m) != 0 || m.w <= 0 || m.h <= 0) return 100;
     h = m.w < m.h ? m.w : m.h;
+#else
+    /* the desktop: the game window's display (a window smaller than the display still gets the display's
+     * sharpness; the presenter scales the frame into the window) */
+    const SDL_DisplayMode *m = SDL_GetDesktopDisplayMode(SDL_GetPrimaryDisplay());
+    if (!m || m->w <= 0 || m->h <= 0) return 100;
+    h = m->w < m->h ? m->w : m->h;
+    {   /* H2_MATCH_X100=<scale x100> (test): what "match display" means, whatever the display */
+        const char *e = getenv("H2_MATCH_X100");
+        if (e && atoi(e) >= 100) return clampi(atoi(e), 100, 500);
+    }
+#endif
+#ifdef __ANDROID__
     return clampi(h * 100 / 480, 100, 300);
+#else
+    return clampi(h * 100 / 480, 100, 500);    /* a 4K screen: 4.5x */
+#endif
 }
-static int res_x100(int v) { return v ? match_display_x100() : 100; }
+static int res_x100(int v) { return v >= 2 ? 100 + (v - 1) * 50 : v ? match_display_x100() : 100; }
 
 static void apply(int id, int boot)
 {
@@ -212,7 +240,7 @@ void app_menu_boot(void)
         }
     }
     fprintf(stderr, "[MENU] settings: resolution %s (%.2fx), %d fps, hi-res textures %d, field of view %d, centred crosshair %d, "
-            "motion blur %d, full-screen cutscenes %d, show fps %d, bot %d, share shaders %d%s\n", s_set[S_RES].value ? "match display" : "1x",
+            "motion blur %d, full-screen cutscenes %d, show fps %d, bot %d, share shaders %d%s\n", s_set[S_RES].value == 1 ? "match display" : "fixed",
             atof(getenv("RECOMP_GPU_SCALE")), s_set[S_FPS].value ? 60 : 30, s_set[S_HIRES].value,
             s_set[S_FOV].value, s_set[S_CROSS].value,
             s_set[S_BLUR].value, s_set[S_CUT].value, s_set[S_SHOWFPS].value, s_set[S_BOT].value, s_set[S_SHARE].value,
@@ -252,7 +280,10 @@ static int game_may_pause(void)
     int i, local = 0;
     if (!m) return 0;
     opt = *(const volatile uint32_t *)(m + 0x4F3218u);
-    if (opt < 0x10000u || opt >= 0x8000000u) return 0;
+    /* the game's options live in the Xbox's contiguous memory (0x82D486E0 on Linux, 2026-12-14): the window at
+     * 0x80000000 is mapped like the rest (an earlier check took only addresses below 0x08000000, and no campaign
+     * ever paused) */
+    if (!((opt >= 0x10000u && opt < 0x8000000u) || (opt >= 0x80000000u && opt < 0x88000000u))) return 0;
     for (i = 0; i < 4; i++)
         local += (*(const volatile uint32_t *)(m + 0x55D770u + 0xC74u * i) >> 4) & 1;
     if (local > 1) return 0;
@@ -262,6 +293,83 @@ static int game_may_pause(void)
 
 int halo2_overlay_active(void) { return s_open; }
 
+#ifndef __ANDROID__
+/* The Linux desktop game: the menu is drawn over the game by linux-game/linux_menu.c (app_menu_request there); these
+ * give it the settings. While it is open (and until the press that closed it is let go) halo2_overlay_active()
+ * answers 1, so the pads read neutral (overrides/xinput_device.c), and a single-player campaign is paused with its
+ * sound muted, as the PC menu does. */
+int app_menu_setting_count(void) { return S_COUNT; }
+
+/* row i's name (settings.txt's) and value range; NULL past the end */
+const char *app_menu_setting(int i, int *value, int *lo, int *hi, int *step)
+{
+    if (i < 0 || i >= S_COUNT) return NULL;
+    if (value) *value = s_set[i].value;
+    if (lo) *lo = s_set[i].lo;
+    if (hi) *hi = s_set[i].hi;
+    if (step) *step = s_set[i].step;
+    return s_set[i].name;
+}
+
+void app_menu_setting_set(int i, int value)
+{
+    if (i < 0 || i >= S_COUNT) return;
+    s_set[i].value = clampi(value, s_set[i].lo, s_set[i].hi);
+    apply(i, 0);
+    settings_save();
+    fprintf(stderr, "[MENU] %s = %d\n", s_set[i].name, s_set[i].value);
+}
+
+/* any kept setting by its settings.txt name, rows or not (share_asked); -1 for a name not kept */
+int app_menu_value(const char *name)
+{
+    int i;
+    for (i = 0; i < S_ALL; i++)
+        if (!strcmp(name, s_set[i].name)) return s_set[i].value;
+    return -1;
+}
+
+void app_menu_set_value(const char *name, int value)
+{
+    int i;
+    for (i = 0; i < S_ALL; i++)
+        if (!strcmp(name, s_set[i].name)) {
+            s_set[i].value = clampi(value, s_set[i].lo, s_set[i].hi);
+            if (i < S_COUNT) apply(i, 0);
+            settings_save();
+            fprintf(stderr, "[MENU] %s = %d\n", name, s_set[i].value);
+        }
+}
+
+/* the scale "match display" means here (x100) */
+int app_menu_match_display_x100(void) { return match_display_x100(); }
+
+void app_menu_shown(int on)
+{
+    if (on && !s_open) {
+        s_open = 1;
+        if (game_may_pause()) {
+            s_paused = 1;
+            xbox_time_pause_begin();
+            g_audio_muted = 1;
+        }
+        {
+            const volatile uint8_t *m = (const volatile uint8_t *)g_xbox_mem_offset;
+            uint32_t opt = m ? *(const volatile uint32_t *)(m + 0x4F3218u) : 0;
+            fprintf(stderr, "[MENU] open%s (game options at 0x%08X)\n", s_paused ? " (campaign paused)" :
+                    " (the game keeps running)", opt);
+        }
+    } else if (!on && s_open) {
+        if (s_paused) {
+            s_paused = 0;
+            g_audio_muted = 0;
+            xbox_time_pause_end();
+        }
+        s_open = 0;
+        fprintf(stderr, "[MENU] closed\n");
+    }
+}
+#else
 /* Back pressed, or Back + Start on a controller: MainActivity.openMenu() (it shows the dialog on the UI thread). */
 void app_menu_request(void)
 {
@@ -394,3 +502,4 @@ JNIEXPORT jint JNICALL Java_org_halo2recomp_game_MainActivity_nativeFrameCount(J
     (void)env; (void)c;
     return (jint)halo2_gpu_flip_count();
 }
+#endif /* __ANDROID__ */

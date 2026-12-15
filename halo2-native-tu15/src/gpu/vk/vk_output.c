@@ -22,8 +22,20 @@
 #endif
 #include "vk_core.h"
 #include "vk_output.h"
+#include "vk_overlay.h"
 
 #define OUT_LOG(...) fprintf(stderr, "[VK-OUT] " __VA_ARGS__)
+
+#ifndef __ANDROID__
+/* the Linux desktop game (linux-game/app_linux.c): SDL_Vulkan_CreateSurface and the window's size in pixels.
+ * Weak, so the server (no window) links without them. */
+__attribute__((weak)) int vkr_desktop_create_surface(void *instance, void *win, void *surface_out)
+{
+    (void)instance; (void)win; (void)surface_out;
+    return 0;
+}
+__attribute__((weak)) void vkr_desktop_window_size(void *win, int *w, int *h) { (void)win; *w = *h = 0; }
+#endif
 
 static uint64_t s_frames;
 
@@ -105,8 +117,14 @@ static int create_surface(void *win)
     }
     return 1;
 #else
-    (void)win;
-    return 0;
+    /* the Linux desktop game: SDL makes the X11 or Wayland surface (app_linux.c) */
+    if (!vkr_desktop_create_surface((void *)vkr.inst, win, (void *)&s_surface) || !s_surface) {
+        OUT_LOG("cannot create the window surface\n");
+        s_surface = VK_NULL_HANDLE;
+        return 0;
+    }
+    s_win = win;
+    return 1;
 #endif
 }
 
@@ -141,8 +159,14 @@ static int create_swapchain(void)
         s_sc_extent.width = (uint32_t)ANativeWindow_getWidth((ANativeWindow *)s_win);
         s_sc_extent.height = (uint32_t)ANativeWindow_getHeight((ANativeWindow *)s_win);
 #else
-        s_sc_extent.width = 1280;
-        s_sc_extent.height = 720;
+        int dw = 0, dh = 0;
+        vkr_desktop_window_size(s_win, &dw, &dh);   /* Wayland leaves the size to the app */
+        s_sc_extent.width = dw > 0 ? (uint32_t)dw : 1280;
+        s_sc_extent.height = dh > 0 ? (uint32_t)dh : 720;
+        if (s_sc_extent.width < caps.minImageExtent.width) s_sc_extent.width = caps.minImageExtent.width;
+        if (s_sc_extent.height < caps.minImageExtent.height) s_sc_extent.height = caps.minImageExtent.height;
+        if (caps.maxImageExtent.width && s_sc_extent.width > caps.maxImageExtent.width) s_sc_extent.width = caps.maxImageExtent.width;
+        if (caps.maxImageExtent.height && s_sc_extent.height > caps.maxImageExtent.height) s_sc_extent.height = caps.maxImageExtent.height;
 #endif
     }
     if (!s_sc_extent.width || !s_sc_extent.height) return 0;   /* minimised */
@@ -211,6 +235,73 @@ static int window_ready(void)
     if (s_sc_broken) { destroy_swapchain(); s_sc_broken = 0; }
     if (!s_sc && !create_swapchain()) return 0;
     return 1;
+}
+
+/* the app's pictures over the frame (vk_overlay.h) */
+__attribute__((weak)) int vkr_desktop_overlay(uint32_t sw, uint32_t sh, VkrOverlay *o, int max)
+{
+    (void)sw; (void)sh; (void)o; (void)max;
+    return 0;
+}
+static VkrImage *s_ov_img[VKR_OVERLAY_MAX];
+
+static void overlay_draw(VkCommandBuffer c, VkImage dst)
+{
+    VkrOverlay ov[VKR_OVERLAY_MAX];
+    int n, k, r;
+    memset(ov, 0, sizeof ov);
+    n = vkr_desktop_overlay(s_sc_extent.width, s_sc_extent.height, ov, VKR_OVERLAY_MAX);
+    for (k = 0; k < VKR_OVERLAY_MAX; k++) {
+        VkrOverlay *o = &ov[k];
+        VkrImage *im = s_ov_img[k];
+        if (k >= n || !o->px || !o->w || !o->h) {
+            if (im) { vkr_image_release(im); s_ov_img[k] = NULL; }
+            continue;
+        }
+        if (im && (im->w != o->w || im->h != o->h)) { vkr_image_release(im); im = s_ov_img[k] = NULL; }
+        if (!im) {
+            im = s_ov_img[k] = vkr_image_create(o->w, o->h, 1, 1, VK_FORMAT_R8G8B8A8_UNORM, VKR_IMG_SAMPLED, 1);
+            if (!im) continue;
+            o->dirty = 1;
+        }
+        if (o->dirty) {
+            vkr_image_upload(im, 0, 0, 0, 0, o->w, o->h, o->px, o->pitch);
+            c = vkr_cmd();
+        }
+        {
+            VkMemoryBarrier mb = { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+            mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+            mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+            vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0,
+                                 NULL, 0, NULL);
+        }
+        for (r = 0; r < (o->nrect ? o->nrect : 1); r++) {
+            int32_t x0 = o->nrect ? o->rect[r][0] : 0, y0 = o->nrect ? o->rect[r][1] : 0;
+            int32_t x1 = o->nrect ? o->rect[r][2] : (int32_t)o->w, y1 = o->nrect ? o->rect[r][3] : (int32_t)o->h;
+            int32_t dx = o->x + x0, dy = o->y + y0;
+            VkImageBlit b;
+            /* inside the picture and the window */
+            if (x0 < 0) x0 = 0;
+            if (y0 < 0) y0 = 0;
+            if (x1 > (int32_t)o->w) x1 = (int32_t)o->w;
+            if (y1 > (int32_t)o->h) y1 = (int32_t)o->h;
+            if (dx < 0) { x0 -= dx; dx = 0; }
+            if (dy < 0) { y0 -= dy; dy = 0; }
+            if (dx + (x1 - x0) > (int32_t)s_sc_extent.width) x1 = x0 + (int32_t)s_sc_extent.width - dx;
+            if (dy + (y1 - y0) > (int32_t)s_sc_extent.height) y1 = y0 + (int32_t)s_sc_extent.height - dy;
+            if (x1 <= x0 || y1 <= y0) continue;
+            memset(&b, 0, sizeof b);
+            b.srcSubresource.aspectMask = b.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+            b.srcSubresource.layerCount = b.dstSubresource.layerCount = 1;
+            b.srcOffsets[0].x = x0; b.srcOffsets[0].y = y0;
+            b.srcOffsets[1].x = x1; b.srcOffsets[1].y = y1; b.srcOffsets[1].z = 1;
+            b.dstOffsets[0].x = dx; b.dstOffsets[0].y = dy;
+            b.dstOffsets[1].x = dx + (x1 - x0); b.dstOffsets[1].y = dy + (y1 - y0); b.dstOffsets[1].z = 1;
+            vkCmdBlitImage(c, im->img, VK_IMAGE_LAYOUT_GENERAL, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b,
+                           VK_FILTER_NEAREST);
+        }
+        im->busy = vkr_serial();
+    }
 }
 
 static void sc_barrier(VkCommandBuffer c, VkImage img, VkImageLayout from, VkImageLayout to)
@@ -288,6 +379,9 @@ static int present_window(VkrImage *img, uint32_t w, uint32_t h)
     vkCmdBlitImage(c, img->img, VK_IMAGE_LAYOUT_GENERAL, s_sc_img[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b,
                    VK_FILTER_LINEAR);
     img->busy = vkr_serial();
+    sc_barrier(c, s_sc_img[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    overlay_draw(c, s_sc_img[idx]);
+    c = vkr_cmd();
     sc_barrier(c, s_sc_img[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
     vkr_submit_ex(s_acquired[i], VK_PIPELINE_STAGE_TRANSFER_BIT, s_rendered[i]);
     pi.waitSemaphoreCount = 1;

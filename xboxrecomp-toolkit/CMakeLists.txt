@@ -29,6 +29,12 @@ add_compile_definitions(
 # Platform: Win32/NT type vocabulary + POSIX implementation of generic
 # Win32 host primitives. Carries no Xbox semantics; provides the foundation
 # the kernel HLE and the graphics/audio/input layers build on.
+# XBOXRECOMP_SDL3 (POSIX): SDL3 instead of SDL2 for the audio device and the keyboard (the Linux game). The
+# libraries' find_package(SDL2) then finds cmake/sdl3as2, whose SDL2::SDL2 is SDL3.
+option(XBOXRECOMP_SDL3 "POSIX: build the SDL parts on SDL3" OFF)
+if(XBOXRECOMP_SDL3 AND NOT WIN32)
+    set(SDL2_DIR "${CMAKE_CURRENT_SOURCE_DIR}/cmake/sdl3as2" CACHE PATH "SDL2 stand-in on SDL3" FORCE)
+endif()
 add_subdirectory(src/platform)
 
 # Core: Xbox kernel replacement (memory layout, file I/O, threading, sync)

@@ -52,6 +52,16 @@ static const char s_blit_hlsl[] =
     "  float2 t12 = (t1 + w2 / w12) * srcsz.zw;\n"
     "  float2 t0 = (t1 - 1) * srcsz.zw;\n"
     "  float2 t3 = (t1 + 2) * srcsz.zw;\n"
+#ifdef H2_LINUX_GAME
+    /* the Linux game: 5 taps, the four corners (weights under 1.6%) left out and the rest renormalised -- the
+     * 1080p upscale cost a Radeon HD 8600M 1.3 ms a frame with 9 (2026-12-14) */
+    "  float4 r = tap(float2(t12.x, t0.y)) * w12.x * w0.y\n"
+    "    + tap(float2(t0.x, t12.y)) * w0.x * w12.y\n"
+    "    + tap(float2(t12.x, t12.y)) * w12.x * w12.y\n"
+    "    + tap(float2(t3.x, t12.y)) * w3.x * w12.y\n"
+    "    + tap(float2(t12.x, t3.y)) * w12.x * w3.y;\n"
+    "  r /= w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y;\n"
+#else
     "  float4 r = tap(float2(t0.x, t0.y)) * w0.x * w0.y\n"
     "    + tap(float2(t12.x, t0.y)) * w12.x * w0.y\n"
     "    + tap(float2(t3.x, t0.y)) * w3.x * w0.y\n"
@@ -61,6 +71,7 @@ static const char s_blit_hlsl[] =
     "    + tap(float2(t0.x, t3.y)) * w0.x * w3.y\n"
     "    + tap(float2(t12.x, t3.y)) * w12.x * w3.y\n"
     "    + tap(float2(t3.x, t3.y)) * w3.x * w3.y;\n"
+#endif
     "  return max(r, 0); }\n";
 
 /* Byte-exact relayout of a colour surface (render_scale.c's gpu_relayout_blit has the full note): the

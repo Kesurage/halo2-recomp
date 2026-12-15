@@ -221,7 +221,7 @@ static void pass_time_collect(void)
 {
     VkCommandBuffer c = g.cmd[g.slot];
     uint32_t n = s_pn[g.slot], i;
-    if (s_pt < 0) s_pt = getenv("VKR_PASS_TIME") && getenv("VKR_PASS_TIME")[0] == '1';
+    if (s_pt < 0) s_pt = getenv("VKR_PASS_TIME") && (getenv("VKR_PASS_TIME")[0] == '1' || getenv("VKR_PASS_TIME")[0] == '2');
     if (!s_pt || !vkr.dev) return;
     if (s_pt_split < 0) s_pt_split = getenv("VKR_PASS_TIME_SPLIT") && getenv("VKR_PASS_TIME_SPLIT")[0] == '1';
     if (!s_ppool) {
@@ -289,8 +289,26 @@ static void pass_time_mark(int end, uint32_t w, uint32_t h, uint32_t nc, uint32_
         s_pcur = -1;
     }
 }
+/* VKR_PASS_TIME=2 (profiling): the work between passes is timed too, as rows of width 0 -- "0x1" the barrier before
+ * each pass, "0x<line>" what the outside() call at that line of vk_core.c did (its barrier and the commands after
+ * it, up to the next pass) */
+static int s_pseg;
+static void pt_seg_end(void)
+{
+    if (s_pseg) { s_pseg = 0; pass_time_mark(1, 0, 0, 0, 0, 0); }
+}
+static void pt_seg_begin(uint32_t cat)
+{
+    static int on = -1;
+    if (on < 0) on = getenv("VKR_PASS_TIME") && getenv("VKR_PASS_TIME")[0] == '2';
+    if (!on) return;
+    pt_seg_end();
+    pass_time_mark(0, 0, cat, 0, 0, 0);
+    s_pseg = s_pcur >= 0;
+}
 static void pass_time_batch_end(void)
 {
+    pt_seg_end();
     if (s_pt <= 0 || !s_ppool) return;
     if (!s_pn[g.slot]) {    /* no pass: nothing to read back (the start stamp stays unread) */
         return;
@@ -610,7 +628,13 @@ static int ab_hires(void)
     return on;
 }
 int vkr_ab_hires(void) { return ab_hires() ? !s_ab_off : -1; }
-int vkr_ab_off(void) { return ab_wbuf() || ab_rz() || ab_hires() ? 0 : s_ab_off; }
+/* VKR_AB_SCALE=<x100> with VKR_AB=1 (test): the render scale alternates, three windows at that scale ("ab on") and
+ * three at the one the game started with (part6.c d3d_flip switches; the first window after a switch remakes the
+ * targets). Use with VKR_AUTO_SCALE=0. */
+static int ab_scale(void) { static int v = -1; if (v < 0) v = getenv("VKR_AB_SCALE") ? atoi(getenv("VKR_AB_SCALE")) : 0; return v; }
+int vkr_ab_scale_x100(void) { return ab_scale() > 0 ? (s_ab_off ? 0 : ab_scale()) : -1; }
+static int ab_dhome(void) { static int on = -1; if (on < 0) on = getenv("VKR_AB_DHOME") && getenv("VKR_AB_DHOME")[0] == '1'; return on; }
+int vkr_ab_off(void) { return ab_wbuf() || ab_rz() || ab_hires() || ab_scale() > 0 || ab_dhome() ? 0 : s_ab_off; }
 int vkr_ab_rz_ps(void) { return ab_rz() && s_ab_off; }
 int vkr_ab_wbuf_vs(void) { return ab_wbuf() && !s_ab_off; }
 int vkr_rz(void)
@@ -670,8 +694,10 @@ static void pass_barrier(void)
 {
     static int full = -1;
     VkMemoryBarrier mb = { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
-    if (full < 0) full = getenv("VKR_FULL_BARRIERS") && getenv("VKR_FULL_BARRIERS")[0] == '1';
-    if (full) { barrier(); return; }
+    if (full < 0) full = getenv("VKR_FULL_BARRIERS") && getenv("VKR_FULL_BARRIERS")[0] == '1' ? 1
+                       : getenv("VKR_NO_PASS_BARRIER") && getenv("VKR_NO_PASS_BARRIER")[0] == '1' ? 2 : 0;
+    if (full == 1) { barrier(); return; }
+    if (full == 2) return;      /* VKR_NO_PASS_BARRIER=1: none (a measurement only; the picture may break) */
     mb.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
                        VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT;
     mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
@@ -714,11 +740,70 @@ void vkr_end_pass(void)
 int vkr_in_pass(void) { return pass.active; }
 
 /* work that cannot be inside a pass: ends it and orders it after everything before */
-static VkCommandBuffer outside(void)
+static VkCommandBuffer outside_at(int line)
 {
     vkr_end_pass();
+    pt_seg_begin((uint32_t)line);
     barrier();
     return vkr_cmd();
+}
+#define outside() outside_at(__LINE__)
+
+/* Depth images kept in DEPTH_STENCIL_ATTACHMENT_OPTIMAL between passes ("depth home"), and put in GENERAL only for a
+ * copy, a readback, an upload or a shader read; cleared outside a pass in TRANSFER_DST_OPTIMAL. AMD GCN 1-2 (radv,
+ * gfx6/7: the Radeon HD 8600M) has no TC-compatible HTILE, so a depth image in GENERAL has no compression and no
+ * Hi-Z: every hidden pixel costs full. On newer AMD GENERAL is compressed anyway; NVIDIA ignores layouts.
+ * Default on in the Linux game (dynamic rendering only); VKR_DEPTH_HOME=0 off / =1 on; VKR_AB=1 VKR_AB_DHOME=1
+ * alternates (test). Switching off is safe: every use then asks for GENERAL and the image moves back. */
+static int dhome_on(void)
+{
+    static int on = -1;
+    if (s_rp) return 0;
+    if (ab_dhome()) return !s_ab_off;
+    if (on < 0) {
+        const char *e = getenv("VKR_DEPTH_HOME");
+#ifdef H2_LINUX_GAME
+        on = !(e && e[0] == '0');
+#else
+        on = e && e[0] == '1';
+#endif
+    }
+    return on;
+}
+static void dlay(VkrImage *im, VkImageLayout want)
+{
+    VkImageMemoryBarrier b = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
+    if (!im || !(im->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) || im->lay == want) return;
+    b.srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    b.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    b.oldLayout = im->lay;
+    b.newLayout = want;
+    b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.image = im->img;
+    b.subresourceRange.aspectMask = im->aspect;
+    b.subresourceRange.levelCount = VK_REMAINING_MIP_LEVELS;
+    b.subresourceRange.layerCount = VK_REMAINING_ARRAY_LAYERS;
+    vkCmdPipelineBarrier(vkr_cmd(), VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0,
+                         0, NULL, 0, NULL, 1, &b);
+    im->lay = want;
+    st.barriers++;
+}
+/* outside a pass, with these images (if depth) in GENERAL */
+static VkCommandBuffer outside_g_at(int line, VkrImage *a, VkrImage *b)
+{
+    VkCommandBuffer c = outside_at(line);
+    dlay(a, VK_IMAGE_LAYOUT_GENERAL);
+    dlay(b, VK_IMAGE_LAYOUT_GENERAL);
+    return c;
+}
+#define outside_g(a, b) outside_g_at(__LINE__, a, b)
+static VkImageLayout dclear_layout(void)
+{
+    return dhome_on() ? VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
+}
+void vkr_image_sampled(VkrImage *im)
+{
+    if (im && (im->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) && im->lay != VK_IMAGE_LAYOUT_GENERAL) outside_g(im, NULL);
 }
 
 void vkr_set_targets(VkrImage *const *color, const VkImageView *color_views, uint32_t ncolor, VkrImage *depth,
@@ -928,7 +1013,8 @@ static int begin_pass(void)
     sa = da;
     if (pass.depth) {
         da.imageView = pass.depth_view;
-        da.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+        dlay(pass.depth, dhome_on() ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL);
+        da.imageLayout = s_rp ? VK_IMAGE_LAYOUT_GENERAL : pass.depth->lay;
         da.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
         sa = da;
         da.loadOp = (pass.pending_ds & VK_IMAGE_ASPECT_DEPTH_BIT) ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
@@ -947,7 +1033,9 @@ static int begin_pass(void)
     pass.pending_color = 0;
     pass.pending_ds = 0;
     if (!w || !h) return 0;
+    pt_seg_begin(1);
     pass_barrier();
+    pt_seg_end();
     ri.renderArea.extent.width = w;
     ri.renderArea.extent.height = h;
     ri.layerCount = 1;
@@ -1032,7 +1120,8 @@ static void flush_pending_clears(void)
     if (ds && pass.depth) {
         VkClearDepthStencilValue dv = { pass.pending_depth, pass.pending_stencil };
         VkImageSubresourceRange r = { ds & pass.depth->aspect, 0, 1, 0, 1 };
-        vkCmdClearDepthStencilImage(vkr_cmd(), pass.depth->img, VK_IMAGE_LAYOUT_GENERAL, &dv, 1, &r);
+        dlay(pass.depth, dclear_layout());
+        vkCmdClearDepthStencilImage(vkr_cmd(), pass.depth->img, pass.depth->lay, &dv, 1, &r);
         pass.depth->busy = pass.depth->written = g.serial;
     }
 }
@@ -1397,6 +1486,7 @@ VkrImage *vkr_image_create(uint32_t w, uint32_t h, uint32_t levels, uint32_t lay
     ib.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
     ib.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     ib.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+    im->lay = VK_IMAGE_LAYOUT_GENERAL;
     ib.srcQueueFamilyIndex = ib.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     ib.image = im->img;
     ib.subresourceRange.aspectMask = im->aspect;
@@ -1626,7 +1716,7 @@ void vkr_image_upload(VkrImage *im, uint32_t level, uint32_t layer, uint32_t x, 
     bc.imageExtent.width = w;
     bc.imageExtent.height = h;
     bc.imageExtent.depth = 1;
-    vkCmdCopyBufferToImage(outside(), src, im->img, VK_IMAGE_LAYOUT_GENERAL, 1, &bc);
+    vkCmdCopyBufferToImage(outside_g(im, NULL), src, im->img, VK_IMAGE_LAYOUT_GENERAL, 1, &bc);
     im->busy = im->written = g.serial;
     st.uploads++;
 }
@@ -1671,7 +1761,7 @@ void vkr_image_upload_depth(VkrImage *im, uint32_t x, uint32_t y, uint32_t w, ui
         bc[1].imageSubresource.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;
         n = 2;
     }
-    vkCmdCopyBufferToImage(outside(), src, im->img, VK_IMAGE_LAYOUT_GENERAL, n, bc);
+    vkCmdCopyBufferToImage(outside_g(im, NULL), src, im->img, VK_IMAGE_LAYOUT_GENERAL, n, bc);
     im->busy = im->written = g.serial;
     st.uploads++;
 }
@@ -1681,6 +1771,15 @@ void vkr_image_copy(VkrImage *dst, uint32_t dlevel, uint32_t dlayer, int32_t dx,
 {
     VkImageCopy ic;
     if (!dst || !src || !w || !h) return;
+    if (s_pt > 0 && getenv("VKR_PASS_TIME")[0] == '2') {   /* VKR_PASS_TIME=2: who copies what */
+        static void *who[16]; static unsigned n[16], px[16]; static unsigned calls;
+        void *ra = __builtin_return_address(0);
+        int i;
+        for (i = 0; i < 16 && who[i] && who[i] != ra; i++) {}
+        if (i < 16) { who[i] = ra; n[i]++; px[i] = w * h; }
+        if (++calls % 1200 == 0)
+            for (i = 0; i < 16 && who[i]; i++) fprintf(stderr, "[PASSTIME] copy caller %p: %u copies, %u px\n", who[i], n[i], px[i]);
+    }
     memset(&ic, 0, sizeof ic);
     ic.srcSubresource.aspectMask = src->aspect;
     ic.srcSubresource.mipLevel = slevel;
@@ -1693,7 +1792,7 @@ void vkr_image_copy(VkrImage *dst, uint32_t dlevel, uint32_t dlayer, int32_t dx,
     ic.srcOffset.x = sx; ic.srcOffset.y = sy;
     ic.dstOffset.x = dx; ic.dstOffset.y = dy;
     ic.extent.width = w; ic.extent.height = h; ic.extent.depth = 1;
-    vkCmdCopyImage(outside(), src->img, VK_IMAGE_LAYOUT_GENERAL, dst->img, VK_IMAGE_LAYOUT_GENERAL, 1, &ic);
+    vkCmdCopyImage(outside_g(src, dst), src->img, VK_IMAGE_LAYOUT_GENERAL, dst->img, VK_IMAGE_LAYOUT_GENERAL, 1, &ic);
     dst->busy = dst->written = src->busy = g.serial;
 }
 
@@ -1710,7 +1809,7 @@ void vkr_image_blit(VkrImage *dst, uint32_t dlevel, int32_t dx0, int32_t dy0, in
     b.dstSubresource.mipLevel = dlevel;
     b.srcOffsets[0].x = sx0; b.srcOffsets[0].y = sy0; b.srcOffsets[1].x = sx1; b.srcOffsets[1].y = sy1; b.srcOffsets[1].z = 1;
     b.dstOffsets[0].x = dx0; b.dstOffsets[0].y = dy0; b.dstOffsets[1].x = dx1; b.dstOffsets[1].y = dy1; b.dstOffsets[1].z = 1;
-    vkCmdBlitImage(outside(), src->img, VK_IMAGE_LAYOUT_GENERAL, dst->img, VK_IMAGE_LAYOUT_GENERAL, 1, &b, f);
+    vkCmdBlitImage(outside_g(src, dst), src->img, VK_IMAGE_LAYOUT_GENERAL, dst->img, VK_IMAGE_LAYOUT_GENERAL, 1, &b, f);
     dst->busy = dst->written = src->busy = g.serial;
 }
 
@@ -1724,7 +1823,7 @@ void vkr_image_resolve(VkrImage *dst, VkrImage *src)
         r.srcSubresource.layerCount = 1;
         r.dstSubresource = r.srcSubresource;
         r.extent.width = src->w; r.extent.height = src->h; r.extent.depth = 1;
-        vkCmdResolveImage(outside(), src->img, VK_IMAGE_LAYOUT_GENERAL, dst->img, VK_IMAGE_LAYOUT_GENERAL, 1, &r);
+        vkCmdResolveImage(outside_g(src, dst), src->img, VK_IMAGE_LAYOUT_GENERAL, dst->img, VK_IMAGE_LAYOUT_GENERAL, 1, &r);
         dst->busy = dst->written = src->busy = g.serial;
     }
 }
@@ -1764,7 +1863,11 @@ void vkr_image_clear_depth(VkrImage *im, VkImageAspectFlags aspect, float depth,
     VkClearDepthStencilValue dv = { depth, stencil };
     VkImageSubresourceRange r = { aspect & im->aspect, 0, 1, 0, 1 };
     if (!r.aspectMask) return;
-    vkCmdClearDepthStencilImage(outside(), im->img, VK_IMAGE_LAYOUT_GENERAL, &dv, 1, &r);
+    {
+        VkCommandBuffer c = outside();
+        dlay(im, dclear_layout());
+        vkCmdClearDepthStencilImage(c, im->img, im->lay, &dv, 1, &r);
+    }
     im->busy = im->written = g.serial;
 }
 
@@ -1802,7 +1905,7 @@ void vkr_readback_image(VkrReadback *rb, VkrImage *im, uint32_t level, uint32_t 
 {
     VkBufferImageCopy bc[2];
     uint32_t n = 1, bpp = im->aspect & VK_IMAGE_ASPECT_DEPTH_BIT ? 4 : format_bytes(im->format);
-    VkCommandBuffer c = outside();
+    VkCommandBuffer c = outside_g(im, NULL);
     memset(bc, 0, sizeof bc);
     bc[0].bufferRowLength = w;
     bc[0].imageSubresource.aspectMask = (im->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) ? VK_IMAGE_ASPECT_DEPTH_BIT
@@ -2762,6 +2865,10 @@ uint64_t vkr_event(void) { g.recorded = 1; return g.serial; }
 /* device                                                                   */
 /* ======================================================================== */
 static int s_want_window;
+#ifndef __ANDROID__
+/* the Linux desktop game sets this (linux-game/app_linux.c); weak, so the server links without it */
+__attribute__((weak)) const char *const *vkr_desktop_instance_exts(uint32_t *n) { *n = 0; return NULL; }
+#endif
 void vkr_want_window(void) { s_want_window = 1; }
 
 const char *vkr_device_name(void) { return vkr.dev ? vkr.props.deviceName : "Vulkan"; }
@@ -2828,6 +2935,13 @@ int vkr_init(void)
         };
         ici.enabledExtensionCount = 2;
         ici.ppEnabledExtensionNames = iexts;
+#ifndef __ANDROID__
+        {   /* the Linux desktop game: the window system's own list (X11 or Wayland), from SDL (app_linux.c) */
+            uint32_t dn = 0;
+            const char *const *dx = vkr_desktop_instance_exts(&dn);
+            if (dx && dn) { ici.enabledExtensionCount = dn; ici.ppEnabledExtensionNames = dx; }
+        }
+#endif
     }
     if (getenv("VKR_VALIDATE")) {
         static const char *layer = "VK_LAYER_KHRONOS_validation";
@@ -2844,12 +2958,21 @@ int vkr_init(void)
     n = 8;
     vkEnumeratePhysicalDevices(vkr.inst, &n, pd);
     if (!n) { VKR_LOG("no Vulkan device\n"); return 0; }
-    for (i = 0; i < n; i++) {
-        VkPhysicalDeviceProperties p;
-        vkGetPhysicalDeviceProperties(pd[i], &p);
-        if (p.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU || p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) {
-            best = i;
-            break;
+    {   /* a discrete GPU first (a laptop's Radeon or GeForce, not the Intel chip beside it), then an integrated one
+         * (phones, the Steam Deck), then anything (llvmpipe). VKR_DEVICE=<number or part of the name> picks one. */
+        const char *want = getenv("VKR_DEVICE");
+        int score = -1;
+        for (i = 0; i < n; i++) {
+            VkPhysicalDeviceProperties p;
+            int s;
+            vkGetPhysicalDeviceProperties(pd[i], &p);
+            s = p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 3 :
+                p.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ? 2 : 1;
+            if (want && *want && ((want[0] >= '0' && want[0] <= '9' && !want[1] && (uint32_t)(want[0] - '0') == i) ||
+                                  strstr(p.deviceName, want)))
+                s = 10;
+            VKR_LOG("device %u: %s (type %d)%s\n", i, p.deviceName, (int)p.deviceType, s == 10 ? " (VKR_DEVICE)" : "");
+            if (s > score) { score = s; best = i; }
         }
     }
     vkr.phys = pd[best];
@@ -3120,6 +3243,23 @@ void vkr_pcache_save_now(void) { pcache_save(1); }
  * main menu and the maps have separate sizes (see auto_scale_frame). HUD and text are drawn at the output size
  * either way. VKR_AUTO_SCALE_MS sets the budget. At 60 fps (the Android Frame rate setting) the budget is 15 ms and the
  * step up 11 (the 30 and 26 above halved, near enough). */
+/* The steps below the player's size (their lv[] in auto_scale_frame), the smallest size allowed, and the budget at
+ * 60 fps. The Linux game (desktop GPUs, the Steam Deck) has three more steps, but never goes below 2x (960 lines;
+ * the user, 2026-12-14: 1x looks too soft on a PC screen), and its second step lands a 1080p screen's 2.25x on 2x
+ * exactly; a player size of 2x or less is never lowered. A 12 ms budget at 60 fps: measured on a Radeon HD 8600M in
+ * a System Link match, 13-14 ms of GPU a frame (inside 15) still let the game itself run at only 53-59 fps.
+ * Android keeps its four steps (its sizes may go below 1x) and 15 ms. */
+#ifdef H2_LINUX_GAME
+#define AS_NLV 7
+#define AS_FLOOR 1.999f
+#define AS_MS60 12.0
+static const float as_lv[AS_NLV] = { 1.0f, 0.8889f, 0.75f, 0.6667f, 0.5833f, 0.5f, 0.4444f };
+#else
+#define AS_NLV 4
+#define AS_FLOOR 0.5f
+#define AS_MS60 15.0
+static const float as_lv[AS_NLV] = { 1.0f, 0.875f, 0.75f, 0.6667f };
+#endif
 static int auto_scale_on(void)
 {
     static int on = -1;
@@ -3143,7 +3283,8 @@ static int as_load(float top, int lvl[2])
     int a, b, ok = 0;
     FILE *f;
     if (!as_path(p, sizeof p) || !(f = fopen(p, "r"))) return 0;
-    if (fscanf(f, "%f %d %d", &t, &a, &b) == 3 && fabsf(t - top) < 0.001f && a >= 0 && a <= 3 && b >= 0 && b <= 3) {
+    if (fscanf(f, "%f %d %d", &t, &a, &b) == 3 && fabsf(t - top) < 0.001f && a >= 0 && a < AS_NLV && b >= 0 && b < AS_NLV &&
+        (!a || top * as_lv[a] >= AS_FLOOR) && (!b || top * as_lv[b] >= AS_FLOOR)) {
         lvl[0] = a; lvl[1] = b; ok = 1;
     }
     fclose(f);
@@ -3161,7 +3302,7 @@ static void as_save(float top, int menu, int map)
 extern int h2_game_in_map(void) __attribute__((weak));
 static void auto_scale_frame(void)
 {
-    static const float lv[] = { 1.0f, 0.875f, 0.75f, 0.6667f };
+    const float *lv = as_lv;
     /* The main menu's 3D background costs more GPU than a match on some tablets (the onn: 38-52 ms vs 21-27 ms),
      * so the menus and the maps keep separate sizes: a step down in the menu does not carry into the match, and
      * each comes back at its own size. */
@@ -3184,7 +3325,7 @@ static void auto_scale_frame(void)
         extern int g_halo2_single_vblank;
         static double env_ms = -1;
         if (env_ms < 0) env_ms = getenv("VKR_AUTO_SCALE_MS") ? atof(getenv("VKR_AUTO_SCALE_MS")) : 0.0;
-        budget = env_ms > 0 ? env_ms : g_halo2_single_vblank ? 15.0 : 30.0;
+        budget = env_ms > 0 ? env_ms : g_halo2_single_vblank ? AS_MS60 : 30.0;
     }
     now = gpu_scale_value();
     in_map = h2_game_in_map ? h2_game_in_map() != 0 : 0;
@@ -3235,7 +3376,7 @@ static void auto_scale_frame(void)
                c->peak * (lv[c->level - 1] / lv[c->level]) * (lv[c->level - 1] / lv[c->level]) < budget - 4.0
                ? c->hold : 0;
     if (c->nwin >= c->hold && !c->under) { c->nwin = 0; c->peak = 0; }   /* did not fit: judge the next block afresh */
-    if (c->over >= 2 && c->level < 3 && top * lv[c->level + 1] >= 0.5f) {
+    if (c->over >= 2 && c->level < AS_NLV - 1 && top * lv[c->level + 1] >= AS_FLOOR) {
         c->level++;
         /* it went back up and over again soon after: wait twice as long before the next step up (up to ~4 min) */
         if (c->since_up <= 15 && c->hold < 120) c->hold *= 2;
@@ -3276,7 +3417,7 @@ void vkr_stats_frame(void)
         if (s_ab < 0) s_ab = getenv("VKR_AB") && getenv("VKR_AB")[0] == '1';
         if (s_ab == 1) {
             static unsigned n;
-            if (!ab_hires() || ++n % 3 == 0) s_ab_off = !s_ab_off;
+            if ((!ab_hires() && ab_scale() <= 0) || ++n % 3 == 0) s_ab_off = !s_ab_off;
         }
     }
     memset(&st, 0, sizeof st);

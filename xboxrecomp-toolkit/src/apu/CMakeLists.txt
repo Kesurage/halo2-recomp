@@ -12,6 +12,7 @@ add_library(xbox_apu STATIC
     apu_mmio_hook.c
     apu_xaudio2.c
     apu_sdl2.c
+    apu_sdl3.c          # XBOXRECOMP_SDL3 builds; empty otherwise
     apu_wav.c
 )
 

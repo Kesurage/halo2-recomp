@@ -409,39 +409,34 @@ static int pad_read(DWORD dwPort, XBOX_INPUT_STATE *pState, DWORD *xi_result)
     return (int)result;
 }
 
-/* BACK reaches the game a quarter second late, so BACK + START (the settings menu, overlay.c) never also sends
- * BACK: on the main menu that opened "Sign out?", on the difficulty screen it went back a page. A BACK held with
- * no START passes on after 250 ms (the Multiplayer scoreboard is a held BACK); a quick tap is sent on release, as
- * a 100 ms press; once START was seen with it, nothing of that BACK press reaches the game. */
-#define BACK_DELAY_MS 250
-#define BACK_TAP_MS   100
-static void back_hold(DWORD port, WORD raw, WORD *buttons)
-{
-    static ULONGLONG down_at[XBOX_MAX_CONTROLLERS], tap_until[XBOX_MAX_CONTROLLERS];
-    static BYTE held[XBOX_MAX_CONTROLLERS], eaten[XBOX_MAX_CONTROLLERS];
-    ULONGLONG now = GetTickCount64();
+/* Every build (the settings menu: overlay.c on Windows, linux-game/linux_menu.c on Linux): Back reaches the game a quarter second late, so Back held with Start
+ * (the settings menu; the Steam Deck's View + Menu) never reaches it as a Back press: in the game's menus Back
+ * goes back a screen (the main menu asked "Sign out?", WSL test 2026-12-14). Held longer, it is the game's again;
+ * a tap shorter than that is passed on when let go, for the game's next 3 reads of the pad and at least 120 ms (at
+ * a low frame rate the game reads it less often than that). */
+#define BACK_CHORD_MS 250
+static ULONGLONG s_back_since[XBOX_MAX_CONTROLLERS], s_back_tap_until[XBOX_MAX_CONTROLLERS];
+static int s_back_chord[XBOX_MAX_CONTROLLERS], s_back_tap_reads[XBOX_MAX_CONTROLLERS];
 
-    if (port >= XBOX_MAX_CONTROLLERS)
-        return;
-    if (raw & XBOX_GAMEPAD_BACK) {
-        if (!held[port]) {
-            held[port] = 1;
-            eaten[port] = 0;
-            down_at[port] = now;
+static void back_chord(DWORD port, XBOX_INPUT_STATE *s)
+{
+    ULONGLONG now = GetTickCount64();
+    WORD *b = &s->Gamepad.wButtons;
+    if (*b & XBOX_GAMEPAD_BACK) {
+        if (!s_back_since[port]) s_back_since[port] = now;
+        if (*b & XBOX_GAMEPAD_START) s_back_chord[port] = 1;
+        *b &= (WORD)~XBOX_GAMEPAD_START;    /* as below: Start with Back held is the menu's, never the game's */
+        if (s_back_chord[port] || now - s_back_since[port] < BACK_CHORD_MS) *b &= (WORD)~XBOX_GAMEPAD_BACK;
+    } else {
+        if (s_back_since[port] && !s_back_chord[port] && now - s_back_since[port] < BACK_CHORD_MS)
+        { s_back_tap_until[port] = now + 120; s_back_tap_reads[port] = 3; }
+        s_back_since[port] = 0;
+        s_back_chord[port] = 0;
+        if (now < s_back_tap_until[port] || s_back_tap_reads[port] > 0) {
+            *b |= XBOX_GAMEPAD_BACK;
+            if (s_back_tap_reads[port] > 0) s_back_tap_reads[port]--;
         }
-        if ((raw & XBOX_GAMEPAD_START) || halo2_overlay_active())
-            eaten[port] = 1;
-        if (eaten[port] || now - down_at[port] < BACK_DELAY_MS)
-            *buttons &= (WORD)~XBOX_GAMEPAD_BACK;
-        return;
     }
-    if (held[port]) {
-        held[port] = 0;
-        if (!eaten[port] && now - down_at[port] < BACK_DELAY_MS)
-            tap_until[port] = now + BACK_TAP_MS;
-    }
-    if (now < tap_until[port])
-        *buttons |= XBOX_GAMEPAD_BACK;
 }
 
 DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
@@ -482,6 +477,7 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
     }
 
     g_controller_connected[dwPort] = TRUE;
+    back_chord(dwPort, pState);
 
     /* Prompts follow whichever pad is in use: with pads on several ports (an idle PlayStation pad on port 1's
      * place, the Xbox pad played on port 2) the game takes any of them. */
@@ -503,12 +499,8 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
      * not also reach the game and open its pause menu behind it. Every port:
      * the menus take whichever pad is used, not only the first (an idle pad
      * plugged in first holds port 1). */
-    {
-        WORD raw = pState->Gamepad.wButtons;
-        if (raw & XBOX_GAMEPAD_BACK)
-            pState->Gamepad.wButtons &= (WORD)~XBOX_GAMEPAD_START;
-        back_hold(dwPort, raw, &pState->Gamepad.wButtons);
-    }
+    if (pState->Gamepad.wButtons & XBOX_GAMEPAD_BACK)
+        pState->Gamepad.wButtons &= (WORD)~XBOX_GAMEPAD_START;
     if (halo2_overlay_active())
         memset(pState, 0, sizeof *pState);
     return ERROR_SUCCESS;

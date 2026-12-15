@@ -75,6 +75,7 @@ typedef struct VkrImage {
     VkImageView depth_view, stencil_view;   /* depth images: sampled views of each aspect */
     uint64_t busy, written;     /* last batch that used / wrote it */
     int refs;
+    VkImageLayout lay;          /* depth images: the layout it is in now (vk_core.c dlay) */
 } VkrImage;
 
 VkrImage *vkr_image_create(uint32_t w, uint32_t h, uint32_t levels, uint32_t layers, VkFormat format,
@@ -100,6 +101,7 @@ void vkr_image_blit(VkrImage *dst, uint32_t dlevel, int32_t dx0, int32_t dy0, in
 void vkr_image_resolve(VkrImage *dst, VkrImage *src);
 void vkr_image_gen_mips(VkrImage *im);
 void vkr_image_clear_color(VkrImage *im, const float rgba[4]);
+void vkr_image_sampled(VkrImage *im);           /* a depth image about to be read by a shader as itself */
 void vkr_image_clear_depth(VkrImage *im, VkImageAspectFlags aspect, float depth, uint32_t stencil);
 
 /* ---- readbacks: a host copy of an image rectangle, read when its batch is done ---- */

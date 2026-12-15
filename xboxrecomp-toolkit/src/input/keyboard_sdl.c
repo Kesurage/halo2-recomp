@@ -119,7 +119,11 @@ void xbox_InputSdlInit(void)
     /* SDL2 starts text input on desktop at init. The game takes no text,
      * and on macOS text input lets the press-and-hold accent popover take a
      * held letter (W held to walk would stop walking). */
+#ifdef XBOXRECOMP_SDL3
+    /* SDL3 starts no text input by itself (it is per window there) */
+#else
     SDL_StopTextInput();
+#endif
 }
 
 /* RECOMP_KEY_TRACE: each key-down as it arrives, the first 40, the same
@@ -146,28 +150,28 @@ void xbox_InputSdlEvent(const SDL_Event *ev)
         /* Cmd+key is an app shortcut (Cmd-Tab, Cmd-H, Cmd-Q), not a game
          * key. Cmd itself releases whatever is held, which is what the
          * shortcut that follows expects; key-ups still apply below. */
-        if (ev->key.keysym.sym == SDLK_LGUI || ev->key.keysym.sym == SDLK_RGUI) {
+        if (XBR_KEYSYM(ev) == SDLK_LGUI || XBR_KEYSYM(ev) == SDLK_RGUI) {
             xbox_InputKeysClear();
             return;
         }
-        if (ev->key.keysym.mod & KMOD_GUI)
+        if (XBR_KEYMOD(ev) & KMOD_GUI)
             return;
-        vk = xbox_InputSdlKeyToVk(ev->key.keysym.sym);
+        vk = xbox_InputSdlKeyToVk(XBR_KEYSYM(ev));
         if (vk) {
             xbox_InputKeySet(vk, 1);
             trace_down(vk);
         }
         /* A Shift, Ctrl or Alt is both keys, the side's and either side's,
          * as on the Win32 window, so "lshift" and "shift" both bind. */
-        vk = xbox_InputSdlKeyToSideVk(ev->key.keysym.sym);
+        vk = xbox_InputSdlKeyToSideVk(XBR_KEYSYM(ev));
         if (vk)
             xbox_InputKeySet(vk, 1);
         return;
     case SDL_KEYUP:
-        vk = xbox_InputSdlKeyToVk(ev->key.keysym.sym);
+        vk = xbox_InputSdlKeyToVk(XBR_KEYSYM(ev));
         if (vk)
             xbox_InputKeySet(vk, 0);
-        vk = xbox_InputSdlKeyToSideVk(ev->key.keysym.sym);
+        vk = xbox_InputSdlKeyToSideVk(XBR_KEYSYM(ev));
         if (vk)
             xbox_InputKeySet(vk, 0);
         return;
@@ -180,6 +184,13 @@ void xbox_InputSdlEvent(const SDL_Event *ev)
         if (vk)
             xbox_InputKeySet(vk, ev->type == SDL_MOUSEBUTTONDOWN);
         return;
+#ifdef XBOXRECOMP_SDL3
+    case SDL_EVENT_WINDOW_FOCUS_LOST:
+    case SDL_EVENT_WINDOW_HIDDEN:
+    case SDL_EVENT_WINDOW_MINIMIZED:
+        xbox_InputKeysClear();      /* as SDL2's window events below */
+        return;
+#else
     case SDL_WINDOWEVENT:
         /* SDL sends keys only to the focused window, so there is no focus
          * check on the way in; on the way out a held key would stay held
@@ -189,5 +200,6 @@ void xbox_InputSdlEvent(const SDL_Event *ev)
             || ev->window.event == SDL_WINDOWEVENT_MINIMIZED)
             xbox_InputKeysClear();
         return;
+#endif
     }
 }

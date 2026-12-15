@@ -74,8 +74,10 @@ static VkImageView depth_view(Depth *d)
         depth_resolve_raw(d);
         restore_targets();
     }
-    if (d != s_cur_depth)
+    if (d != s_cur_depth) {
+        vkr_image_sampled(d->tex);      /* out of its attachment layout (vk_core.c dlay) */
         return d->srv;
+    }
     if (!d->snapshot) {
         /* the same depth image (its format, after vk_core's D24S8 fallback), sampled only */
         d->snapshot = vkr_image_create(d->tex->w, d->tex->h, 1, 1, d->tex->format,
