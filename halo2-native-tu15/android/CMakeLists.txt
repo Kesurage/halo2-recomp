@@ -38,6 +38,10 @@ set(XBOXRECOMP_BUILD_D3D8 OFF CACHE BOOL "" FORCE)
 include_directories(${XBOXRECOMP_DIR}/src/d3d)
 # bionic's FORTIFY memcpy/memset are overloadable and reject the volatile guest pointers (XBOX_PTR) the code passes
 string(APPEND CMAKE_C_FLAGS " -U_FORTIFY_SOURCE")
+# System Link runs one simulation on every machine (the game checks an update seed each tick): the maths must round
+# like the x86 builds. Clang on arm64 fuses a*b+c into one fmadd (one rounding, not two) unless told not to.
+string(APPEND CMAKE_C_FLAGS " -ffp-contract=off")
+string(APPEND CMAKE_CXX_FLAGS " -ffp-contract=off")
 # line tables only (no code change; the APK copy is stripped): simpleperf names inlined functions and lines
 string(APPEND CMAKE_C_FLAGS " -gline-tables-only")
 string(APPEND CMAKE_CXX_FLAGS " -gline-tables-only")
@@ -80,6 +84,8 @@ endif()
 add_library(h2_gen OBJECT ${H2_GEN_SOURCES})
 target_include_directories(h2_gen PRIVATE ${H2_ROOT}/src ${H2_RECOMP_DIR} ${H2_RECOMP_DIR}/gen ${XBOXRECOMP_DIR}/include ${XBOXRECOMP_DIR}/src)
 target_compile_options(h2_gen PRIVATE -w -include stdint.h)
+# bionic's atan2 rounds differently from glibc's and the Windows CRT's: System Link splits (det_math.c)
+target_compile_definitions(h2_gen PRIVATE atan2=h2_det_atan2)
 
 set(H2_SERVER_SOURCES
     ${H2_ROOT}/src/recomp_manual.c
@@ -182,6 +188,7 @@ static const unsigned long long TP_BYTES[TP_PARTS] = { ${_tp_bytes}};
 ")
     set(LZMA_DIR ${H2_ROOT}/third_party/lzma)
     add_library(main SHARED ${H2_SERVER_SOURCES} ${CMAKE_CURRENT_SOURCE_DIR}/app_android.c ${CMAKE_CURRENT_SOURCE_DIR}/app_menu.c
+        ${CMAKE_CURRENT_SOURCE_DIR}/det_math.c
         ${CMAKE_CURRENT_SOURCE_DIR}/app_texpack.c
         ${LZMA_DIR}/7zArcIn.c ${LZMA_DIR}/7zBuf.c ${LZMA_DIR}/7zCrc.c ${LZMA_DIR}/7zCrcOpt.c ${LZMA_DIR}/7zDec.c
         ${LZMA_DIR}/7zStream.c ${LZMA_DIR}/7zAlloc.c ${LZMA_DIR}/7zFile.c ${LZMA_DIR}/LzmaDec.c ${LZMA_DIR}/Lzma2Dec.c
