@@ -251,7 +251,18 @@ static SDL_GameController *controller_for_port_locked(DWORD port)
     SDL_GameController *controller = g_pads[port];
 
     if (!controller || !SDL_GameControllerGetAttached(controller)) {
-        refresh_controllers_locked();
+        /* An empty port is asked about many times a frame. A scan asks SDL whether each joystick is a game
+         * controller, a search of its whole mapping list: on the Powkiddy X55 (Cortex-A55) 67,000 compares a
+         * second (2026-12-14). So scan when the joystick count changes or a second has passed, not on each ask. */
+        static int last_count = -1;
+        static Uint32 last_scan;
+        int count = SDL_NumJoysticks();
+        Uint32 now = SDL_GetTicks();
+        if (controller || count != last_count || now - last_scan >= 1000u) {
+            last_count = count;
+            last_scan = now;
+            refresh_controllers_locked();
+        }
         controller = g_pads[port];
     }
     g_controller_connected[port] =
@@ -296,7 +307,48 @@ void xbox_InputInit(void)
     SDL_UnlockJoysticks();
 }
 
+/* Held input (an app's own menu over the game, e.g. the Android settings menu): 1 = every port reads as a
+ * connected pad with nothing pressed; 2 = the same until all of a port's buttons, triggers and sticks are let go
+ * (the press that closed the menu does not reach the game), then live again. */
+volatile int xbox_input_hold;
+static int s_hold_port[XBOX_MAX_CONTROLLERS];
+
+static int pad_idle(const XBOX_INPUT_STATE *s)
+{
+    int i;
+    if (s->Gamepad.wButtons)
+        return 0;
+    for (i = 0; i < 8; i++)
+        if (s->Gamepad.bAnalogButtons[i] > 30)
+            return 0;
+    return s->Gamepad.sThumbLX > -12000 && s->Gamepad.sThumbLX < 12000 && s->Gamepad.sThumbLY > -12000 &&
+           s->Gamepad.sThumbLY < 12000 && s->Gamepad.sThumbRX > -12000 && s->Gamepad.sThumbRX < 12000 &&
+           s->Gamepad.sThumbRY > -12000 && s->Gamepad.sThumbRY < 12000;
+}
+
+static DWORD input_get_live(DWORD dwPort, XBOX_INPUT_STATE *pState);
+
 DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
+{
+    DWORD r = input_get_live(dwPort, pState);
+    int hold = xbox_input_hold;
+    if (r != ERROR_SUCCESS || dwPort >= XBOX_MAX_CONTROLLERS)
+        return r;
+    if (hold == 1)
+        s_hold_port[dwPort] = 1;
+    if (hold == 0)
+        s_hold_port[dwPort] = 0;
+    if (s_hold_port[dwPort] && hold == 2 && pad_idle(pState))
+        s_hold_port[dwPort] = 0;
+    if (s_hold_port[dwPort]) {
+        DWORD packet = pState->dwPacketNumber;
+        memset(pState, 0, sizeof *pState);
+        pState->dwPacketNumber = packet;
+    }
+    return r;
+}
+
+static DWORD input_get_live(DWORD dwPort, XBOX_INPUT_STATE *pState)
 {
     if (dwPort >= XBOX_MAX_CONTROLLERS || !pState || xbox_input_off)
         return ERROR_DEVICE_NOT_CONNECTED;

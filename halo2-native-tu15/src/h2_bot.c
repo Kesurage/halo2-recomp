@@ -366,6 +366,13 @@ static int bot_allowed(void)
      * (Y, h2_bot.c addbot), which writes bot2..4.txt; a normal start clears those left from the last time */
     return 1;
 #endif
+#ifdef H2_APP
+    {   /* the Android app: the settings menu's Bot row (app_menu.c), changed at any time */
+        extern int g_app_bot;
+        (void)v;
+        return g_app_bot;
+    }
+#endif
     if (v < 0) {
         extern int h2_server_on(void);
         const char *env = getenv("H2_BOT");
@@ -7463,8 +7470,10 @@ static int bots_hidden(void)
     static int keep = -1, last = -1;
     uint32_t g = MEM32(0x4F54F0);
     int u, n = 0, on = 0;
+    static int bench = -1;      /* RECOMP_BOTS_HIDE_ALL=1 (benchmarks): a bot on pad 0 too; player 1's view stays full screen */
     if (keep < 0) { const char *e = getenv("RECOMP_BOTS_SPLIT"); keep = e && *e == '1'; }
-    if (g && !keep && !h2_bot_on_pad0() && MEM32(g + 0xC) != NONE_IDX) {
+    if (bench < 0) { const char *e = getenv("RECOMP_BOTS_HIDE_ALL"); bench = e && *e == '1'; }
+    if (g && !keep && (bench || !h2_bot_on_pad0()) && MEM32(g + 0xC) != NONE_IDX) {
         on = 1;
         for (u = 1; u < 4; u++) {
             int bot = u == 1 ? h2_bot_on_pad1() : u == 2 ? h2_bot_on_pad2() : h2_bot_on_pad3();

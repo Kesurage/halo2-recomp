@@ -2,6 +2,8 @@
 
 #include "texture_sampler.h"
 
+#ifndef VKR_NO_D3D  /* the Vulkan build: vkr_texture_sampler_info (vk/vk_helpers.c) */
+
 static D3D11_TEXTURE_ADDRESS_MODE address_mode(uint32_t address)
 {
     return address == 1 ? D3D11_TEXTURE_ADDRESS_WRAP
@@ -78,3 +80,4 @@ unsigned gpu_texture_sampler_desc(D3D11_SAMPLER_DESC *desc, uint32_t addr_u,
     }
     return warnings;
 }
+#endif /* VKR_NO_D3D */

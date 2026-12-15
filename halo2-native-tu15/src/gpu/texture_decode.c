@@ -1,16 +1,21 @@
 #define COBJMACROS
 #include <windows.h>
+#ifndef VKR_NO_D3D  /* the Vulkan build has its GPU half in vk/vk_helpers.c */
 #include <d3d11.h>
 #include <d3dcompiler.h>
+#endif
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "d3d/d3d8_swizzle.h"
+#ifndef VKR_NO_D3D
 #include "d3d11_device_status.h"
+#endif
 #include "texture_decode.h"
 
+#ifndef VKR_NO_D3D
 static const char s_decode_hlsl[] =
 "ByteAddressBuffer src : register(t0);\n"
 "ByteAddressBuffer palette : register(t1);\n"
@@ -80,6 +85,7 @@ static const char s_decode_hlsl[] =
 "  }\n"
 "  dst[id] = float4(r, g, b, a) / 255.0f;\n"
 "}\n";
+#endif /* VKR_NO_D3D */
 
 static unsigned texel_bytes(uint32_t format)
 {
@@ -336,6 +342,7 @@ int gpu_texture_decode_p8_cpu(const GpuTextureLayout *layout, unsigned face,
                                        output, output_texels);
 }
 
+#ifndef VKR_NO_D3D  /* GPU decode (D3D11); the Vulkan build: vk/vk_helpers.c */
 static int init_decoder(GpuTextureDecoder *decoder, ID3D11Device *device)
 {
     ID3DBlob *code = NULL, *errors = NULL;
@@ -557,3 +564,4 @@ failed:
     if (input) ID3D11Buffer_Release(input);
     return 0;
 }
+#endif /* VKR_NO_D3D */

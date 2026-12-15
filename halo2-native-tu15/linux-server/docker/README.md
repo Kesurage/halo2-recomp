@@ -103,6 +103,28 @@ The host's firewall must let UDP 30740 in (System Link) and TCP 8080 (web page, 
 from another machine). Players on the internet reach the server over Tailscale or XLink Kai, as
 with the Windows server; see `[network]` in `data/server.ini`.
 
+## Tailscale
+
+Tailscale does not need to be installed in the container. If the host runs Tailscale (Unraid's
+Tailscale plugin, or the Linux package), mount its socket folder and the server reads the tailnet's
+peer list from it, as the Windows server does with the `tailscale` program:
+
+```sh
+docker run -d --network host -v /var/run/tailscale:/var/run/tailscale ... ghcr.io/dalves408/halo2-server
+```
+
+(the compose file and the Unraid template already have this line). The server then tells every
+online machine in the tailnet that it is there, so players on Tailscale see it in Available Games
+without typing its address, the Android app included. The log says
+`Tailscale: N online peer(s) (from the service's socket)`.
+
+- Host networking is needed for this (with br0 the container's traffic does not go through the
+  host's Tailscale).
+- The socket is somewhere else on some systems (Synology: `/var/packages/Tailscale/var/tailscaled.sock`):
+  mount that file and set `RECOMP_NET_TAILSCALE_SOCKET` to its path inside the container.
+- Without the mount the server works as before: players who find it are answered.
+- Docker Desktop (Windows, Mac) cannot reach the host's Tailscale: run the Windows server there.
+
 ## Build the image
 
 On Linux or in WSL, with Docker installed:

@@ -233,6 +233,17 @@ int gpu_pscache_init(void)
                 (unsigned long)status);
         goto unavailable;
     }
+#ifdef VKR_NO_D3D
+    /* Vulkan (Android): the compiler is glslang inside this program and the entries are SPIR-V blobs
+     * (vk_hlsl.cpp), so the identity is a tag. Change the tag whenever vk_hlsl.cpp changes what it emits,
+     * or old entries would load. */
+    (void)module; (void)length; (void)compiler;
+    {
+        static const char tag[] = "vkr-glslang-spirv-2026-12-10c";
+        if (!digest_bytes(tag, sizeof tag - 1, s_compiler_hash) || !configure_directory())
+            goto unavailable;
+    }
+#else
     module = GetModuleHandleW(L"d3dcompiler_47.dll");
     length = module ? GetModuleFileNameW(module, compiler, CACHE_PATH_CAP) : 0;
     if (!length || length >= CACHE_PATH_CAP) {
@@ -241,6 +252,7 @@ int gpu_pscache_init(void)
     }
     if (!hash_file(compiler, s_compiler_hash) || !configure_directory())
         goto unavailable;
+#endif
     s_enabled = 1;
     fprintf(stderr, "[GPU-PSCACHE] persistent combiner cache enabled\n");
     return 1;
@@ -443,4 +455,64 @@ int gpu_pscache_has(const char *source, size_t length, const char *name, const c
     wchar_t path[CACHE_PATH_CAP];
     return s_enabled && shader_key(source, length, name, entry, target, flags, key) &&
            cache_path(key, path) && GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES;
+}
+
+/* A pack of cache entries shipped with the game (Android: assets/shader_vs_pack.bin, the vertex shaders
+ * recorded in play, scripts/android_shader_pack.py): "H2SCPK1\0", a uint32 count, then per entry a uint32
+ * size and the entry file itself (header + bytecode). Each entry missing from the folder is written there;
+ * gpu_pscache_load checks every entry's key and checksum, so a stale or damaged one only compiles again.
+ * Returns how many were added. */
+int gpu_pscache_import_pack(const wchar_t *pack_path)
+{
+    static const char magic[8] = { 'H', '2', 'S', 'C', 'P', 'K', '1', 0 };
+    char head[8];
+    uint32_t count = 0, i, size;
+    int added = 0, present = 0;
+    void *buf = NULL;
+    FILE *f;
+
+    if (!s_enabled || !pack_path)
+        return 0;
+    f = _wfopen(pack_path, L"rb");
+    if (!f)
+        return 0;
+    if (fread(head, 1, 8, f) != 8 || memcmp(head, magic, 8) || fread(&count, 4, 1, f) != 1) {
+        fprintf(stderr, "[GPU-PSCACHE] shader pack: not a pack\n");
+        fclose(f);
+        return 0;
+    }
+    for (i = 0; i < count; ++i) {
+        CacheHeader *h;
+        wchar_t path[CACHE_PATH_CAP], tmp[CACHE_PATH_CAP];
+        FILE *o;
+        if (fread(&size, 4, 1, f) != 1 || size < sizeof(CacheHeader) ||
+            size > sizeof(CacheHeader) + CACHE_MAX_BLOB)
+            break;
+        free(buf);
+        if (!(buf = malloc(size)) || fread(buf, 1, size, f) != size)
+            break;
+        h = (CacheHeader *)buf;
+        if (memcmp(h->magic, s_magic, sizeof s_magic) || h->size != size - sizeof(CacheHeader) ||
+            !cache_path(h->key, path))
+            continue;
+        if (GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES) {
+            present++;
+            continue;
+        }
+        if (_snwprintf_s(tmp, CACHE_PATH_CAP, _TRUNCATE, L"%ls.pack.tmp", path) < 0 ||
+            !(o = _wfopen(tmp, L"wb")))
+            continue;
+        if (fwrite(buf, 1, size, o) == size && !fclose(o)) {
+            if (MoveFileExW(tmp, path, MOVEFILE_REPLACE_EXISTING))
+                added++;
+            else
+                DeleteFileW(tmp);
+        } else {
+            DeleteFileW(tmp);
+        }
+    }
+    free(buf);
+    fclose(f);
+    fprintf(stderr, "[GPU-PSCACHE] shader pack: %u entries, %d added, %d already here\n", count, added, present);
+    return added;
 }

@@ -139,6 +139,16 @@ static int g_span_whole_window = 0;
  * atomic: the slice is unmapped, then mapped again with MAP_FIXED_NOREPLACE,
  * and another thread's mmap could land in between. The window's map then fails
  * and says so, as it did before the span held it. */
+#if !defined(_WIN32)
+LPVOID xbox_MapOverReserved(HANDLE mapping, SIZE_T count, LPVOID baseAddr);   /* win32_compat.c */
+/* The span holds the whole window and this range lies inside it: the window can replace its slice in one step
+ * (xbox_MapOverReserved) instead of freeing it first. */
+static int span_holds(void *addr, size_t size)
+{
+    uintptr_t a = (uintptr_t)addr, lo = (uintptr_t)g_span_base;
+    return g_span_whole_window && a >= lo && a + size <= lo + g_span_size;
+}
+#endif
 static void span_release_for(void *addr, size_t size)
 {
 #if !defined(_WIN32)
@@ -193,10 +203,11 @@ static void *g_flash_memory = NULL;
  * twice. See the tiled aperture below for why that matters.
  */
 static HANDLE g_contig_mapping = NULL;
-#ifdef _WIN32
+/* A read-only second view of the contiguous section, for the GPU back end's texture compares (still readable
+ * where the guest decommitted pages). POSIX too since 2026-12-11: without it every compare reported a change and
+ * the renderer re-copied and compared each texture in full at every use (~40% of the Android render thread). */
 static const uint8_t *g_contig_gpu_view;
 static SRWLOCK g_contig_gpu_view_lock = SRWLOCK_INIT;
-#endif
 
 /* Windows: one reservation for the whole guest address space.
  *
@@ -337,6 +348,10 @@ static void *layout_map_view(HANDLE mapping, size_t size, void *addr)
                                 NULL, 0);
     }
 #endif
+#if !defined(_WIN32)
+    if (span_holds(addr, size))
+        return xbox_MapOverReserved(mapping, size, addr);
+#endif
     span_release_for(addr, size);
     return MapViewOfFileEx(mapping, FILE_MAP_ALL_ACCESS, 0, 0, size, addr);
 }
@@ -369,6 +384,10 @@ static void *layout_commit_at(void *addr, size_t size)
             return NULL;
         return VirtualAlloc(addr, size, MEM_COMMIT, PAGE_READWRITE);
     }
+#endif
+#if !defined(_WIN32)
+    if (span_holds(addr, size))
+        return xbox_MapOverReserved(NULL, size, addr);
 #endif
     span_release_for(addr, size);
     return VirtualAlloc(addr, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
@@ -939,8 +958,8 @@ int xbox_PosixMmioFault(void *ucv, uintptr_t fault)
             && apu_hook_handle_mmio_posix(ucv, fault, va, 0);
     if (xbox_Ac97PosixFault(ucv, fault))
         return 1;
-#if defined(__x86_64__) && defined(__linux__)
-    if (xbox_NvnetOwnsAddress(va))          /* the NIC (nvnet.c): System Link on the Linux server */
+#if (defined(__x86_64__) || defined(__aarch64__)) && defined(__linux__)
+    if (xbox_NvnetOwnsAddress(va))          /* the NIC (nvnet.c): System Link on the Linux server (and Android arm64) */
         return xbox_NvnetHandleMmio(ucv, va);
 #endif
     if (xbox_OhciOwnsAddress(va))
@@ -1897,6 +1916,14 @@ ptrdiff_t g_xbox_mem_offset = 0;
  * nothing breaks before the title is loaded. */
 uint32_t g_xbox_image_lo = 0;
 uint32_t g_xbox_image_hi = 0;
+/* Bumped after any change to what a physical page resolves to for a device (a contiguous allocation or free, a
+ * heap page named or freed, the image range): mcpx_apu_phys caches its per-page answer under this number. */
+volatile uint32_t g_xbox_phys_map_gen = 1;
+#if defined(_MSC_VER)
+#  define PHYS_GEN_BUMP() _InterlockedIncrement((volatile long *)&g_xbox_phys_map_gen)
+#else
+#  define PHYS_GEN_BUMP() __atomic_add_fetch(&g_xbox_phys_map_gen, 1u, __ATOMIC_RELEASE)
+#endif
 
 /* Toolkit region placement (xbox_memory_layout.h). The initial values are the
  * small-image layout; xbox_MemoryLayoutInit recomputes them from the image. */
@@ -2904,7 +2931,16 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
             g_span_whole_window = 1;
         }
         g_span_base = VirtualAlloc(NULL, g_span_size, MEM_RESERVE, PAGE_NOACCESS);
-        if (g_span_base) {
+        if (g_span_base && g_span_whole_window) {
+            /* RAM replaces the span's first slice in one step (see span_holds) */
+            g_memory_base = xbox_MapOverReserved(g_mapping_handle, g_memory_size, g_span_base);
+            if (!g_memory_base) {
+                VirtualFree(g_span_base, g_span_size, MEM_RELEASE);
+                g_span_base = NULL;
+                g_span_size = 0;
+                g_span_whole_window = 0;
+            }
+        } else if (g_span_base) {
             VirtualFree(g_span_base, g_memory_size, MEM_RELEASE);
             g_memory_base = MapViewOfFileEx(g_mapping_handle,
                                             FILE_MAP_ALL_ACCESS, 0, 0,
@@ -3147,6 +3183,7 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
                 g_xbox_image_lo = sec_va;
             if (sec_va + sec_vsize > g_xbox_image_hi)
                 g_xbox_image_hi = sec_va + sec_vsize;
+            PHYS_GEN_BUMP();
 
             /* Executable sections define the range indirect calls may target.
              * XBE section flag 0x04 is EXECUTABLE. */
@@ -3451,15 +3488,26 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
             ? layout_map_view(g_contig_mapping, XBOX_CONTIG_SIZE,
                               (LPVOID)contig_native)
             : NULL;
-#ifdef _WIN32
         const char *gpu_read = getenv("RECOMP_GPU_PHYSICAL_TEXTURE_READS");
         if (g_contig_memory && gpu_read && strcmp(gpu_read, "1") == 0) {
             AcquireSRWLockExclusive(&g_contig_gpu_view_lock);
             g_contig_gpu_view = MapViewOfFile(g_contig_mapping, FILE_MAP_READ, 0, 0,
                                               XBOX_CONTIG_SIZE);
             ReleaseSRWLockExclusive(&g_contig_gpu_view_lock);
+            fprintf(stderr, "  GPU texture view: %s\n", g_contig_gpu_view ? "mapped" : "not mapped");
+            if (g_contig_gpu_view) {    /* the view must show the window's bytes (a shared mapping), else no view */
+                volatile uint8_t *w = (volatile uint8_t *)g_contig_memory + XBOX_CONTIG_SIZE - 1;
+                uint8_t was = *w, ok;
+                *w = (uint8_t)(was ^ 0x5A);
+                ok = g_contig_gpu_view[XBOX_CONTIG_SIZE - 1] == (uint8_t)(was ^ 0x5A);
+                *w = was;
+                if (!ok) {
+                    fprintf(stderr, "  GPU texture view does not share the window's bytes: not used\n");
+                    UnmapViewOfFile(g_contig_gpu_view);
+                    g_contig_gpu_view = NULL;
+                }
+            }
         }
-#endif
         if (!g_contig_memory)
             g_contig_memory = layout_commit_at((LPVOID)contig_native,
                                                XBOX_CONTIG_SIZE);
@@ -4470,6 +4518,7 @@ static void contig_take(uint32_t first, uint32_t n)
         g_contig_peak_pages = g_contig_pages_in_use;
     if (end > g_contig_high)
         g_contig_high = end;
+    PHYS_GEN_BUMP();
     while (g_contig_first_free < CONTIG_PAGES
            && g_contig_used[g_contig_first_free])
         g_contig_first_free++;
@@ -4643,6 +4692,7 @@ int xbox_ContiguousFree(uint32_t va)
     memset(&g_contig_used[first], 0, n);
     memset(&g_contig_owner[first], 0, n * sizeof g_contig_owner[0]);
     g_contig_len[first] = 0;
+    PHYS_GEN_BUMP();
     g_contig_pages_in_use -= n;
     if (first < g_contig_first_free)
         g_contig_first_free = first;
@@ -4688,7 +4738,6 @@ uint32_t xbox_ContiguousBlockSize(uint32_t va)
 
 int xbox_ContiguousGpuBytesEqual(uint32_t physical, const void *snapshot, size_t bytes)
 {
-#ifdef _WIN32
     int equal = 0;
     if (!snapshot || !bytes || physical >= XBOX_CONTIG_SIZE ||
         bytes > XBOX_CONTIG_SIZE - physical)
@@ -4698,19 +4747,12 @@ int xbox_ContiguousGpuBytesEqual(uint32_t physical, const void *snapshot, size_t
         equal = memcmp(g_contig_gpu_view + physical, snapshot, bytes) == 0;
     ReleaseSRWLockShared(&g_contig_gpu_view_lock);
     return equal;
-#else
-    (void)physical;
-    (void)snapshot;
-    (void)bytes;
-    return 0;
-#endif
 }
 
 /* Like xbox_ContiguousGpuBytesEqual, but compares only 16 spread 32-byte pieces and the last
  * 32 bytes: a cheap per-frame check for a texture that has stayed unchanged (2026-11-26). */
 int xbox_ContiguousGpuBytesSampleEqual(uint32_t physical, const void *snapshot, size_t bytes)
 {
-#ifdef _WIN32
     int equal = 1, i;
     const uint8_t *s = (const uint8_t *)snapshot;
     if (!snapshot || !bytes || physical >= XBOX_CONTIG_SIZE ||
@@ -4730,12 +4772,6 @@ int xbox_ContiguousGpuBytesSampleEqual(uint32_t physical, const void *snapshot, 
     }
     ReleaseSRWLockShared(&g_contig_gpu_view_lock);
     return equal;
-#else
-    (void)physical;
-    (void)snapshot;
-    (void)bytes;
-    return 0;
-#endif
 }
 
 /* Writes the host side makes into guest RAM (file reads, the GPU back end's clears and
@@ -4857,7 +4893,7 @@ static int heap_block_at(uint32_t va)
 void xbox_PhysNoteRamName(uint32_t va)
 {
     if (va >= XBOX_HEAP_BASE && va < XBOX_HEAP_TOP && va < XBOX_CONTIG_SIZE) {
-        int i;
+        int i, changed = !g_phys_ram_named[va / CONTIG_PAGE];
         g_phys_ram_named[va / CONTIG_PAGE] = 1;
         /* The block too: a page can hold the end of a window buffer and the
          * start of a heap block the title named, and only the block says
@@ -4865,9 +4901,15 @@ void xbox_PhysNoteRamName(uint32_t va)
          * under the shared lock: nothing moves the table meanwhile. */
         AcquireSRWLockShared(&g_heap_lock);
         i = heap_block_at(va);
-        if (i >= 0 && !g_heap_blocks[i].free)
+        if (i >= 0 && !g_heap_blocks[i].free && !g_heap_blocks[i].named) {
             g_heap_blocks[i].named = 1;
+            changed = 1;
+        }
         ReleaseSRWLockShared(&g_heap_lock);
+        /* Only a real change: DirectSound names the same buffers again and again, and each bump empties
+         * mcpx_apu_phys's page cache. */
+        if (changed)
+            PHYS_GEN_BUMP();
     }
 }
 
@@ -4882,6 +4924,28 @@ void xbox_PhysNoteRamName(uint32_t va)
  * opening scene. Here a named page only counts for the bytes inside a live
  * block that was named. Bytes the heap table does not place in a block keep
  * the page's answer, as before. */
+/* Whether the page holding pa was named at all (the page map, before xbox_PhysRamNamedAt's byte precision). */
+int xbox_PhysRamPageNamed(uint32_t pa)
+{
+    return pa < XBOX_CONTIG_SIZE && g_phys_ram_named[pa / CONTIG_PAGE];
+}
+
+/* Whether all of pa's page lies inside one live heap block the title named: every byte of it is RAM by
+ * xbox_PhysRamNamedAt, until that block is freed (which unnames its pages and bumps g_xbox_phys_map_gen). */
+int xbox_PhysRamPageWholeNamed(uint32_t pa)
+{
+    uint32_t ps = pa & ~(CONTIG_PAGE - 1u);
+    int i, whole;
+    if (pa >= XBOX_CONTIG_SIZE || !g_phys_ram_named[pa / CONTIG_PAGE])
+        return 0;
+    AcquireSRWLockShared(&g_heap_lock);
+    i = heap_block_at(ps);
+    whole = i >= 0 && !g_heap_blocks[i].free && g_heap_blocks[i].named
+         && (uint64_t)g_heap_blocks[i].addr + g_heap_blocks[i].size >= (uint64_t)ps + CONTIG_PAGE;
+    ReleaseSRWLockShared(&g_heap_lock);
+    return whole;
+}
+
 int xbox_PhysRamNamedAt(uint32_t pa)
 {
     int i, named;
@@ -4933,6 +4997,7 @@ static void heap_forget_ram_names(int m)
         last = (int64_t)CONTIG_PAGES - 1;
     for (int64_t p = first; p <= last; p++)
         g_phys_ram_named[p] = 0;
+    PHYS_GEN_BUMP();
 }
 
 const volatile uint8_t *xbox_PhysRamNameMap(void)
@@ -5231,6 +5296,8 @@ void xbox_HeapFree(uint32_t xbox_va)
         if (g_heap_blocks[i].addr != xbox_va || g_heap_blocks[i].free) {
             continue;
         }
+        if (g_heap_blocks[i].named)
+            PHYS_GEN_BUMP();    /* its pages may be cached as RAM (mcpx_apu_phys) */
         g_heap_blocks[i].free = 1; g_heap_blocks[i].named = 0;
         if (++matched % 512 == 0) {
             fprintf(stderr, "  [HEAP] frees=%d matched=%d blocks=%d\n",

@@ -30,6 +30,15 @@
  *     broadcast of ours reaches is sent every frame directly while it is active
  *     (PEER_QUIET_MS), so a dedicated server in Docker (no VPN tool inside) answers a
  *     Tailscale player who found it.
+ * Without the tool (2026-12-14):
+ *   - Linux, Docker: the Tailscale service's own socket (/var/run/tailscale/tailscaled.sock, or
+ *     RECOMP_NET_TAILSCALE_SOCKET) gives the same peer list (LocalAPI /localapi/v0/status), so a server in a
+ *     container needs only that folder mounted from its host, not Tailscale inside it;
+ *   - "I'm here" (HELLO_MAGIC + our MAC, every HELLO_MS) goes to every single machine we send to (the tools' peers,
+ *     the peers setting, the remembered ones), so a machine that has no list (Android: one app cannot read another's)
+ *     hears of us and answers us directly like any machine heard over a VPN;
+ *   - RECOMP_NET_PEERS_FILE (the Android app sets it): the machines heard over a VPN are remembered there (the last
+ *     SEEN_MAX) and searched from the start next time; nvlink_set_extra_peers: the app's "Server address" setting.
  * One path per machine: a machine heard on two paths (the LAN and a VPN) is taken
  * from the first only while it stays fresh (LAN_FRESH_MS), a broadcast path before a
  * routed one, so no frame is delivered twice.
@@ -80,6 +89,12 @@ typedef int nvl_socklen;
 #include <net/if.h>
 #include <unistd.h>
 #include <errno.h>
+#include <sys/stat.h>
+#if !defined(__ANDROID__)
+#include <sys/un.h>
+#include <sys/time.h>
+#define NVL_TS_SOCKET 1                         /* the Tailscale service's socket (Linux; Android apps cannot reach it) */
+#endif
 typedef int SOCKET;
 typedef socklen_t nvl_socklen;
 #define INVALID_SOCKET (-1)
@@ -97,9 +112,24 @@ typedef socklen_t nvl_socklen;
 #define LINK_MAX_DEST 64
 #define TS_MAX_PEERS 48
 
+#define HELLO_MAGIC "XBLH"                     /* "I'm here": the magic + the sender's MAC, nothing else */
+#define HELLO_MS 10000
+#define SEEN_MAX 8
+
 static SOCKET s_sock = INVALID_SOCKET;
 static struct sockaddr_in s_dest[LINK_MAX_DEST];
+static unsigned char s_dest_uni[LINK_MAX_DEST];   /* 1: one machine (not a broadcast): gets the hello */
 static int s_ndest;
+static CRITICAL_SECTION s_dest_lock;           /* s_dest while scan_dests rebuilds it (the hello reads it elsewhere) */
+static volatile LONG s_dest_ready;
+static char *volatile s_extra_peers;           /* nvlink_set_extra_peers (host[:port],...) */
+/* Machines heard over a routed VPN, remembered in s_seen_path (RECOMP_NET_PEERS_FILE), newest first; under s_peer_lock */
+static uint32_t s_seen_ip[SEEN_MAX];
+static unsigned short s_seen_port[SEEN_MAX];
+static int s_seen_n;
+static char s_seen_path[1024];
+static CRITICAL_SECTION s_peer_lock;           /* (defined with the machines heard, below) */
+static volatile LONG s_peer_ready;
 static uint8_t s_mac[6];
 static unsigned short s_port = 30740;
 static DWORD s_last_scan;
@@ -199,6 +229,71 @@ static int ts_find(const char *name, char *out, size_t n)
     }
     return 0;
 }
+
+#if defined(NVL_TS_SOCKET)
+/* The Tailscale service's socket: RECOMP_NET_TAILSCALE_SOCKET, else where Linux installs put it (a container gets
+ * it by mounting the host's /var/run/tailscale). NULL: none here. */
+static const char *ts_sock_path(void)
+{
+    const char *e = getenv("RECOMP_NET_TAILSCALE_SOCKET");
+    struct stat st;
+    if (e && *e) return stat(e, &st) == 0 && S_ISSOCK(st.st_mode) ? e : NULL;
+    if (stat("/var/run/tailscale/tailscaled.sock", &st) == 0 && S_ISSOCK(st.st_mode)) return "/var/run/tailscale/tailscaled.sock";
+    if (stat("/run/tailscale/tailscaled.sock", &st) == 0 && S_ISSOCK(st.st_mode)) return "/run/tailscale/tailscaled.sock";
+    return NULL;
+}
+
+/* GET /localapi/v0/status from the service (the JSON `tailscale status --json` prints): its body (malloc'd) or NULL.
+ * HTTP/1.0, so the answer is one plain body and the service closes the connection after it. *err: why not. */
+static char *ts_sock_status(const char *path, const char **err)
+{
+    static const char req[] = "GET /localapi/v0/status HTTP/1.0\r\nHost: local-tailscaled.sock\r\n"
+                              "Sec-Tailscale: localapi\r\n\r\n";
+    struct sockaddr_un sa;
+    struct timeval tv = { 5, 0 };
+    char *out = NULL, *body;
+    size_t len = 0, cap = 0;
+    int fd;
+    *err = "cannot open it";
+    if ((fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0)) < 0) return NULL;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+    memset(&sa, 0, sizeof sa);
+    sa.sun_family = AF_UNIX;
+    snprintf(sa.sun_path, sizeof sa.sun_path, "%s", path);
+    if (connect(fd, (struct sockaddr *)&sa, sizeof sa) != 0 || send(fd, req, sizeof req - 1, MSG_NOSIGNAL) != (ssize_t)(sizeof req - 1)) {
+        *err = errno == EACCES ? "no permission" : "cannot connect";
+        close(fd);
+        return NULL;
+    }
+    for (;;) {
+        ssize_t got;
+        if (len + 4097 > cap) {
+            char *n;
+            cap = (len + 4097) * 2;
+            if (cap > 8u * 1024 * 1024) break;
+            if (!(n = (char *)realloc(out, cap))) break;
+            out = n;
+        }
+        got = recv(fd, out + len, 4096, 0);
+        if (got <= 0) break;
+        len += (size_t)got;
+    }
+    close(fd);
+    if (!out) return NULL;
+    out[len] = 0;
+    *err = "unexpected answer";
+    if (strncmp(out, "HTTP/1.", 7) != 0 || strncmp(out + 8, " 200", 4) != 0 || !(body = strstr(out, "\r\n\r\n"))) {
+        if (!strncmp(out, "HTTP/1.", 7) && strstr(out, " 403 ")) *err = "refused (403)";
+        free(out);
+        return NULL;
+    }
+    body += 4;
+    memmove(out, body, strlen(body) + 1);
+    *err = NULL;
+    return out;
+}
+#endif
 #else
 static char *ts_run(const char *exe)
 {
@@ -405,13 +500,34 @@ static DWORD WINAPI ts_thread(LPVOID unused)
             continue;
         }
         if ((up & VPN_TAILSCALE) && !ts_missing) {
-            if (vpn_find_exe("Tailscale", "tailscale", exe, sizeof exe)) {
+            int have_exe = vpn_find_exe("Tailscale", "tailscale", exe, sizeof exe);
+#if defined(NVL_TS_SOCKET)
+            const char *sp = have_exe ? NULL : ts_sock_path();
+#else
+            const char *sp = NULL;
+#endif
+            if (have_exe) {
                 char *json = ts_run(exe);
                 k = 0;
                 if (json) { k = ts_parse(json, ip + n, TS_MAX_PEERS - n); free(json); }
                 n += k;
                 if (k != last_ts) fprintf(stderr, "  [NVNET] Tailscale: %d online peer(s)\n", k);
                 last_ts = k;
+            } else if (sp) {                    /* no tool (a container): the host's Tailscale service, by its socket */
+#if defined(NVL_TS_SOCKET)
+                static const char *last_err;
+                const char *err = NULL;
+                char *json = ts_sock_status(sp, &err);
+                k = 0;
+                if (json) { k = ts_parse(json, ip + n, TS_MAX_PEERS - n); free(json); }
+                n += k;
+                if (err && err != last_err)
+                    fprintf(stderr, "  [NVNET] Tailscale: the service's socket %s: %s; players who find us are answered\n", sp, err);
+                else if (!err && (k != last_ts || last_err))
+                    fprintf(stderr, "  [NVNET] Tailscale: %d online peer(s) (from the service's socket)\n", k);
+                last_err = err;
+                last_ts = k;
+#endif
             } else {                            /* adapter without the command-line tool: players reach us, we answer */
                 fprintf(stderr, "  [NVNET] Tailscale: adapter is up but its command-line tool was not found: players who "
                                 "find this PC are answered; to find theirs, add them to [network] peers=\n");
@@ -459,7 +575,7 @@ static void ts_seen(int up)
         SetEvent(s_ts_wake);
 }
 
-static void add_dest(uint32_t addr_be, unsigned short port)
+static void add_dest_uni(uint32_t addr_be, unsigned short port, int uni)
 {
     int i;
     for (i = 0; i < s_ndest; i++)
@@ -471,7 +587,99 @@ static void add_dest(uint32_t addr_be, unsigned short port)
     s_dest[s_ndest].sin_family = AF_INET;
     s_dest[s_ndest].sin_addr.s_addr = addr_be;
     s_dest[s_ndest].sin_port = htons(port);
+    s_dest_uni[s_ndest] = (unsigned char)uni;
     s_ndest++;
+}
+static void add_dest(uint32_t addr_be, unsigned short port) { add_dest_uni(addr_be, port, 0); }
+
+/* "host[:port],..." (the peers setting, the app's server address): each one a destination */
+static void add_peer_list(const char *peers)
+{
+    char buf[1024], *tok, *ctx = NULL;
+    if (!peers || !*peers) return;
+    strncpy(buf, peers, sizeof buf - 1); buf[sizeof buf - 1] = 0;
+    for (tok = strtok_s(buf, ",; ", &ctx); tok; tok = strtok_s(NULL, ",; ", &ctx)) {
+        char *colon = strrchr(tok, ':');
+        unsigned short port = s_port;
+        struct addrinfo hints, *res = NULL;
+        if (colon) { *colon = 0; if (atoi(colon + 1) > 0 && atoi(colon + 1) < 65536) port = (unsigned short)atoi(colon + 1); }
+        memset(&hints, 0, sizeof hints);
+        hints.ai_family = AF_INET; hints.ai_socktype = SOCK_DGRAM;
+        if (getaddrinfo(tok, NULL, &hints, &res) == 0 && res) {
+            add_dest_uni(((struct sockaddr_in *)res->ai_addr)->sin_addr.s_addr, port, 1);
+            freeaddrinfo(res);
+        }
+    }
+}
+
+void nvlink_set_extra_peers(const char *peers)
+{
+    char *n = peers && *peers ? strdup(peers) : NULL;
+    /* the old string is kept (a few bytes, once per change): scan_dests on another thread may be reading it */
+    s_extra_peers = n;
+    s_last_scan = GetTickCount() - 20000;      /* rescan at the next frame sent */
+}
+
+/* ---- remembered machines (RECOMP_NET_PEERS_FILE): "a.b.c.d:port" a line, newest first ---- */
+static void seen_load(void)
+{
+    const char *p = getenv("RECOMP_NET_PEERS_FILE");
+    FILE *f;
+    char line[128];
+    s_seen_n = 0;
+    s_seen_path[0] = 0;
+    if (!p || !*p || strlen(p) >= sizeof s_seen_path) return;
+    strcpy(s_seen_path, p);
+    if (!(f = fopen(p, "r"))) return;
+    while (s_seen_n < SEEN_MAX && fgets(line, sizeof line, f)) {
+        char *colon = strrchr(line, ':');
+        struct in_addr a;
+        int port = 0;
+        if (colon) { *colon = 0; port = atoi(colon + 1); }
+        if (port <= 0 || port >= 65536 || inet_pton(AF_INET, line, &a) != 1) continue;
+        s_seen_ip[s_seen_n] = a.s_addr;
+        s_seen_port[s_seen_n] = htons((unsigned short)port);
+        s_seen_n++;
+    }
+    fclose(f);
+    if (s_seen_n) fprintf(stderr, "  [NVNET] %d machine(s) remembered from earlier games over a VPN: searched too\n", s_seen_n);
+}
+
+/* under s_peer_lock: 1 = new (the caller saves the list) */
+static int seen_add(uint32_t ip, unsigned short port)
+{
+    int i;
+    if (!s_seen_path[0] || !ip) return 0;
+    for (i = 0; i < s_seen_n; i++)
+        if (s_seen_ip[i] == ip && s_seen_port[i] == port) return 0;
+    if (s_seen_n < SEEN_MAX) s_seen_n++;
+    memmove(s_seen_ip + 1, s_seen_ip, sizeof s_seen_ip[0] * (size_t)(s_seen_n - 1));
+    memmove(s_seen_port + 1, s_seen_port, sizeof s_seen_port[0] * (size_t)(s_seen_n - 1));
+    s_seen_ip[0] = ip;
+    s_seen_port[0] = port;
+    return 1;
+}
+
+static void seen_save(void)
+{
+    uint32_t ip[SEEN_MAX];
+    unsigned short port[SEEN_MAX];
+    char tmp[1100];
+    int i, n;
+    FILE *f;
+    EnterCriticalSection(&s_peer_lock);
+    n = s_seen_n;
+    memcpy(ip, s_seen_ip, sizeof ip);
+    memcpy(port, s_seen_port, sizeof port);
+    LeaveCriticalSection(&s_peer_lock);
+    snprintf(tmp, sizeof tmp, "%s.tmp", s_seen_path);
+    if (!(f = fopen(tmp, "w"))) return;
+    for (i = 0; i < n; i++) {
+        uint32_t a = ntohl(ip[i]);
+        fprintf(f, "%u.%u.%u.%u:%u\n", a >> 24, (a >> 16) & 255, (a >> 8) & 255, a & 255, ntohs(port[i]));
+    }
+    if (fclose(f) == 0) rename(tmp, s_seen_path);
+    else remove(tmp);
 }
 
 /* Every up IPv4 interface's directed broadcast, then the configured peers.
@@ -485,6 +693,7 @@ static void scan_dests(void)
 #if !defined(_WIN32)
     struct ifaddrs *ifs = NULL, *a;
 
+    if (s_dest_ready) EnterCriticalSection(&s_dest_lock);   /* left at the end */
     s_ndest = 0;
     if (getifaddrs(&ifs) == 0) {
         for (a = ifs; a; a = a->ifa_next) {
@@ -518,6 +727,7 @@ static void scan_dests(void)
     IP_ADAPTER_ADDRESSES *aa = NULL, *a;
     int tries;
 
+    if (s_dest_ready) EnterCriticalSection(&s_dest_lock);   /* left at the end */
     s_ndest = 0;
     for (tries = 0; tries < 3; tries++) {
         ULONG r;
@@ -567,33 +777,30 @@ static void scan_dests(void)
         s_nnet = nnet;
         LeaveCriticalSection(&s_net_lock);
     }
+#if defined(NVL_TS_SOCKET)
+    if (s_ts_allowed && ts_sock_path())
+        ts_up |= VPN_TAILSCALE;                 /* a container with the host's Tailscale socket (no tailscale0 inside it) */
+#endif
     ts_seen(ts_up);
     if (s_ndest == 0)
         add_dest(htonl(INADDR_BROADCAST), s_port);
-    if (peers && *peers) {
-        char buf[1024], *tok, *ctx = NULL;
-        strncpy(buf, peers, sizeof buf - 1); buf[sizeof buf - 1] = 0;
-        for (tok = strtok_s(buf, ",; ", &ctx); tok; tok = strtok_s(NULL, ",; ", &ctx)) {
-            char *colon = strrchr(tok, ':');
-            unsigned short port = s_port;
-            struct addrinfo hints, *res = NULL;
-            if (colon) { *colon = 0; port = (unsigned short)atoi(colon + 1); }
-            memset(&hints, 0, sizeof hints);
-            hints.ai_family = AF_INET; hints.ai_socktype = SOCK_DGRAM;
-            if (getaddrinfo(tok, NULL, &hints, &res) == 0 && res) {
-                add_dest(((struct sockaddr_in *)res->ai_addr)->sin_addr.s_addr, port);
-                freeaddrinfo(res);
-            }
-        }
-    }
+    add_peer_list(peers);
+    add_peer_list(s_extra_peers);
     {
         int i;
         EnterCriticalSection(&s_ts_lock);
         for (i = 0; i < s_ts_n; i++)
-            add_dest(s_ts_ip[i], s_port);
+            add_dest_uni(s_ts_ip[i], s_port, 1);
         LeaveCriticalSection(&s_ts_lock);
+        if (s_peer_ready) {
+            EnterCriticalSection(&s_peer_lock);
+            for (i = 0; i < s_seen_n; i++)
+                add_dest_uni(s_seen_ip[i], ntohs(s_seen_port[i]), 1);
+            LeaveCriticalSection(&s_peer_lock);
+        }
     }
     s_last_scan = GetTickCount();
+    if (s_dest_ready) LeaveCriticalSection(&s_dest_lock);
 }
 
 /* ---- XLink Kai (DDS) ------------------------------------------------------ */
@@ -800,7 +1007,7 @@ static void peer_line(const LinkPeer *p, const char *what, DWORD now)
 static int peer_heard(const uint8_t *mac, const struct sockaddr_in *from, char via, int bytes)
 {
     DWORD now = GetTickCount();
-    int i, free_i = -1, old = 0, lan = from ? addr_on_lan(from->sin_addr.s_addr) : 1;
+    int i, free_i = -1, old = 0, lan = from ? addr_on_lan(from->sin_addr.s_addr) : 1, remember = 0;
     if (!s_peer_ready) return 1;
     EnterCriticalSection(&s_peer_lock);
     for (i = 0; i < PEER_MAX; i++)
@@ -847,8 +1054,32 @@ static int peer_heard(const uint8_t *mac, const struct sockaddr_in *from, char v
     s_peer[i].last = now;
     s_peer[i].rx++;
     s_peer[i].rx_bytes += (unsigned)bytes;
+    if (via == 'l' && from && !lan)             /* over a routed VPN: remembered for the next start */
+        remember = seen_add(from->sin_addr.s_addr, from->sin_port);
     LeaveCriticalSection(&s_peer_lock);
+    if (remember) seen_save();
     return 1;
+}
+
+/* "I'm here" to every single machine we send to, every HELLO_MS: a machine without a peer list (Android) hears of
+ * us and answers us directly (peer_direct). Old builds drop it (not LINK_MAGIC). */
+static void hello_tick(void)
+{
+    static DWORD last;
+    struct sockaddr_in to[LINK_MAX_DEST];
+    char msg[4 + 6];
+    DWORD now = GetTickCount();
+    int i, n = 0;
+    if (s_sock == INVALID_SOCKET || !s_dest_ready || (last && now - last < HELLO_MS)) return;
+    last = now ? now : 1;
+    EnterCriticalSection(&s_dest_lock);
+    for (i = 0; i < s_ndest; i++)
+        if (s_dest_uni[i]) to[n++] = s_dest[i];
+    LeaveCriticalSection(&s_dest_lock);
+    memcpy(msg, HELLO_MAGIC, 4);
+    memcpy(msg + 4, s_mac, 6);
+    for (i = 0; i < n; i++)
+        sendto(s_sock, msg, sizeof msg, 0, (const struct sockaddr *)&to[i], sizeof to[i]);
 }
 
 /* Machines heard over a routed VPN lately (no broadcast of ours reaches them): sent every frame directly, unless a
@@ -944,6 +1175,10 @@ int nvlink_open(const uint8_t mac[6])
 #endif
     if (!s_peer_ready) { InitializeCriticalSection(&s_peer_lock); InterlockedExchange(&s_peer_ready, 1); }
     if (!s_net_ready) { InitializeCriticalSection(&s_net_lock); InterlockedExchange(&s_net_ready, 1); }
+    if (!s_dest_ready) { InitializeCriticalSection(&s_dest_lock); InterlockedExchange(&s_dest_ready, 1); }
+    EnterCriticalSection(&s_peer_lock);
+    seen_load();
+    LeaveCriticalSection(&s_peer_lock);
     struct sockaddr_in me;
     BOOL on = TRUE;
     const char *p = getenv("RECOMP_NET_PORT");
@@ -1084,6 +1319,7 @@ int nvlink_recv(uint8_t *frame, int max, int timeout_ms)
     if (s_sock == INVALID_SOCKET) { Sleep((DWORD)timeout_ms); return 0; }
     kai_tick();
     peer_tick();
+    hello_tick();
     FD_ZERO(&rs); FD_SET(s_sock, &rs);
     if (s_kai != INVALID_SOCKET) FD_SET(s_kai, &rs);
     tv.tv_sec = timeout_ms / 1000; tv.tv_usec = (timeout_ms % 1000) * 1000;
@@ -1124,6 +1360,11 @@ int nvlink_recv(uint8_t *frame, int max, int timeout_ms)
     {
         nvl_socklen fl = sizeof from;
         n = recvfrom(s_sock, buf, sizeof buf, 0, (struct sockaddr *)&from, &fl);
+        if (n == 4 + 6 && !memcmp(buf, HELLO_MAGIC, 4)) {   /* "I'm here": a machine to answer, not a frame */
+            if (memcmp(buf + 4, s_mac, 6) != 0)
+                peer_heard((const uint8_t *)buf + 4, &from, 'l', 0);
+            return 0;
+        }
         if (n >= 14 && s_xemu.sin_port && from.sin_port == s_xemu.sin_port &&
             from.sin_addr.s_addr == s_xemu.sin_addr.s_addr && memcmp(buf, LINK_MAGIC, 4) != 0)
             off = 0;                            /* xemu's udp backend: a bare frame */
@@ -1154,4 +1395,5 @@ int  nvlink_peers(char *out, int n) { if (n > 0) out[0] = 0; return 0; }
 int  nvlink_kai_status(char *arena, int n) { if (arena && n > 0) arena[0] = 0; return NVLINK_KAI_OFF; }
 void nvlink_kai_enable(int on) { (void)on; }
 void nvlink_close(void) { }
+void nvlink_set_extra_peers(const char *peers) { (void)peers; }
 #endif

@@ -1,7 +1,9 @@
 #ifndef BRUTEFORCE_GPU_TEXTURE_DECODE_H
 #define BRUTEFORCE_GPU_TEXTURE_DECODE_H
 
+#ifndef VKR_NO_D3D
 #include <d3d11.h>
+#endif
 #include <stddef.h>
 #include "nv2a_backend.h"
 
@@ -27,11 +29,13 @@ typedef struct {
     GpuTextureSubresource subresource[GPU_TEXTURE_MAX_FACES][GPU_TEXTURE_MAX_LEVELS];
 } GpuTextureLayout;
 
+#ifndef VKR_NO_D3D
 typedef struct {
     ID3D11ComputeShader *shader;
     ID3D11Buffer *constants;
     int unavailable;
 } GpuTextureDecoder;
+#endif
 
 int gpu_texture_layout(const Nv2aTexture *texture, int faces, int enable_mips,
                        GpuTextureLayout *layout);
@@ -46,10 +50,12 @@ int gpu_texture_decode_p8_cpu(const GpuTextureLayout *layout, unsigned face,
                               unsigned level, const void *bytes, size_t byte_count,
                               const void *palette, unsigned palette_entries,
                               uint32_t *output, size_t output_texels);
+#ifndef VKR_NO_D3D
 int gpu_texture_decode(GpuTextureDecoder *decoder, ID3D11Device *device,
                        ID3D11DeviceContext *context, const Nv2aTexture *texture,
                        const GpuTextureLayout *layout, const void *bytes,
                        size_t byte_count, const void *palette, unsigned palette_entries,
                        ID3D11Texture2D **output);
+#endif
 
 #endif

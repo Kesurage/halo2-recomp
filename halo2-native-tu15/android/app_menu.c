@@ -1,0 +1,396 @@
+/* app_menu.c - the Android app's settings menu (the PC's F1 menu, overlay.c, as an Android dialog: MainActivity.java
+ * draws it). Opened by the system Back button (SDL's AC_BACK key) or a controller's Back held with Start pressed
+ * (app_android.c's event loop calls app_menu_request). While it is open the game reads a neutral pad
+ * (xbox_input_hold, the toolkit's xinput_device.c), and a single-player campaign is paused with its sound muted,
+ * as the PC menu does. Settings: <install>/settings.txt, one name=value a line, applied at start (app_menu_boot) and
+ * as they change; the resolution change is made on the game's render thread at its next frame (app_menu_frame). */
+#include <jni.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+#include <stddef.h>
+#include <SDL.h>
+
+#ifndef JNIEXPORT
+#define JNIEXPORT __attribute__((visibility("default")))
+#endif
+
+extern volatile int xbox_input_hold;            /* toolkit xinput_device.c */
+extern volatile int g_audio_muted;              /* toolkit apu_core.c */
+extern ptrdiff_t g_xbox_mem_offset;             /* guest memory */
+void xbox_time_pause_begin(void);
+void xbox_time_pause_end(void);
+extern int g_h2_fov, g_h2_center_crosshair;     /* h2_interp.c */
+void halo2_gpu_set_motion_blur(int on);         /* gpu/vk port part5.c */
+float gpu_scale_value(void);                    /* gpu/render_scale.c */
+int gpu_scale_set_value(float scale);
+void halo2_gpu_set_hires(int on);              /* gpu/vk port part2.c: render thread */
+void texpack_set_active(int on);                /* gpu/vk/vk_tex_pack.c */
+
+int g_app_cutscene_fill = 1;
+int g_app_bot;                                  /* h2_bot.c bot_allowed */
+extern int g_halo2_single_vblank;               /* linux-server/server_main.c: 1 = 60 fps */                    /* app_android.c halo2_cutscene_view */
+
+typedef struct { const char *name; int value, lo, hi, step; } Setting;
+/* resolution: 0 = 1x (the Xbox's 640x480 made wider), 1 = match the display (its height over 480: a 720-line phone
+ * 1.5x). Only these two: a scale above the screen's own draws pixels it cannot show (the Moto G 5G at 2x: 2133x960
+ * for a 1600x720 screen, 78% more pixels for the same picture; user, 2026-12-14). settings.txt of older builds kept
+ * the scale x100: 100 reads as 1x, more as match display. */
+/* frame_rate: 0 = 30 fps (the game's own), 1 = 60 (a frame every vblank; smooth motion, h2_interp.c, moves the
+ * in-between frames). Retroid Pocket 5 (Adreno 650) held 60 at 2.25x with the GPU half busy; slower phones stay 30. */
+/* share_shaders: 1 = new shaders this device builds are posted to the project's form (ShaderShare.java), asked once
+ * (share_asked, saved but not a menu row: S_COUNT counts the rows, S_ALL what settings.txt keeps). */
+/* show_fps: the frame rate in the top left corner (MainActivity's text over the game, from nativeFrameCount).
+ * bot: the companion bot drives this device's player (h2_bot.c, bot_allowed reads g_app_bot); on writes
+ * data/bot.txt with the order "auto" when there is none. env.txt's H2_BOT sets it at the start (a test). */
+enum { S_RES, S_FPS, S_SHOWFPS, S_HIRES, S_FOV, S_CROSS, S_BLUR, S_CUT, S_BOT, S_SHARE, S_COUNT, S_ASKED = S_COUNT,
+       S_ALL };
+static Setting s_set[S_ALL] = {
+    { "resolution", 0, 0, 1, 1 },
+    { "frame_rate", 0, 0, 1, 1 },
+    { "show_fps", 0, 0, 1, 1 },
+    { "hires_textures", 1, 0, 1, 1 },
+    { "fov", 70, 60, 120, 5 },
+    { "center_crosshair", 1, 0, 1, 1 },
+    { "motion_blur", 0, 0, 1, 1 },
+    { "cutscene_fill", 1, 0, 1, 1 },
+    { "bot", 0, 0, 1, 1 },
+    { "share_shaders", 0, 0, 1, 1 },
+    { "share_asked", 0, 0, 1, 1 },
+};
+static volatile int s_res_pending;              /* scale x100, 0 = none: made by app_menu_frame */
+static volatile int s_hires_pending;            /* 1 off, 2 on: made by app_menu_frame */
+static volatile int s_open, s_paused;
+
+static int settings_path(char *out, size_t n)
+{
+    const char *d = getenv("H2_DIR");
+    int w;
+    if (!d || !*d) return 0;
+    w = snprintf(out, n, "%s/settings.txt", d);
+    return w > 0 && (size_t)w < n;
+}
+
+static void settings_save(void)
+{
+    char p[1024], tmp[1100];
+    FILE *f;
+    int i;
+    if (!settings_path(p, sizeof p)) return;
+    snprintf(tmp, sizeof tmp, "%s.tmp", p);
+    if (!(f = fopen(tmp, "w"))) return;
+    for (i = 0; i < S_ALL; i++)
+        fprintf(f, "%s=%d\n", s_set[i].name, s_set[i].value);
+    if (fclose(f) == 0) rename(tmp, p);
+    else remove(tmp);
+}
+
+static int clampi(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
+
+/* The "Server address" setting: one line in <H2_DIR>/data/server_address.txt (host[:port], several with commas) */
+void nvlink_set_extra_peers(const char *peers);  /* toolkit nvnet_link.c */
+static int server_address_path(char *out, size_t n)
+{
+    const char *d = getenv("H2_DIR");
+    int w;
+    if (!d || !*d) return 0;
+    w = snprintf(out, n, "%s/data/server_address.txt", d);
+    return w > 0 && (size_t)w < n;
+}
+static int server_address_read(char *out, size_t n)
+{
+    char p[1100];
+    FILE *f;
+    size_t k;
+    out[0] = 0;
+    if (!server_address_path(p, sizeof p) || !(f = fopen(p, "r"))) return 0;
+    if (!fgets(out, (int)n, f)) out[0] = 0;
+    fclose(f);
+    k = strlen(out);
+    while (k && (out[k - 1] == '\n' || out[k - 1] == '\r' || out[k - 1] == ' ')) out[--k] = 0;
+    return 1;
+}
+
+/* The scale x100 that matches the display: its shorter side (the game runs landscape) over the game's 480 lines,
+ * 1x at least and 3x at most (render_scale.c's top). */
+static int match_display_x100(void)
+{
+    SDL_DisplayMode m;
+    int h;
+    if (SDL_GetDesktopDisplayMode(0, &m) != 0 || m.w <= 0 || m.h <= 0) return 100;
+    h = m.w < m.h ? m.w : m.h;
+    return clampi(h * 100 / 480, 100, 300);
+}
+static int res_x100(int v) { return v ? match_display_x100() : 100; }
+
+static void apply(int id, int boot)
+{
+    int v = s_set[id].value;
+    switch (id) {
+    case S_RES:
+        if (!boot) s_res_pending = res_x100(v);
+        break;
+    case S_HIRES:
+        if (boot) texpack_set_active(v);        /* before the first texture */
+        else s_hires_pending = v ? 2 : 1;
+        break;
+    case S_FPS:
+        g_halo2_single_vblank = v ? 1 : 0;      /* takes effect at the next frame, as the PC's setting */
+        if (!boot) fprintf(stderr, "[MENU] frame rate %d fps\n", v ? 60 : 30);
+        break;
+    case S_FOV: g_h2_fov = v; break;
+    case S_CROSS: g_h2_center_crosshair = v; break;
+    case S_BLUR: halo2_gpu_set_motion_blur(v); break;
+    case S_CUT: g_app_cutscene_fill = v; break;
+    case S_BOT:
+        if (v) {    /* the order file the bot reads (bot_path: <H2_DIR>/data/bot.txt); kept when there is one */
+            char p[1100];
+            const char *d = getenv("H2_DIR");
+            FILE *f;
+            if (d && *d) {
+                snprintf(p, sizeof p, "%s/data/bot.txt", d);
+                if (!(f = fopen(p, "r")) && (f = fopen(p, "w")) != NULL) fputs("auto\n", f);
+                if (f) fclose(f);
+            }
+        }
+        g_app_bot = v;
+        if (!boot) fprintf(stderr, "[MENU] bot %s\n", v ? "on (drives this player)" : "off");
+        break;
+    }
+}
+
+/* At start, before the game thread: the saved settings. env.txt's test settings win (they are set already):
+ * RECOMP_GPU_SCALE, RECOMP_HALO2_CENTER_CROSSHAIR, RECOMP_HALO2_CUTSCENE_FILL. */
+void app_menu_boot(void)
+{
+    char p[1024], line[256];
+    FILE *f;
+    int i;
+    if (settings_path(p, sizeof p) && (f = fopen(p, "r")) != NULL) {
+        while (fgets(line, sizeof line, f)) {
+            char *eq = strchr(line, '=');
+            if (!eq) continue;
+            *eq = 0;
+            for (i = 0; i < S_ALL; i++)
+                if (!strcmp(line, s_set[i].name)) {
+                    int v = atoi(eq + 1);
+                    if (i == S_RES && v >= 100) v = v > 100;    /* an older build's scale x100 */
+                    s_set[i].value = clampi(v, s_set[i].lo, s_set[i].hi);
+                }
+        }
+        fclose(f);
+    }
+    if (getenv("RECOMP_GPU_SCALE") && atof(getenv("RECOMP_GPU_SCALE")) >= 1.0)    /* a test scale, as given */
+        s_set[S_RES].value = atof(getenv("RECOMP_GPU_SCALE")) > 1.0;
+    else {
+        char v[16];
+        snprintf(v, sizeof v, "%.2f", res_x100(s_set[S_RES].value) / 100.0);
+        setenv("RECOMP_GPU_SCALE", v, 1);
+    }
+    if (getenv("RECOMP_HALO2_SINGLE_VBLANK"))     /* test: 1 = 60 fps, 0 = 30 */
+        s_set[S_FPS].value = getenv("RECOMP_HALO2_SINGLE_VBLANK")[0] == '1';
+    if (getenv("H2_BOT"))                       /* test: 1 = bot on */
+        s_set[S_BOT].value = getenv("H2_BOT")[0] == '1';
+    if (getenv("RECOMP_HALO2_CENTER_CROSSHAIR"))
+        s_set[S_CROSS].value = getenv("RECOMP_HALO2_CENTER_CROSSHAIR")[0] != '0';
+    if (getenv("RECOMP_HALO2_CUTSCENE_FILL"))
+        s_set[S_CUT].value = getenv("RECOMP_HALO2_CUTSCENE_FILL")[0] != '0';
+    for (i = 0; i < S_COUNT; i++)
+        apply(i, 1);
+    {   /* System Link over a VPN (nvnet_link.c): machines heard over one are remembered in data/vpn_peers.txt and
+         * searched from the start; the "Server address" setting (data/server_address.txt) is searched too */
+        const char *d = getenv("H2_DIR");
+        if (d && *d) {
+            char addr[256];
+            snprintf(p, sizeof p, "%s/data/vpn_peers.txt", d);
+            if (!getenv("RECOMP_NET_PEERS_FILE")) setenv("RECOMP_NET_PEERS_FILE", p, 1);
+            if (server_address_read(addr, sizeof addr) && addr[0]) {
+                nvlink_set_extra_peers(addr);
+                fprintf(stderr, "[MENU] server address set (searched besides the Wi-Fi)\n");
+            }
+        }
+    }
+    fprintf(stderr, "[MENU] settings: resolution %s (%.2fx), %d fps, hi-res textures %d, field of view %d, centred crosshair %d, "
+            "motion blur %d, full-screen cutscenes %d, show fps %d, bot %d, share shaders %d%s\n", s_set[S_RES].value ? "match display" : "1x",
+            atof(getenv("RECOMP_GPU_SCALE")), s_set[S_FPS].value ? 60 : 30, s_set[S_HIRES].value,
+            s_set[S_FOV].value, s_set[S_CROSS].value,
+            s_set[S_BLUR].value, s_set[S_CUT].value, s_set[S_SHOWFPS].value, s_set[S_BOT].value, s_set[S_SHARE].value,
+            s_set[S_ASKED].value ? "" : " (not asked yet)");
+}
+
+/* Between frames on the render thread (part6.c d3d_flip, where the PC applies its settings): hi-res textures on or
+ * off. It drops cached textures, so never mid-frame: a draw still holding one crashed (a level, the switch turned
+ * off, on and off). */
+void app_menu_flip(void)
+{
+    int hr = s_hires_pending;
+    if (hr) {
+        s_hires_pending = 0;
+        halo2_gpu_set_hires(hr == 2);
+        fprintf(stderr, "[MENU] hi-res textures %s\n", hr == 2 ? "on" : "off");
+    }
+}
+
+/* Every frame on the game's render thread (app_android.c halo2_cutscene_view): a resolution chosen in the menu. The
+ * automatic resolution (vk_core.c) takes a new value as the player's and steps down from it if the GPU falls behind. */
+void app_menu_frame(void)
+{
+    int r = s_res_pending;
+    if (r) {
+        s_res_pending = 0;
+        if (gpu_scale_set_value(r / 100.0f))
+            fprintf(stderr, "[MENU] resolution %.2fx\n", r / 100.0);
+    }
+}
+
+/* As the PC menu (overlay.c game_may_pause): only a campaign with one local player and no network pauses. */
+static int game_may_pause(void)
+{
+    const volatile uint8_t *m = (const volatile uint8_t *)g_xbox_mem_offset;
+    uint32_t opt;
+    int i, local = 0;
+    if (!m) return 0;
+    opt = *(const volatile uint32_t *)(m + 0x4F3218u);
+    if (opt < 0x10000u || opt >= 0x8000000u) return 0;
+    for (i = 0; i < 4; i++)
+        local += (*(const volatile uint32_t *)(m + 0x55D770u + 0xC74u * i) >> 4) & 1;
+    if (local > 1) return 0;
+    return *(const volatile int32_t *)(m + opt + 0x08) == 1 &&
+           !(*(const volatile int8_t *)(m + opt + 0x0C) >= 2 && *(const volatile int8_t *)(m + opt + 0x0C) <= 5);
+}
+
+int halo2_overlay_active(void) { return s_open; }
+
+/* Back pressed, or Back + Start on a controller: MainActivity.openMenu() (it shows the dialog on the UI thread). */
+void app_menu_request(void)
+{
+    JNIEnv *env = (JNIEnv *)SDL_AndroidGetJNIEnv();
+    jobject act = (jobject)SDL_AndroidGetActivity();
+    jclass cls;
+    jmethodID m;
+    if (s_open || !env || !act) return;
+    cls = (*env)->GetObjectClass(env, act);
+    m = cls ? (*env)->GetStaticMethodID(env, cls, "openMenu", "()V") : NULL;
+    if (m) (*env)->CallStaticVoidMethod(env, cls, m);
+    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    if (cls) (*env)->DeleteLocalRef(env, cls);
+    (*env)->DeleteLocalRef(env, act);
+}
+
+JNIEXPORT void JNICALL Java_org_halo2recomp_game_MainActivity_nativeMenuShown(JNIEnv *env, jclass c, jboolean on)
+{
+    (void)env; (void)c;
+    if (on) {
+        s_open = 1;
+        xbox_input_hold = 1;
+        if (game_may_pause()) {
+            s_paused = 1;
+            xbox_time_pause_begin();
+            g_audio_muted = 1;
+        }
+        fprintf(stderr, "[MENU] open%s\n", s_paused ? " (campaign paused)" : " (the game keeps running)");
+    } else {
+        if (s_paused) {
+            s_paused = 0;
+            g_audio_muted = 0;
+            xbox_time_pause_end();
+        }
+        xbox_input_hold = 2;            /* neutral until the pad is let go */
+        s_open = 0;
+        fprintf(stderr, "[MENU] closed\n");
+    }
+}
+
+/* "name=value,lo,hi,step;..." in menu order */
+JNIEXPORT jstring JNICALL Java_org_halo2recomp_game_MainActivity_nativeSettingsGet(JNIEnv *env, jclass c)
+{
+    char out[512];
+    size_t n = 0;
+    int i;
+    (void)c;
+    out[0] = 0;
+    for (i = 0; i < S_COUNT && n < sizeof out; i++)
+        n += (size_t)snprintf(out + n, sizeof out - n, "%s=%d,%d,%d,%d;", s_set[i].name, s_set[i].value,
+                              s_set[i].lo, s_set[i].hi, s_set[i].step);
+    return (*env)->NewStringUTF(env, out);
+}
+
+JNIEXPORT void JNICALL Java_org_halo2recomp_game_MainActivity_nativeSettingSet(JNIEnv *env, jclass c, jstring name,
+                                                                               jint value)
+{
+    const char *k = (*env)->GetStringUTFChars(env, name, NULL);
+    int i;
+    (void)c;
+    if (!k) return;
+    for (i = 0; i < S_ALL; i++)
+        if (!strcmp(k, s_set[i].name)) {
+            s_set[i].value = clampi((int)value, s_set[i].lo, s_set[i].hi);
+            apply(i, 0);
+            settings_save();
+            fprintf(stderr, "[MENU] %s = %d\n", k, s_set[i].value);
+        }
+    (*env)->ReleaseStringUTFChars(env, name, k);
+}
+
+JNIEXPORT void JNICALL Java_org_halo2recomp_game_MainActivity_nativeQuitGame(JNIEnv *env, jclass c)
+{
+    SDL_Event e;
+    (void)env; (void)c;
+    memset(&e, 0, sizeof e);
+    e.type = SDL_QUIT;
+    SDL_PushEvent(&e);
+}
+
+/* one setting's value (ShaderShare.java), -1 for a name not kept */
+JNIEXPORT jint JNICALL Java_org_halo2recomp_game_MainActivity_nativeSettingValue(JNIEnv *env, jclass c, jstring name)
+{
+    const char *k = (*env)->GetStringUTFChars(env, name, NULL);
+    int i, v = -1;
+    (void)c;
+    if (!k) return -1;
+    for (i = 0; i < S_ALL; i++)
+        if (!strcmp(k, s_set[i].name)) v = s_set[i].value;
+    (*env)->ReleaseStringUTFChars(env, name, k);
+    return v;
+}
+
+/* The "Server address" row: the saved address ("" = none) */
+JNIEXPORT jstring JNICALL Java_org_halo2recomp_game_MainActivity_nativeServerAddress(JNIEnv *env, jclass c)
+{
+    char a[256];
+    (void)c;
+    server_address_read(a, sizeof a);
+    return (*env)->NewStringUTF(env, a);
+}
+
+/* ... and a new one: saved, and searched from the next frame sent ("" clears it) */
+JNIEXPORT void JNICALL Java_org_halo2recomp_game_MainActivity_nativeServerAddressSet(JNIEnv *env, jclass c, jstring addr)
+{
+    const char *s = (*env)->GetStringUTFChars(env, addr, NULL);
+    char p[1100], v[256];
+    size_t i, k = 0;
+    FILE *f;
+    (void)c;
+    if (!s) return;
+    for (i = 0; s[i] && k < sizeof v - 1; i++)  /* letters, digits and . : - , only (an address or a name) */
+        if ((s[i] >= 'a' && s[i] <= 'z') || (s[i] >= 'A' && s[i] <= 'Z') || (s[i] >= '0' && s[i] <= '9') ||
+            s[i] == '.' || s[i] == ':' || s[i] == '-' || s[i] == ',')
+            v[k++] = s[i];
+    v[k] = 0;
+    (*env)->ReleaseStringUTFChars(env, addr, s);
+    if (server_address_path(p, sizeof p)) {
+        if (!v[0]) remove(p);
+        else if ((f = fopen(p, "w")) != NULL) { fprintf(f, "%s\n", v); fclose(f); }
+    }
+    nvlink_set_extra_peers(v);
+    fprintf(stderr, "[MENU] server address %s\n", v[0] ? "set" : "cleared");
+}
+
+/* frames presented so far (the FPS display, MainActivity) */
+JNIEXPORT jint JNICALL Java_org_halo2recomp_game_MainActivity_nativeFrameCount(JNIEnv *env, jclass c)
+{
+    extern uint32_t halo2_gpu_flip_count(void);
+    (void)env; (void)c;
+    return (jint)halo2_gpu_flip_count();
+}

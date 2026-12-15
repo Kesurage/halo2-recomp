@@ -416,7 +416,8 @@ int g_h2_server_tray;
 static void cmd_pipe_start(void)
 {
     CreateThread(NULL, 0, cmd_sock_thread, NULL, 0, NULL);
-    if (!g_h2_server_tray && isatty(0)) CreateThread(NULL, 0, cmd_tty_thread, NULL, 0, NULL);
+    /* H2_CONSOLE_STDIN=1: read a pipe too (the Android test, where SELinux refuses the socket) */
+    if (!g_h2_server_tray && (isatty(0) || getenv("H2_CONSOLE_STDIN"))) CreateThread(NULL, 0, cmd_tty_thread, NULL, 0, NULL);
 }
 /* tray_linux.c: a console command's reply (the tooltip, a sign-in code), as the socket's clients get it */
 int h2_server_cmd(const char *line, char *out, int n)

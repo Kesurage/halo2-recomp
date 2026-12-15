@@ -1,0 +1,343 @@
+/*
+ * The Android app's entry (SDL2's SDLActivity calls SDL_main): opens the full-screen window, hands it to
+ * the Vulkan presenter (gpu/vk/vk_output.c), and runs the game (linux-server/server_main.c built with
+ * H2_APP: the normal game, not the server) on its own thread. This thread stays SDL's: it pumps events,
+ * which also delivers controllers and audio, and follows the window when the app goes to the background
+ * and comes back (Android destroys and recreates it).
+ *
+ * The install folder is the app's internal files folder when game_files/ is there (copied in with run-as:
+ *   tar -C <dir> -cf - game_files | adb shell run-as <package> tar -C files -xf -), else its external one:
+ *   /sdcard/Android/data/<package>/files/   game_files/ (default.xbe, maps/...), data/ (saves, logs)
+ * or, when game_files/ is only on a removable card, the app's folder there: /storage/<card>/Android/data/<package>/files/
+ */
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <SDL.h>
+#include <SDL_syswm.h>
+#include <stdint.h>
+
+/* Hooks the generated code (H2_RECOMP_DIR, the main work tree's gen/) may call before this tree's sources define
+ * them: 0 is "as the original code". Weak, so a real definition wins. */
+__attribute__((weak)) int h2_coop_fx_linger(uint32_t handle) { (void)handle; return 0; }
+__attribute__((weak)) int h2_widget_guard(uint32_t object, uint32_t next, uint32_t walked)
+{
+    (void)object; (void)next; (void)walked;
+    return 0;
+}
+
+int h2_game_main(int argc, char **argv);
+extern float g_h2_wide_fov;                     /* the 3D camera's widening (gen patch 7; settings.c on the PC) */
+void halo2_gpu_set_ui_squeeze(float squeeze);   /* the 2D layer back into the middle 4:3 (the geometry shader) */
+void gpu_scale_set_widescreen(float picture_aspect);
+
+void vkr_output_set_vzoom(float z);
+static float s_wide_full = 1.0f, s_squeeze_full = 1.0f, s_cut_amount;
+
+/* Cutscenes fill the screen, as on the PC (settings.c halo2_cutscene_view, called by h2_interp.c with the letterbox
+ * amount): Halo 2 letterboxes its cutscenes inside the 4:3 picture, 12.5% bars leaving 16:9. While they show, the
+ * camera keeps the game's 4:3 view (widening the camera showed what the shots were never framed for), the 2D layer
+ * is not squeezed, and the presenter zooms the picture vertically by the same widening, so its shape is kept and
+ * the bars fall outside the screen. The view follows the bars as they slide. Off: the settings menu (app_menu.c),
+ * or RECOMP_HALO2_CUTSCENE_FILL=0. */
+extern int g_app_cutscene_fill;      /* app_menu.c: the menu's "Full-screen cutscenes" */
+void app_menu_frame(void);
+void app_menu_boot(void);
+void app_menu_request(void);
+void halo2_cutscene_view(float amount)
+{
+    float g;
+    app_menu_frame();                   /* every frame on the render thread: a resolution chosen in the menu */
+    if (!g_app_cutscene_fill || !(amount > 0.01f))
+        amount = 0.0f;
+    if (amount > 1.0f)
+        amount = 1.0f;
+    if (amount == s_cut_amount)
+        return;
+    if ((amount > 0.0f) != (s_cut_amount > 0.0f) && s_wide_full > 1.0f)
+        fprintf(stderr, "[APP] cutscene %s\n", amount > 0.0f ? "letterbox: 4:3 view zoomed to the width" : "over: widescreen view");
+    s_cut_amount = amount;
+    if (s_wide_full <= 1.0f)
+        return;                                 /* a 4:3 screen: nothing to change */
+    g = 1.0f + (s_wide_full - 1.0f) * (1.0f - amount);
+    g_h2_wide_fov = g;
+    halo2_gpu_set_ui_squeeze(amount > 0.0f ? 1.0f : s_squeeze_full);
+    vkr_output_set_vzoom(s_wide_full / g);
+}
+
+/* The PC's widescreen (settings.c widescreen_boot) at the screen's own shape: 4:3 up to 21:9 (a phone is about 20:9;
+ * the user, 2026-12-10: "make the game display true widescreen on the motorola phone"; the PC stops at 16:9),
+ * rendered at 1x (the Xbox resolution, made wider; render_scale.c). RECOMP_MAX_ASPECT=<w/h> caps it (test). */
+static void widescreen_boot(int w, int h)
+{
+    float aspect = w > 0 && h > 0 ? (float)(w > h ? w : h) / (float)(w > h ? h : w) : 4.0f / 3.0f;
+    if (aspect < 4.0f / 3.0f) aspect = 4.0f / 3.0f;
+    {
+        const char *m = getenv("RECOMP_MAX_ASPECT");
+        float cap = m && atof(m) > 1.3 ? (float)atof(m) : 64.0f / 27.0f;
+        if (aspect > cap) aspect = cap;
+    }
+    if (getenv("RECOMP_VIDEO_WIDESCREEN") && getenv("RECOMP_VIDEO_WIDESCREEN")[0] == '0') aspect = 4.0f / 3.0f;
+    if (aspect > 1.34f) {
+        g_h2_wide_fov = aspect * 0.75f;
+        halo2_gpu_set_ui_squeeze(4.0f / 3.0f / aspect);
+    }
+    gpu_scale_set_widescreen(aspect);
+    s_wide_full = g_h2_wide_fov;
+    s_squeeze_full = aspect > 1.34f ? 4.0f / 3.0f / aspect : 1.0f;
+    /* The PC's texture shortcuts (main.c sets this for RECOMP_GPU=d3d11, which the app does not go through):
+     * without it every texture was copied and compared in full at every use, ~40% of the render thread. */
+    setenv("RECOMP_GPU_PHYSICAL_TEXTURE_READS", "1", 0);
+    setenv("RECOMP_GPU_SCALE", "1", 0);           /* 1x: the Xbox resolution, widened to the shape (user, 2026-12-10) */
+    fprintf(stderr, "[APP] screen %dx%d: picture %.3f, rendered at 1x\n", w, h, aspect);
+}
+void vkr_output_set_window(void *native_window);
+void vkr_want_window(void);
+
+static SDL_Window *s_window;
+
+static void give_window(void)
+{
+    SDL_SysWMinfo info;
+    SDL_VERSION(&info.version);
+    if (s_window && SDL_GetWindowWMInfo(s_window, &info) && info.subsystem == SDL_SYSWM_ANDROID)
+        vkr_output_set_window(info.info.android.window);
+}
+
+static void *game_thread(void *arg)
+{
+    static char *argv[] = { "halo2", "-cli", NULL };
+    int rc;
+    (void)arg;
+    rc = h2_game_main(2, argv);
+    fprintf(stderr, "[APP] the game ended (%d)\n", rc);
+    exit(rc);
+    return NULL;
+}
+
+int SDL_main(int argc, char **argv)
+{
+    const char *ext, *internal;
+    char tmp[1024];
+    pthread_t t;
+    pthread_attr_t attr;
+    SDL_Event e;
+    (void)argc; (void)argv;
+
+    ext = SDL_AndroidGetExternalStoragePath();
+    internal = SDL_AndroidGetInternalStoragePath();
+    if (internal) {     /* game files copied in with run-as (adb's files on shared storage are not the app's) */
+        struct stat sb;
+        snprintf(tmp, sizeof tmp, "%s/game_files/default.xbe", internal);
+        if (stat(tmp, &sb) == 0) ext = internal;
+    }
+    if (ext && ext != internal && getenv("H2_CARD_DIR")) {
+        /* game files on a removable card: the app's folder there, copied in on a PC (MainActivity finds it with
+         * getExternalFilesDirs: an app may not list /storage itself). Everything goes there then, the map cache
+         * too, for a device with little internal space. */
+        static char card[1024];
+        struct stat sb;
+        snprintf(card, sizeof card, "%s", getenv("H2_CARD_DIR"));
+        snprintf(tmp, sizeof tmp, "%s/game_files/default.xbe", ext);
+        if (stat(tmp, &sb) != 0) {
+            snprintf(tmp, sizeof tmp, "%s/game_files/default.xbe", card);
+            if (stat(tmp, &sb) == 0) { ext = card; internal = NULL; }
+        }
+    }
+    if (!ext) {
+        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Halo 2", "No storage folder for the game files.", NULL);
+        return 1;
+    }
+    setenv("H2_DIR", ext, 1);
+    setenv("RECOMP_EXT_VMA", "1", 0);           /* guest memory above the RAM mirrors (the tablet tests' setting) */                   /* GetModuleFileNameA follows it (win_shim.c) */
+    snprintf(tmp, sizeof tmp, "%s/tmp", internal ? internal : ext);
+    mkdir(tmp, 0700);
+    setenv("TMPDIR", tmp, 1);                   /* cache maps; Android's /tmp is a small RAM disk */
+    {   /* the log goes to the install's data/logs (h2_diag.c); early lines to a file beside it */
+        char early[1024];
+        snprintf(early, sizeof early, "%s/app_start.log", ext);
+        freopen(early, "w", stderr);
+        setvbuf(stderr, NULL, _IONBF, 0);
+    }
+    fprintf(stderr, "[APP] install folder %s\n", ext);
+    {   /* test settings: <install>/env.txt, one NAME=value a line (the app has no command line) */
+        char path[1024], line[512];
+        FILE *f;
+        snprintf(path, sizeof path, "%s/env.txt", ext);
+        if ((f = fopen(path, "r")) != NULL) {
+            while (fgets(line, sizeof line, f)) {
+                char *eq = strchr(line, '='), *end = line + strcspn(line, "\r\n");
+                *end = 0;
+                if (!eq || line[0] == '#') continue;
+                *eq = 0;
+                setenv(line, eq + 1, 1);
+                fprintf(stderr, "[APP] env.txt: %s=%s\n", line, eq + 1);
+            }
+            fclose(f);
+        }
+    }
+    if (!getenv("RECOMP_XBOX_MAC")) {
+        /* each install its own System Link MAC. Without a console EEPROM the toolkit makes it from the host name
+         * (nvnet.c xbox_ConsoleMac), and every Android device is "localhost": two phones looked like one machine,
+         * so a server took the second one's frames for the first one's on another path and dropped them (Moto G
+         * and ECOPAD on Tower, 2026-12-14). Three random bytes once, kept in data/net_mac.txt. */
+        char path[1024], mac[64] = "";
+        unsigned v[6];
+        FILE *f;
+        snprintf(path, sizeof path, "%s/data", ext);
+        mkdir(path, 0700);
+        snprintf(path, sizeof path, "%s/data/net_mac.txt", ext);
+        if ((f = fopen(path, "r")) != NULL) {
+            if (!fgets(mac, sizeof mac, f)) mac[0] = 0;
+            fclose(f);
+            mac[strcspn(mac, "\r\n")] = 0;
+        }
+        if (sscanf(mac, "%x:%x:%x:%x:%x:%x", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5]) != 6) {
+            unsigned char r[3] = { 0, 0, 0 };
+            int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+            if (fd >= 0) { if (read(fd, r, sizeof r) != (ssize_t)sizeof r) r[0] ^= (unsigned char)getpid(); close(fd); }
+            snprintf(mac, sizeof mac, "00:50:F2:%02X:%02X:%02X", r[0], r[1], r[2]);
+            if ((f = fopen(path, "w")) != NULL) { fprintf(f, "%s\n", mac); fclose(f); }
+            fprintf(stderr, "[APP] System Link MAC made for this install (data/net_mac.txt)\n");
+        }
+        setenv("RECOMP_XBOX_MAC", mac, 1);
+    }
+    /* the APK's starter list of combiner shaders (assets/shader_keys.bin) and pack of compiled vertex shaders
+     * (assets/shader_vs_pack.bin): beside the game files, where the renderer reads them at launch
+     * (rc_prebuild_start), copied when missing or changed. The APK names differ ("apk_" first): SDL_RWFromFile
+     * opens a file of that name in the app's own folder before the APK's asset, so with one name the first copy
+     * would be found again and a newer list in the APK never copied. */
+    for (int asset = 0; asset < 2; asset++) {
+        static const char *const names[2] = { "shader_keys.bin", "shader_vs_pack.bin" };
+        char path[1024], from[64];
+        SDL_RWops *in;
+        snprintf(from, sizeof from, "apk_%s", names[asset]);
+        in = SDL_RWFromFile(from, "rb");
+        snprintf(path, sizeof path, "%s/%s", ext, names[asset]);
+        if (in) {
+            Sint64 n = SDL_RWsize(in);
+            struct stat sb;
+            if (n > 0 && n < (256 << 20) && !(stat(path, &sb) == 0 && sb.st_size == n)) {
+                char *buf = (char *)malloc((size_t)n);
+                if (buf && SDL_RWread(in, buf, 1, (size_t)n) == (size_t)n) {
+                    char tmpp[1100];
+                    FILE *f;
+                    snprintf(tmpp, sizeof tmpp, "%s.tmp", path);
+                    if ((f = fopen(tmpp, "wb")) != NULL) {
+                        int ok = fwrite(buf, 1, (size_t)n, f) == (size_t)n;
+                        ok = !fclose(f) && ok;
+                        if (ok && !rename(tmpp, path))
+                            fprintf(stderr, "[APP] %s: %lld bytes from the APK\n", names[asset], (long long)n);
+                        else
+                            remove(tmpp);
+                    }
+                }
+                free(buf);
+            }
+            SDL_RWclose(in);
+        }
+    }
+
+    SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
+    SDL_SetHint(SDL_HINT_ANDROID_TRAP_BACK_BUTTON, "1");
+    SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
+    if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER | SDL_INIT_AUDIO | SDL_INIT_EVENTS) != 0) {
+        fprintf(stderr, "[APP] SDL_Init: %s\n", SDL_GetError());
+        return 1;
+    }
+    s_window = SDL_CreateWindow("Halo 2", SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED, 0, 0,
+                                SDL_WINDOW_FULLSCREEN | SDL_WINDOW_SHOWN | SDL_WINDOW_VULKAN);  /* no EGL surface on it: Vulkan presents */
+    if (!s_window) {
+        fprintf(stderr, "[APP] SDL_CreateWindow: %s\n", SDL_GetError());
+        return 1;
+    }
+    vkr_want_window();
+    {
+        /* The display's own size, not the window's: right after creation the window can still be the size
+         * left by the system bars (the onn, 1920x1200, sometimes came out 16:9 and the next start 16:10), and
+         * the picture shape is fixed for the whole run. The window size only if the display gives none. */
+        int w = 0, h = 0, ww = 0, wh = 0;
+        SDL_DisplayMode dm;
+        SDL_GetWindowSizeInPixels(s_window, &ww, &wh);
+        if (SDL_GetDesktopDisplayMode(SDL_GetWindowDisplayIndex(s_window) < 0 ? 0 : SDL_GetWindowDisplayIndex(s_window), &dm) == 0 &&
+            dm.w > 0 && dm.h > 0) {
+            w = dm.w;
+            h = dm.h;
+        } else {
+            w = ww;
+            h = wh;
+        }
+        fprintf(stderr, "[APP] display %dx%d, window %dx%d\n", w, h, ww, wh);
+        app_menu_boot();                /* the saved settings (settings.txt): the resolution before widescreen_boot's 1x */
+        widescreen_boot(w, h);
+    }
+    give_window();
+
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 64u << 20);    /* the game's thread: as a desktop main thread, and more */
+    if (pthread_create(&t, &attr, game_thread, NULL) != 0) {
+        fprintf(stderr, "[APP] cannot start the game thread\n");
+        return 1;
+    }
+    for (;;) {
+        if (!SDL_WaitEvent(&e)) continue;
+        switch (e.type) {
+        case SDL_QUIT:
+            /* _exit, not exit: exit()'s teardown (library destructors, atexit) ran while the game, renderer
+             * and driver threads were still going, and one of them then ran into unloaded code (a crash at
+             * every quit, onn 2026-12-12). What the teardown did that matters is done here. */
+            fprintf(stderr, "[APP] quit\n");
+            {
+                extern void vkr_pcache_save_now(void);
+                extern void nvlink_close(void);
+                extern void xbox_PathQuitCleanup(void);
+                vkr_pcache_save_now();
+                nvlink_close();
+                xbox_PathQuitCleanup();
+            }
+            fprintf(stderr, "[APP] quit done\n");
+            fflush(NULL);
+            _exit(0);
+        case SDL_APP_WILLENTERBACKGROUND:
+        case SDL_APP_TERMINATING:
+            vkr_output_set_window(NULL);
+            break;
+        case SDL_APP_DIDENTERFOREGROUND:
+            give_window();
+            break;
+        case SDL_WINDOWEVENT:
+            if (e.window.event == SDL_WINDOWEVENT_SIZE_CHANGED || e.window.event == SDL_WINDOWEVENT_RESTORED ||
+                e.window.event == SDL_WINDOWEVENT_SHOWN)
+                give_window();
+            break;
+        default:
+            /* keys (a keyboard, or adb's input keyevent in tests) as player 1's pad when RECOMP_KEYBOARD=1
+             * (keyboard.c; the toolkit's default bindings) */
+            /* the settings menu (app_menu.c): the system Back button, or a controller's Back held with Start */
+            if (e.type == SDL_KEYDOWN && e.key.keysym.scancode == SDL_SCANCODE_AC_BACK) {
+                if (!e.key.repeat) app_menu_request();
+                break;
+            }
+            if (e.type == SDL_KEYUP && e.key.keysym.scancode == SDL_SCANCODE_AC_BACK)
+                break;
+            if (e.type == SDL_CONTROLLERBUTTONDOWN && e.cbutton.button == SDL_CONTROLLER_BUTTON_START) {
+                SDL_GameController *gc = SDL_GameControllerFromInstanceID(e.cbutton.which);
+                if (gc && SDL_GameControllerGetButton(gc, SDL_CONTROLLER_BUTTON_BACK)) {
+                    extern volatile int xbox_input_hold;
+                    xbox_input_hold = 1;    /* the game does not get the Start press */
+                    app_menu_request();
+                    break;
+                }
+            }
+            if (e.type == SDL_KEYDOWN || e.type == SDL_KEYUP) {
+                extern void xbox_InputSdlEvent(const SDL_Event *ev);
+                xbox_InputSdlEvent(&e);
+            }
+            break;
+        }
+    }
+}

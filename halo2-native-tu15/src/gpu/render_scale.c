@@ -4,8 +4,10 @@
  */
 #define COBJMACROS
 #include <windows.h>
+#ifndef VKR_NO_D3D  /* the Vulkan build has its GPU half in vk/vk_helpers.c */
 #include <d3d11.h>
 #include <d3dcompiler.h>
+#endif
 #include <errno.h>
 #include <limits.h>
 #include <math.h>
@@ -14,7 +16,9 @@
 #include <string.h>
 
 #include "render_scale.h"
+#ifndef VKR_NO_D3D
 #include "d3d11_device_status.h"
+#endif
 
 static int s_configured;
 static int s_requested;
@@ -320,7 +324,13 @@ int gpu_scale_surface_size_for(float scale, uint32_t width, uint32_t height,
         if (aa_sy > 1)
             sy /= aa_sy;
     }
-    sx *= s_wide_x;             /* widescreen: more pixels across (see above) */
+    {   /* VKR_NO_WIDE_SMALL=1 (test): targets up to 128 each way (effect textures, never the screen) keep their
+         * shape; the Mali hangs are in 64x64 and 128x128 targets widened to 77x64 and 154x128 (2026-12-10) */
+        static int small = -1;
+        if (small < 0) small = getenv("VKR_NO_WIDE_SMALL") && getenv("VKR_NO_WIDE_SMALL")[0] == '1';
+        if (!(small && width <= 128 && height <= 128))
+            sx *= s_wide_x;     /* widescreen: more pixels across (see above) */
+    }
     pw = floor(width * sx + 0.5);
     ph = floor(height * sy + 0.5);
     if (pw < 1.0 || ph < 1.0 || pw > 16384.0 || ph > 16384.0) {
@@ -342,6 +352,7 @@ int gpu_scale_surface_size(uint32_t width, uint32_t height,
                                       physical_width, physical_height);
 }
 
+#ifndef VKR_NO_D3D  /* GPU half (D3D11); the Vulkan build: vk/vk_helpers.c */
 static ID3D11Device *s_device;
 static ID3D11DeviceContext *s_context;
 static ID3D11VertexShader *s_vs;
@@ -703,6 +714,7 @@ int gpu_relayout_blit(ID3D11ShaderResourceView *source, ID3D11RenderTargetView *
     ID3D11DeviceContext_PSSetShaderResources(s_context, 0, 8, none);
     return 1;
 }
+#endif /* VKR_NO_D3D */
 
 int gpu_scale_integer(void)
 {
@@ -757,5 +769,25 @@ int gpu_scale_set_integer(int scale)
     s_epoch++;
     ++s_revision;
     fprintf(stderr, "[GPU-SCALE] live scale set to %dx (epoch %u)\n", scale, s_epoch);
+    return 1;
+}
+
+/* Live fractional scale, 0.5 to 10 (the automatic resolution step on a GPU that cannot keep up,
+ * vk_core.c): as gpu_scale_set_integer, surfaces rebuild at the next epoch. Not in native mode. */
+int gpu_scale_set_value(float scale)
+{
+    if (!s_configured || s_native || s_fixed_output || !isfinite(scale) || scale < 0.5f || scale > 10.0f)
+        return 0;
+    if (fabsf(scale - s_scale) < 0.001f)
+        return 1;
+    if (s_epoch == (unsigned)-1)
+        return 0;
+    s_output_width = 0;
+    s_output_height = 0;
+    s_requested = fabsf(scale - 1.0f) > 0.001f;
+    s_scale = scale;
+    s_epoch++;
+    ++s_revision;
+    fprintf(stderr, "[GPU-SCALE] live scale set to %.3fx (epoch %u)\n", scale, s_epoch);
     return 1;
 }

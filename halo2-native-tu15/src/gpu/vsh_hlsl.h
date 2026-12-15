@@ -40,4 +40,8 @@ extern const char gpu_vsh_gs_hlsl[];
 size_t gpu_vsh_hlsl(const uint32_t (*prog)[4], uint32_t n, uint32_t input_mask,
                     const uint8_t *conv, uint32_t flags, char *out, size_t cap);
 
+/* Vulkan VKR_RZ=1 (vk_core.h vkr_rz): w-buffered depth goes out as 0.0009765625 over the depth word, which
+ * the rasterizer interpolates exactly (it is linear on screen); set before the first shader. 0 elsewhere. */
+extern int gpu_vsh_rz;
+
 #endif

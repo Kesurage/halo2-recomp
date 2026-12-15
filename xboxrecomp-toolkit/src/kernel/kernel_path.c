@@ -1230,6 +1230,14 @@ static void xbox_volatile_parts_atexit(void)
         xbox_delete_dir_best_effort(s_part_img_dir);
 }
 
+/* An app that ends with _exit (Android: exit() tore libraries down under running threads) calls this for
+ * the folders the atexit handlers would have removed. */
+void xbox_PathQuitCleanup(void)
+{
+    xbox_ephemeral_maps_atexit();
+    xbox_volatile_parts_atexit();
+}
+
 static int xbox_prepare_volatile_part_dir(void)
 {
     if (s_part_img_dir[0])

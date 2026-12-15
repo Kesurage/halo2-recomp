@@ -32,10 +32,14 @@ extern ptrdiff_t xbox_GetMemoryOffset(void);
 
 /* Windows (a VEH decodes the trapped access) and Linux x86-64 (the title's SIGSEGV handler, through
  * xbox_PosixMmioFault): the Linux dedicated server, 2026-12-08. Other hosts get the stubs at the end. */
-#if defined(_WIN32) || (defined(__x86_64__) && defined(__linux__))
+#if defined(_WIN32) || (defined(__x86_64__) && defined(__linux__)) || (defined(__aarch64__) && defined(__linux__))
 #if !defined(_WIN32)
 #  define NVNET_POSIX 1
-#  include "../platform/mmio_decode_x86_64.h"
+#  if defined(__aarch64__)      /* Android/Linux arm64 (the android branch's test server): the A64 decoder, as OHCI's */
+#    include "../platform/mmio_decode_a64.h"
+#  else
+#    include "../platform/mmio_decode_x86_64.h"
+#  endif
 #  include <unistd.h>
 #  define NVNET_TLS __thread
 #else
@@ -689,9 +693,15 @@ int xbox_NvnetHandleMmio(void *ctx, uint32_t va)
         return 0;
 #ifdef NVNET_POSIX
     /* from a signal handler (xbox_PosixMmioFault), as OHCI's: stdio deliberately, see apu_mmio_hook.c */
+#  if defined(__aarch64__)
+    ok = mmio_emulate_a64((ucontext_t *)ctx, va - NIC_BASE, NULL, nic_read, nic_write);
+    if (!ok && s_undecoded++ < 20) {
+        const uint8_t *ip = (const uint8_t *)(uintptr_t)A64_CTX_PC((ucontext_t *)ctx);
+#  else
     ok = mmio_emulate_x86_64((ucontext_t *)ctx, va - NIC_BASE, NULL, nic_read, nic_write);
     if (!ok && s_undecoded++ < 20) {
         const uint8_t *ip = (const uint8_t *)(uintptr_t)((ucontext_t *)ctx)->uc_mcontext.gregs[REG_RIP];
+#  endif
         fprintf(stderr, "  [NVNET] undecoded access at +0x%03X: %02X %02X %02X %02X %02X %02X\n",
                 va - NIC_BASE, ip[0], ip[1], ip[2], ip[3], ip[4], ip[5]);
     }

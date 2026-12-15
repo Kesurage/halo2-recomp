@@ -346,7 +346,9 @@ int h2_server_on(void)
         GetModuleFileNameA(NULL, s_dir, sizeof s_dir);
         if ((sl = strrchr(s_dir, '\\')) != NULL) *sl = 0;
         snprintf(s_ini, sizeof s_ini, "%s\\%s\\server.ini", s_dir, h2_data_name());
-#ifdef H2_LINUX_SERVER
+#if defined(H2_APP)
+        s_on = 0;           /* the Android app is the game, never the server */
+#elif defined(H2_LINUX_SERVER)
         s_on = GetPrivateProfileIntA("server", "enabled", 0, s_ini) ? 1 : 0;
 #else
         /* Windows: only with -server (h2server.exe, the server shortcut), never from a setting, so the game
@@ -1036,11 +1038,20 @@ static DWORD WINAPI srv_thread(void *arg)
             bal_t = now + (have > add_had ? 1000 : 30000);
             if (cur != 14) { cur = 14; prev = -1; screen_since = now; }
         }
+        {   /* the Android relaunch hunt: when the movie flag (0x52BEA4) and handle (0x52BEA8) change */
+            static uint32_t s_mv = 0xFFFFFFFF;
+            uint32_t mv = (uint32_t)MEM8(0x52BEA4) | (MEM32(0x52BEA8) ? 2u : 0u);
+            if (mv != s_mv) { srv_log("movie: flag %u handle %s (screen %d)\n", mv & 1, (mv & 2) ? "set" : "none", cur); s_mv = mv; }
+        }
         if (!lobby_add && (LONG)(now - last_press) > 0 && (LONG)(now - screen_since) >= 0) {
             DWORD on = now - screen_since;
             switch (cur) {
             case 0:                                                                              /* boot: the intro */
-                if (on > 2000) { press(D_START, 0, 0); last_press = now + 2000; }
+                /* 0x52BEA4: the boot movie is playing; its skip (A or Start) relaunches the title (0x0021B2AC ->
+                 * XLaunchNewImage, launch data type 1), which a slow PC (the Android tablet, 2026-12-10) reaches.
+                 * On Linux the relaunch now keeps its launch data (kernel_bridge.c launch_handoff), so the next start
+                 * goes on to the title. */
+                if (on > 2000) { srv_log("boot: Start\n"); press(D_START, 0, 0); last_press = now + 2000; }
                 break;
             case 5: case 9:                                                                      /* title */
                 if (on > 1500) { press(D_START, 0, 0); last_press = now + 3000; }

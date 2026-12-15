@@ -17,8 +17,18 @@ set(XBOXRECOMP_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 add_subdirectory(${XBOXRECOMP_DIR} ${CMAKE_BINARY_DIR}/xboxrecomp)
 
 file(GLOB H2_GEN_SOURCES CONFIGURE_DEPENDS "${H2_ROOT}/src/recomp/gen/*.c")
+# H2_GEN_OVERRIDE_DIR: a generated file there (same name) replaces src/recomp/gen's copy (traces; android branch)
+set(H2_GEN_OVERRIDE_DIR "" CACHE PATH "folder of edited generated files")
+if(H2_GEN_OVERRIDE_DIR)
+  file(GLOB _h2_over "${H2_GEN_OVERRIDE_DIR}/*.c")
+  foreach(_f ${_h2_over})
+    get_filename_component(_n ${_f} NAME)
+    list(REMOVE_ITEM H2_GEN_SOURCES "${H2_ROOT}/src/recomp/gen/${_n}")
+    list(APPEND H2_GEN_SOURCES ${_f})
+  endforeach()
+endif()
 add_library(h2_gen OBJECT ${H2_GEN_SOURCES})
-target_include_directories(h2_gen PRIVATE ${H2_ROOT}/src ${H2_ROOT}/src/recomp ${XBOXRECOMP_DIR}/include ${XBOXRECOMP_DIR}/src)
+target_include_directories(h2_gen PRIVATE ${H2_ROOT}/src ${H2_ROOT}/src/recomp ${H2_ROOT}/src/recomp/gen ${XBOXRECOMP_DIR}/include ${XBOXRECOMP_DIR}/src)
 target_compile_options(h2_gen PRIVATE -w -include stdint.h)
 
 set(H2_SERVER_SOURCES
@@ -38,18 +48,52 @@ set(H2_SERVER_SOURCES
     ${H2_ROOT}/src/h2_release.c
     ${CMAKE_CURRENT_SOURCE_DIR}/compat/win_shim.c
     ${CMAKE_CURRENT_SOURCE_DIR}/server_stubs.c
+    ${H2_ROOT}/src/gpu/vsh_hlsl.c
+    ${H2_ROOT}/src/gpu/rc_hlsl.c
     ${CMAKE_CURRENT_SOURCE_DIR}/server_main.c
     ${CMAKE_CURRENT_SOURCE_DIR}/tray_linux.c
     ${CMAKE_CURRENT_SOURCE_DIR}/disc_setup.c
 )
 add_executable(h2server ${H2_SERVER_SOURCES} $<TARGET_OBJECTS:h2_gen>)
 target_include_directories(h2server BEFORE PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/compat)
-target_include_directories(h2server PRIVATE ${H2_ROOT}/src ${H2_ROOT}/src/recomp ${XBOXRECOMP_DIR}/include ${XBOXRECOMP_DIR}/src
+target_include_directories(h2server PRIVATE ${H2_ROOT}/src ${H2_ROOT}/src/recomp ${XBOXRECOMP_DIR}/include ${XBOXRECOMP_DIR}/src ${XBOXRECOMP_DIR}/src/kernel
     ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_definitions(h2server PRIVATE H2_LINUX_SERVER=1)
 target_compile_options(h2server PRIVATE -Wno-deprecated-declarations -Wno-int-conversion -Wno-incompatible-pointer-types -Wno-pointer-sign)
 find_package(OpenSSL REQUIRED)
 target_link_libraries(h2server PRIVATE xboxrecomp OpenSSL::Crypto m pthread dl)
+
+# H2_VULKAN: the PC renderer (src/gpu, unchanged) on Vulkan through a Direct3D 11 shim (src/gpu/vk), drawn when the
+# server runs with H2_GPU=1. Needs Vulkan headers/loader and glslang (HLSL front end). The Android experiment.
+option(H2_VULKAN "build the Vulkan renderer into h2server" OFF)
+if(H2_VULKAN)
+    enable_language(CXX)
+    set(VK_DIR ${H2_ROOT}/src/gpu/vk)
+    # the direct Vulkan renderer (vk_backend.c on vk_core); no D3D header anywhere (VKR_NO_D3D)
+    add_custom_command(OUTPUT ${CMAKE_BINARY_DIR}/vk_backend.c
+        COMMAND python3 ${VK_DIR}/port/assemble.py ${CMAKE_BINARY_DIR}/vk_backend.c
+        DEPENDS ${VK_DIR}/port/part1.c ${VK_DIR}/port/part2.c ${VK_DIR}/port/part3.c ${VK_DIR}/port/part4.c
+                ${VK_DIR}/port/part5.c ${VK_DIR}/port/part6.c ${VK_DIR}/port/assemble.py)
+    add_library(h2_vk OBJECT ${CMAKE_BINARY_DIR}/vk_backend.c ${VK_DIR}/vk_core.c ${VK_DIR}/vk_output.c
+        ${VK_DIR}/vk_helpers.c ${VK_DIR}/vk_bc.c ${VK_DIR}/vk_win.c ${VK_DIR}/vk_stubs.c ${VK_DIR}/vk_tex_pack.c ${VK_DIR}/vk_etc.c
+        ${H2_ROOT}/src/gpu/render_scale.c ${H2_ROOT}/src/gpu/texture_decode.c ${H2_ROOT}/src/gpu/shader_cache.c
+        ${H2_ROOT}/src/perf_counters.c)
+    target_include_directories(h2_vk BEFORE PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/compat)
+    target_include_directories(h2_vk PRIVATE ${VK_DIR} ${H2_ROOT}/src ${H2_ROOT}/src/gpu ${H2_ROOT}/src/recomp
+        ${XBOXRECOMP_DIR}/include ${XBOXRECOMP_DIR}/src ${XBOXRECOMP_DIR}/src/kernel ${XBOXRECOMP_DIR}/src/d3d
+        ${XBOXRECOMP_DIR}/src/video)
+    target_compile_definitions(h2_vk PRIVATE H2_LINUX_SERVER=1 H2_VULKAN=1 VKR_NO_D3D=1 VKD_BACKEND_TU=1)
+    target_compile_options(h2_vk PRIVATE -w -include ${VK_DIR}/include/vk_prelude.h)
+    # the shader generators' Vulkan-only guards (window-clip loop cap, vertex position guard)
+    set_source_files_properties(${H2_ROOT}/src/gpu/vsh_hlsl.c ${H2_ROOT}/src/gpu/rc_hlsl.c PROPERTIES COMPILE_DEFINITIONS VKR_NO_D3D=1)
+    add_library(h2_vk_hlsl OBJECT ${VK_DIR}/vk_hlsl.cpp)
+    target_compile_definitions(h2_vk_hlsl PRIVATE ENABLE_HLSL=1 ENABLE_OPT=1)
+    target_include_directories(h2_vk_hlsl PRIVATE ${VK_DIR} ${GLSLANG_INCLUDE_DIR})
+    target_sources(h2server PRIVATE $<TARGET_OBJECTS:h2_vk> $<TARGET_OBJECTS:h2_vk_hlsl>)
+    target_compile_definitions(h2server PRIVATE H2_VULKAN=1)
+    set_target_properties(h2server PROPERTIES LINKER_LANGUAGE CXX)
+    target_link_libraries(h2server PRIVATE ${H2_GLSLANG_LIBS} vulkan)
+endif()
 
 # halo2_import and halo2_mappack: the Windows importers (../installer) built on Linux with installer/posix, so the
 # server can set itself up from the player's disc images (server_main.c: disc_setup). The title update patches go

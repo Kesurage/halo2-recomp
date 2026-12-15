@@ -204,12 +204,18 @@ static inline float run_svf(sv_filter *sv, float in) {
 typedef struct {
     int buf_pos;
     struct {
-        float buf[HRTF_BUFLEN];
+        /* the history twice over (buf[i] == buf[i + HRTF_BUFLEN]): the taps
+         * read straight down from idx + HRTF_BUFLEN with no wrap test */
+        float buf[2 * HRTF_BUFLEN];
         float hrir_coeff_cur[HRTF_NUM_TAPS];
         float hrir_coeff_tar[HRTF_NUM_TAPS];
     } ch[2];
     float itd_cur;
     float itd_tar;
+    /* 1 once a smoothing step changed nothing: the coefficients sit where the
+     * float steps end, and every later step would leave them the same until
+     * new targets come (hrtf_filter_set_target_params clears it) */
+    int settled;
 } HrtfFilter;
 
 static inline void hrtf_filter_init(HrtfFilter *f) {
@@ -225,6 +231,7 @@ static inline void hrtf_filter_clear_history(HrtfFilter *f) {
 static inline void
 hrtf_filter_set_target_params(HrtfFilter *f, float hrir_coeff[2][HRTF_NUM_TAPS],
                               float itd) {
+    f->settled = 0;
     f->itd_tar = fmaxf(-(float)HRTF_MAX_DELAY_SAMPLES,
                         fminf(itd, (float)HRTF_MAX_DELAY_SAMPLES));
     for (int ch = 0; ch < 2; ch++) {
@@ -246,14 +253,22 @@ static inline float hrtf_filter_smooth_param(float cur, float tar) {
 }
 
 static inline void hrtf_filter_step_parameters(HrtfFilter *f) {
+    int moved = 0;
+    float it;
+    if (f->settled) return;
     for (int ch = 0; ch < 2; ch++) {
         float *cc = f->ch[ch].hrir_coeff_cur;
         float *ct = f->ch[ch].hrir_coeff_tar;
         for (int k = 0; k < HRTF_NUM_TAPS; k++) {
-            cc[k] = hrtf_filter_smooth_param(cc[k], ct[k]);
+            float nv = hrtf_filter_smooth_param(cc[k], ct[k]);
+            moved |= nv != cc[k];
+            cc[k] = nv;
         }
     }
-    f->itd_cur = hrtf_filter_smooth_param(f->itd_cur, f->itd_tar);
+    it = hrtf_filter_smooth_param(f->itd_cur, f->itd_tar);
+    moved |= it != f->itd_cur;
+    f->itd_cur = it;
+    if (!moved) f->settled = 1;
 }
 
 static inline void hrtf_filter_process(HrtfFilter *f,
@@ -264,7 +279,7 @@ static inline void hrtf_filter_process(HrtfFilter *f,
         for (int ch = 0; ch < 2; ch++) {
             float *buf = f->ch[ch].buf;
             float *coeff = f->ch[ch].hrir_coeff_cur;
-            buf[f->buf_pos] = in[n][ch];
+            buf[f->buf_pos] = buf[f->buf_pos + HRTF_BUFLEN] = in[n][ch];
             float d = f->itd_cur * (ch == 0 ? +1.0f : -1.0f);
             if (d < 0.0f) d = 0.0f;
             int di = (int)d;
@@ -274,22 +289,21 @@ static inline void hrtf_filter_process(HrtfFilter *f,
              * index wrapped by a compare instead of two divisions a tap
              * and the fractional-delay test made once per sample: the HRTF
              * was 40% of the APU thread on an i5-8250U (2026-11-22). */
+            /* the mirrored history: from idx1 + HRTF_BUFLEN down is the
+             * same ring read without wrapping (di <= HRTF_MAX_DELAY_SAMPLES,
+             * so idx1 + HRTF_BUFLEN - HRTF_NUM_TAPS stays >= 0) */
             int idx1 = f->buf_pos - di;
             if (idx1 < 0) idx1 += HRTF_BUFLEN;
+            const float *h = buf + idx1 + HRTF_BUFLEN;
             if (dfrac > 0.0f) {
                 float w0 = 1 - dfrac;
                 for (int k = 0; k < HRTF_NUM_TAPS; k++) {
-                    int idx2 = idx1 - 1;
-                    if (idx2 < 0) idx2 += HRTF_BUFLEN;
-                    float s = buf[idx1] * w0 + buf[idx2] * dfrac;
+                    float s = h[-k] * w0 + h[-k - 1] * dfrac;
                     acc += coeff[k] * s;
-                    idx1 = idx2;
                 }
             } else {
-                for (int k = 0; k < HRTF_NUM_TAPS; k++) {
-                    acc += coeff[k] * buf[idx1];
-                    if (--idx1 < 0) idx1 += HRTF_BUFLEN;
-                }
+                for (int k = 0; k < HRTF_NUM_TAPS; k++)
+                    acc += coeff[k] * h[-k];
             }
             out[n][ch] = acc;
         }

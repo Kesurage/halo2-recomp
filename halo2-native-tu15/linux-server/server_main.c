@@ -111,13 +111,56 @@ static void null_clear(const Nv2aSurface *s, const Nv2aRenderState *rs, uint32_t
 static void null_draw(const Nv2aSurface *s, const Nv2aBatch *b) { (void)s; (void)b; }
 static void null_flip(void) {}
 static void null_xdraw(const Nv2aSurface *s, const Nv2aXBatch *b) { (void)s; (void)b; }
-static int null_xdraw_vsh(const Nv2aSurface *s, const Nv2aXVsBatch *b) { (void)s; (void)b; return 1; }
+/* H2_VSH_DUMP=<dir>: write each distinct vertex program as the HLSL the PC renderer would compile
+ * (gpu_vsh_hlsl), for testing the shaders on other GPU APIs (the Android experiment). */
+#include "gpu/vsh_hlsl.h"
+static void vsh_dump(const Nv2aXVsBatch *b)
+{
+    static const char *dir;
+    static int checked, n;
+    static uint64_t seen[4096];
+    static char src[256 * 1024];
+    uint8_t conv[16] = {0};
+    uint64_t h = 1469598103934665603ull;
+    uint32_t i, k;
+    if (!checked) { checked = 1; dir = getenv("H2_VSH_DUMP"); if (dir && !*dir) dir = NULL; }
+    if (!dir || !b->program || n >= 4096) return;
+    if (b->nstreams)
+        for (k = 0; k < b->ninputs && k < 16; k++) {
+            uint8_t c = b->in[k].conv;
+            switch (c >> 4) {
+            case NV2A_XVS_COLOR: case NV2A_XVS_UBYTE: case NV2A_XVS_SHORT: case NV2A_XVS_CMP:
+            case NV2A_XVS_SHORT_NORM: conv[k] = c; break;
+            default: break;
+            }
+        }
+    for (i = 0; i < b->ninstr; i++)
+        for (k = 0; k < 4; k++) h = (h ^ b->program[i][k]) * 1099511628211ull;
+    h = (h ^ b->input_mask) * 1099511628211ull;
+    for (k = 0; k < 16; k++) h = (h ^ conv[k]) * 1099511628211ull;
+    for (i = 0; i < (uint32_t)n; i++)
+        if (seen[i] == h) return;
+    seen[n++] = h;
+    {
+        size_t len = gpu_vsh_hlsl(b->program, b->ninstr, b->input_mask, conv, 0, src, sizeof src);
+        char path[512];
+        FILE *f;
+        snprintf(path, sizeof path, "%s/vsh_%016llX.hlsl", dir, (unsigned long long)h);
+        if (len && (f = fopen(path, "wb")) != NULL) { fwrite(src, 1, len, f); fclose(f); }
+    }
+}
+static int null_xdraw_vsh(const Nv2aSurface *s, const Nv2aXVsBatch *b) { (void)s; vsh_dump(b); return 1; }
 static int null_raw_ok(void) { return 1; }
 static const Nv2aBackend s_null_backend = { null_clear, null_draw, null_flip };
 static const Nv2aBackendExt s_null_backend_ext = { null_xdraw, null_xdraw_vsh, NULL, null_raw_ok, NULL,
                                                    NULL, NULL, NULL, NULL, 0 };
 
 /* ---- faults: trapped hardware registers (APU, AC'97, USB, the NIC) are emulated; anything else is a crash ---- */
+#if defined(__aarch64__)
+#define H2_CTX_PC(uc) ((uc)->uc_mcontext.pc)    /* the Android (ARM64) experiment */
+#else
+#define H2_CTX_PC(uc) ((uc)->uc_mcontext.gregs[REG_RIP])
+#endif
 static void on_fault(int sig, siginfo_t *si, void *ucv)
 {
     uintptr_t fault = (uintptr_t)si->si_addr;
@@ -127,12 +170,12 @@ static void on_fault(int sig, siginfo_t *si, void *ucv)
         const ucontext_t *uc = (const ucontext_t *)ucv;
         fprintf(stderr, "[CRASH] %s at RIP=0x%llX, fault addr=0x%llX (Xbox VA 0x%08X)\n",
                 sig == SIGBUS ? "bus error" : "access violation",
-                (unsigned long long)uc->uc_mcontext.gregs[REG_RIP], (unsigned long long)fault,
+                (unsigned long long)H2_CTX_PC(uc), (unsigned long long)fault,
                 (uint32_t)(fault - (uintptr_t)g_xbox_mem_offset));
         {   /* the offset in h2server, for: addr2line -fe h2server 0x<offset> */
             extern char __executable_start;
             fprintf(stderr, "  in h2server at +0x%llX\n",
-                    (unsigned long long)((uintptr_t)uc->uc_mcontext.gregs[REG_RIP] - (uintptr_t)&__executable_start));
+                    (unsigned long long)((uintptr_t)H2_CTX_PC(uc) - (uintptr_t)&__executable_start));
         }
         {   /* the host mapping around the fault: its protection says who closed it */
             FILE *m = fopen("/proc/self/maps", "r");
@@ -235,6 +278,12 @@ static void server_ini_ensure(const char *root)
         WritePrivateProfileStringA("server", "enabled", "1", p);
 }
 
+#ifdef H2_APP
+/* The Android app (android/app_android.c): the game itself, not the server -- menus, campaign, split screen,
+ * System Link as a player -- with the window, controllers and sound. app_android.c runs this on the game thread. */
+int h2_game_main(int argc, char **argv);
+#define main h2_game_main
+#endif
 int main(int argc, char **argv)
 {
     char root[4096], *sl;
@@ -265,6 +314,7 @@ int main(int argc, char **argv)
     }
     argc = o;
     argv[argc] = NULL;
+#ifndef H2_APP
     if (argc >= 2 && !strcmp(argv[1], "console"))
         return h2_server_console_client(argc - 2, argv + 2);
     if (argc >= 2 && (!strcmp(argv[1], "-h") || !strcmp(argv[1], "--help"))) {
@@ -297,6 +347,11 @@ int main(int argc, char **argv)
         return 1;
     }
     h2_server_linux_prep();         /* server.log, the server's name, its profiles (h2_server_ui.inc) */
+#else
+    (void)setup_only;
+    if (h2_disc_setup(root, 0)) return 1;
+    h2_diag_start_log();
+#endif
 
     /* main.c's defaults, plus the server's: the NIC on, nothing on screen, no sound, no host controllers */
     set_default("RECOMP_VBLANK", "paced");
@@ -309,7 +364,7 @@ int main(int argc, char **argv)
     set_default("RECOMP_TITLE_KEVENTS", "1");
     set_default("RECOMP_DISPATCH_GATE", "1");
     set_default("RECOMP_USB", "1");
-    set_default("RECOMP_USB_PADS", "4");     /* the bots' pads */
+    set_default("RECOMP_USB_PADS", "4");     /* the bots' pads; the app: four controller ports */
     set_default("RECOMP_HEAP_RECLAIM", "1");
     set_default("RECOMP_CONTIG_AVOID_IMAGE", "1");
     set_default("RECOMP_NET", "1");
@@ -323,17 +378,26 @@ int main(int argc, char **argv)
     set_default("RECOMP_LAUNCH_DIR", h2_data_name());
     setenv("RECOMP_XBLC_MIC", "0", 1);
     unsetenv("RECOMP_FB_WINDOW");
+#ifdef H2_APP
+    set_default("RECOMP_AUDIO_BUF_COUNT", "8");  /* main.c's: the device ran dry with 4 */
+#else
     set_default("SDL_AUDIODRIVER", "dummy");
     set_default("SDL_VIDEODRIVER", "dummy");
+#endif
     {   /* the console identity, when the install has one (h2_release.c does the same on Windows) */
         struct stat st;
         if (stat("data/Identity/eeprom.bin", &st) == 0) set_default("RECOMP_XBOX_EEPROM", "data/Identity/eeprom.bin");
         if (stat("data/Identity/eepromkey.bin", &st) == 0) set_default("RECOMP_XBOX_EEPROM_KEY_FILE", "data/Identity/eepromkey.bin");
         if (stat("data/Identity/titlekeys.bin", &st) == 0) set_default("RECOMP_XBOX_TITLE_KEYS", "data/Identity/titlekeys.bin");
     }
+#ifndef H2_APP
     xbox_audio_off = 1;
     xbox_input_off = 1;
+#endif
+#ifndef H2_APP
     g_halo2_single_vblank = 0;      /* 30 fps, the retail rate: the simulation ticks 30 times a second */
+#endif
+    /* the app: its Frame rate setting (app_menu.c, applied before this) chooses 30 or 60 */
     xbox_cache_share_read = 1;      /* dev parity with main.c (the co-op resync reads its own checkpoint) */
 
     memset(&sa, 0, sizeof sa);
@@ -362,11 +426,30 @@ int main(int argc, char **argv)
         extern void nv2a_pb_set_inline_packed_layout(int enable);
         nv2a_pb_set_inline_packed_layout(1);
     }
-    nv2a_backend_ext_register(&s_null_backend_ext);
-    nv2a_backend_register(&s_null_backend);
-    fprintf(stderr, "[GPU] dedicated server: no GPU back end (nothing drawn)\n");
+#ifdef H2_VULKAN
+    /* H2_GPU=1: draw with the PC renderer on Vulkan (gpu/vk; the Android experiment); the app always draws */
+#ifdef H2_APP
+    if (1) {
+#else
+    if (getenv("H2_GPU") && !strcmp(getenv("H2_GPU"), "1")) {
+#endif
+        extern int bruteforce_d3d11_install(void);
+        if (bruteforce_d3d11_install())
+            fprintf(stderr, "[GPU] Vulkan renderer installed\n");
+        else {
+            fprintf(stderr, "[GPU] Vulkan renderer failed; no GPU back end\n");
+            nv2a_backend_ext_register(&s_null_backend_ext);
+            nv2a_backend_register(&s_null_backend);
+        }
+    } else
+#endif
+    {
+        nv2a_backend_ext_register(&s_null_backend_ext);
+        nv2a_backend_register(&s_null_backend);
+        fprintf(stderr, "[GPU] dedicated server: no GPU back end (nothing drawn)\n");
+    }
     g_apu_state = mcpx_apu_init_standalone((uint8_t *)xbox_GetMemoryBase());
-    fprintf(stderr, "[BOOT] emulated APU %s\n", g_apu_state ? "up (no audio device)" : "FAILED to initialise");
+    fprintf(stderr, "[BOOT] emulated APU %s\n", g_apu_state ? "up" : "FAILED to initialise");
 
     xbox_kernel_init();
     {
@@ -375,6 +458,7 @@ int main(int argc, char **argv)
         extern void xbox_path_set_in_memory_partitions(int enable);
         xbox_path_set_ephemeral_cache_maps(1);
         xbox_path_set_in_memory_partitions(1);
+#ifndef H2_APP
         {   /* the server's own profiles: data/ServerData/UDATA (h2_server.c), out of a normal game's list */
             extern void h2_server_save_root(char *out, size_t n);
             extern void xbox_path_set_udata_dir(const char *dir);
@@ -382,6 +466,7 @@ int main(int argc, char **argv)
             h2_server_save_root(sd, sizeof sd);
             xbox_path_set_udata_dir(sd);
         }
+#endif
         xbox_path_init(h2_game_name(), h2_data_name());
     }
     xbox_kernel_bridge_init();
@@ -392,6 +477,9 @@ int main(int argc, char **argv)
     g_esp = XBOX_STACK_TOP;
     if (!recomp_dispatch_init())
         fprintf(stderr, "[BOOT] flat dispatch unavailable; indirect calls use the binary search\n");
+#ifdef H2_APP
+    cli = 1;                        /* no tray: the app's window is the game */
+#endif
     if (!cli) {                     /* the tray icon, as on Windows; else this terminal is the console. After the
                                      * memory layout: GTK's libraries map memory, and before it some landed in the
                                      * Xbox window (a crash at Xbox VA 0x80596000, 2026-12-08) */
@@ -406,6 +494,12 @@ int main(int argc, char **argv)
     }
     xbox_WatchdogStart();
     fprintf(stderr, "[BOOT] starting the game\n");
+#if defined(__ANDROID__)
+    {   /* RECOMP_PERF_CSV=<csv>: per-frame timings (recomp_perf.c), the game thread's CPU time among them */
+        extern void rpz_init_main_thread(void);
+        rpz_init_main_thread();
+    }
+#endif
     xbe_entry_point();
     fprintf(stderr, "[BOOT] the game returned\n");
     return 0;

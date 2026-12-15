@@ -250,6 +250,10 @@ const volatile uint8_t *xbox_PhysRamNameMap(void);
 /* Whether physical byte `pa` lies in a live heap block the title named:
  * the page map refined to the block (see xbox_PhysRamNamedAt). */
 int xbox_PhysRamNamedAt(uint32_t pa);
+/* The page holding pa was named (no byte precision), and the number bumped after any page-map change. */
+int xbox_PhysRamPageNamed(uint32_t pa);
+int xbox_PhysRamPageWholeNamed(uint32_t pa);
+extern volatile uint32_t g_xbox_phys_map_gen;
 uint32_t xbox_ContiguousInUseBytes(void);
 
 /* Conservative free physical pages from the guest's tracked allocations and

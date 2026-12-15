@@ -158,8 +158,18 @@ static void put_src(Buf *b, const char *var, const uint32_t *ins, int which,
     put(b, ";\n");
 }
 
+/* Vulkan: the position again as an ordinary varying (VKDPOS0, location 20), which the GLSL geometry shader reads: the
+ * Adreno 6xx Vulkan 1.1 driver hands a geometry shader garbage for an HLSL vertex shader's SV_Position (vk port
+ * part5.c s_vsh_gs_glsl; moto g 5G 2023, 2026-12-10) */
+#ifdef VKR_NO_D3D
+#define GPU_VSH_POS_VARYING " float4 vkdpos : VKDPOS;"
+#define GPU_VSH_POS_COPY "  o.vkdpos = o.p;\n"
+#else
+#define GPU_VSH_POS_VARYING ""
+#define GPU_VSH_POS_COPY ""
+#endif
 #define GPU_VSH_OUT \
-    "struct VSOut { float4 p : SV_Position; noperspective float4 d0 : COLOR0;\n" \
+    "struct VSOut { float4 p : SV_Position;" GPU_VSH_POS_VARYING " noperspective float4 d0 : COLOR0;\n" \
     "  noperspective float4 d1 : COLOR1; noperspective float fog : FOG;\n" \
     "  float4 tc0 : TEXCOORD0; float4 tc1 : TEXCOORD1;\n" \
     "  float4 tc2 : TEXCOORD2; float4 tc3 : TEXCOORD3; float fogp : FOG1;\n" \
@@ -188,6 +198,7 @@ const char gpu_vsh_gs_hlsl[] =
     "cbuffer V : register(b1) { float4 K[192]; float4 vsinfo; float4 foginfo; float4 zinfo;\n"
     "  float4 wideinfo; float4 viewinfo; float4 splitinfo; float4 splitinfo2; float4 splitinfo3; };\n"
     GPU_VSH_OUT
+    "// inputs take their outputs' interpolation (vk_hlsl.cpp gs_match_interpolation)\n"
     "[maxvertexcount(3)]\n"
     "void gs_main(triangle VSOut v[3], inout TriangleStream<VSOut> s) {\n"
     "  [unroll] for (int i = 0; i < 3; i++)\n"
@@ -316,6 +327,8 @@ static const char s_conv_head[] =
     "float4 cvcmp(uint v) {\n"
     "  int x = asint(v << 21) >> 21, y = asint(v << 10) >> 21, z = asint(v) >> 22;\n"
     "  return float4(cvT.Load(x + 1024), cvT.Load(y + 1024), cvT.Load(z + 2560), 1.0); }\n";
+
+int gpu_vsh_rz;
 
 size_t gpu_vsh_hlsl(const uint32_t (*prog)[4], uint32_t n, uint32_t input_mask,
                     const uint8_t *conv, uint32_t flags, char *out, size_t cap)
@@ -471,9 +484,16 @@ size_t gpu_vsh_hlsl(const uint32_t (*prog)[4], uint32_t n, uint32_t input_mask,
         "  PRECISE float x = P.x * surf.z * 2.0 - 1.0;\n"
         "  PRECISE float y = 1.0 - P.y * surf.w * 2.0;\n"
         "  PRECISE float zr = ((zinfo.w > 0.5 ? P.w : P.z) - depth.x) * depth.y;\n"
-        "  PRECISE float z = depth.z > 0.5 ? saturate(zr) : zr;\n"
+        "%s"
         "  PRECISE float4 pos = float4(x * w, y * w, z * w, w);\n"
         "  o.p = pos;\n"
+#ifdef VKR_NO_D3D
+        /* Vulkan on Mali: a corner at NaN, infinity or far out of range stalls the tiler until the driver's
+         * watchdog cancels the job (2.3 s a frame in a match; the geometry shader's isfinite filter is compiled
+         * away). Such a corner goes outside the view, where clipping drops it. Tested by bits: no fast-math fold. */
+        "  if (any((asuint(pos) & 0x7f800000u) == 0x7f800000u) || any(abs(pos) > 1e15))\n"
+        "    o.p = float4(2.0, 2.0, 2.0, 1.0);\n"
+#endif
         "  o.clip.x = w - 1e-3;\n"
         "  o.clip.y = vsinfo.z > 0.5 ? (P.z - vsinfo.w) * w : 1.0;\n"
         /* SET_CLIP_MIN/MAX with ZCLAMP_EN = CULL: drop what lies outside the
@@ -484,12 +504,39 @@ size_t gpu_vsh_hlsl(const uint32_t (*prog)[4], uint32_t n, uint32_t input_mask,
         "  PRECISE float zs = zinfo.w > 0.5 ? 1.0 : w;\n"
         "  o.clip.z = zinfo.z > 0.5 ? (zc - zinfo.x) * zs : 1.0;\n"
         "  o.clip.w = zinfo.z > 0.5 ? (zinfo.y - zc) * zs : 1.0;\n"
+#ifdef VKR_NO_D3D
+        /* Vulkan on Mali: a clip distance at NaN or infinity drops the corner instead of reaching the clipper */
+        "  if (any((asuint(o.clip) & 0x7f800000u) == 0x7f800000u)) o.clip = float4(-1.0, -1.0, -1.0, -1.0);\n"
+#endif
         "  o.d0 = saturate(O3); o.d1 = saturate(O4); o.b0 = saturate(O7); o.b1 = saturate(O8);\n"
         "  o.fog = fogf(O5.x); o.fogp = o.fog;\n"
         "  o.tc0 = O9; o.tc1 = O10; o.tc2 = O11; o.tc3 = O12;\n"
+#ifdef VKR_NO_D3D
+        /* no geometry shader after it (Qualcomm, vk port ps_only): the w-buffer's clip range for the pixel shader,
+         * which then takes the pixel's own w (tC.w 0.25; the geometry shader's triangle setup gives 1) */
+        "  o.tA = float4(0, 0, 0, zinfo.z > 0.5 ? zinfo.x : -1.0); o.tB = float4(0, 0, 0, zinfo.z > 0.5 ? zinfo.y : viewinfo.z);\n"
+        "  o.tC = float4(0, 0, 0, zinfo.w > 0.5 ? 0.25 : 0.0);\n"
+#else
     "  o.tA = float4(0, 0, 0, 0); o.tB = float4(0, 0, 0, 0); o.tC = float4(0, 0, 0, 0);\n"
+#endif
+        GPU_VSH_POS_COPY
         "  return o;\n"
-        "}\n");
+        "}\n",
+        gpu_vsh_rz
+        /* reversed depth: a w-buffered vertex's depth is 0.0009765625 over its depth word (w, clamped to the far
+         * value without a clip range, as the pixel path clamps it; the decal bias, depth.w, nearer by a share of w
+         * at 2..64 units). Linear on screen in 1 / w: the rasterizer interpolates it exactly. */
+        ? "  PRECISE float z = zr;\n"
+          "  if (zinfo.w > 0.5) {\n"
+          "    PRECISE float wc = zinfo.z > 0.5 ? w : min(w, viewinfo.z);\n"
+          "    PRECISE float sh = depth.w > 0.0 ? clamp(wc * depth.w, 2.0, 64.0) : 0.0;\n"
+          /* clip z = w * z: 0.0009765625 (a constant) for an unbiased vertex in range, so the clipper's new corners
+           * at the near plane get it too; a corner behind the camera (w < 0) keeps that constant, not w * 1 (which
+           * dropped the floor at the player's feet when its triangles were cut, Cairo Station 2026-12-13) */
+          "    PRECISE float wd = (wc - sh) * depth.y * 16777215.0;\n"
+          "    z = 0.0009765625 / (wd > 0.0009765625 ? wd : w * depth.y * 16777215.0);\n"
+          "  }\n"
+        : "  PRECISE float z = depth.z > 0.5 ? saturate(zr) : zr;\n");
     if (b.overflow)
         return 0;
     return b.n;

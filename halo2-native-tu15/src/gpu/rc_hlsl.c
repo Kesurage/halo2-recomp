@@ -224,8 +224,12 @@ size_t gpu_rc_hlsl(const GpuRcKey *k, char *out, size_t cap)
              * every input after it by one register.
              * w-buffer draws come from the vertex-program path, whose geometry
              * shader adds the triangle's screen corners (vsh_hlsl.c). */
-            k->wbuffer ? "\n  nointerpolation float4 tA : TRIA; nointerpolation float4 tB : TRIB;\n"
-                         "  nointerpolation float4 tC : TRIC;" : "");
+            (k->wbuffer & 1) ? (k->wbuffer & 2)
+                ? "\n  nointerpolation float4 tA : TRIA; nointerpolation float4 tB : TRIB;\n"
+                  "  nointerpolation float4 tC : TRIC; float4 b0 : BCOLOR0; float4 b1 : BCOLOR1; bool ff : SV_IsFrontFace;"
+                : "\n  nointerpolation float4 tA : TRIA; nointerpolation float4 tB : TRIB;\n"
+                  "  nointerpolation float4 tC : TRIC;"
+            : (k->wbuffer & 2) ? "\n  float4 b0 : BCOLOR0; float4 b1 : BCOLOR1; bool ff : SV_IsFrontFace;" : "");
     }
     put(&b,
         /* map_in */
@@ -257,7 +261,7 @@ size_t gpu_rc_hlsl(const GpuRcKey *k, char *out, size_t cap)
         "    lo = lo >= 32768.0 ? (lo - 65536.0) / 32767.0 : lo / 32767.0;\n"
         "    return float3(hi, lo, sqrt(max(0.0, 1.0 - hi * hi - lo * lo))); }\n"
         "  return c.rgb; }\n");
-    if (k->wbuffer)
+    if (k->wbuffer & 1)
         /* SV_Position.w is the clip w, interpolated perspective-correctly as
          * the NV2A w-buffer does; depth.w is the decal bias (depth units). */
         put(&b,
@@ -272,7 +276,14 @@ size_t gpu_rc_hlsl(const GpuRcKey *k, char *out, size_t cap)
              * clip range the pixel is dropped. Without it Halo 2's bay water
              * covered Metropolis's tunnels below sea level. */
             "  float wz = i.p.w;\n"
-            "  if (i.tC.w > 0.5) {\n"
+#ifdef VKR_NO_D3D
+            "  wz = 1.0 / i.p.w;\n"                     /* Vulkan's FragCoord.w is 1 / w */
+#endif
+            "  if (i.tC.w > 0.1 && i.tC.w < 0.5) {\n"     /* no geometry shader: the pixel's own w (vk ps_only) */
+            "    if (!(wz > 0.0) || !isfinite(wz)) wz = 3.402823e38;\n"
+            "    if (i.tA.w < 0.0) wz = clamp(wz, 0.0, i.tB.w);\n"
+            "    else if (wz < i.tA.w || i.tB.w < wz) discard;\n"
+            "  } else if (i.tC.w > 0.5) {\n"
             "    float2 q = i.p.xy;\n"
             "    precise float b0 = ar(q, i.tB.xy, i.tC.xy) / i.tA.z, b1 = ar(q, i.tC.xy, i.tA.xy) / i.tB.z;\n"
             "    precise float b2 = ar(q, i.tA.xy, i.tB.xy) / i.tC.z, sum = b0 + b1 + b2;\n"
@@ -291,12 +302,22 @@ size_t gpu_rc_hlsl(const GpuRcKey *k, char *out, size_t cap)
              * camera that a face's eyes and teeth stay behind its lids and lips (issue #15,
              * Cortana; a fixed 64 units plus a pixel's slope put them in front). */
             "  if (depth.w > 0.0) od -= clamp(od * depth.w, 2.0 / 16777215.0, 64.0 / 16777215.0);\n"
-            "  od = saturate(od);\n"
-            "  if (!window_allows(i.p.xy)) discard;\n");
+            "  od = saturate(od);\n");
+    else if (k->wbuffer & 8)
+        /* reversed depth (vk VKR_RZ, bit 16), a z-buffered draw: its depth encoded here, the decal bias first */
+        put(&b,
+            "float4 ps_main(PSIn i, out float od : SV_Depth) : SV_Target {\n"
+            "  od = i.p.z;\n"
+            "  if (depth.w > 0.0) od -= clamp(od * depth.w, 2.0 / 16777215.0, 64.0 / 16777215.0);\n"
+            "  od = saturate(od);\n");
     else
         put(&b,
-            "float4 ps_main(PSIn i) : SV_Target {\n"
-            "  if (!window_allows(i.p.xy)) discard;\n");
+            "float4 ps_main(PSIn i) : SV_Target {\n");
+    if ((k->wbuffer & 9) && (k->wbuffer & 0x10000))   /* reversed depth: VKR_RZC over the depth word */
+        put(&b, "  od = 0.0009765625 / max(od * 16777215.0, 0.0009765625);\n");
+    put(&b, "  if (!window_allows(i.p.xy)) discard;\n");
+    if (k->wbuffer & 2)     /* two-sided lighting without the geometry shader (vk ps_only): back faces take oB0/oB1 */
+        put(&b, "  if (%si.ff) { i.d0 = i.b0; i.d1 = i.b1; }\n", (k->wbuffer & 4) ? "" : "!");
     put(&b,
         "  float4 R[16];\n"
         "  float4 tc[4] = { i.tc0, i.tc1, i.tc2, i.tc3 };\n"
@@ -332,7 +353,10 @@ size_t gpu_rc_hlsl(const GpuRcKey *k, char *out, size_t cap)
             if (!k->tex_normalized[st])
                 put(&b, "    uv *= texinfo[%d].xy;\n", st);
             if (k->tex_depth[st]) {
-                put(&b, "    float d = t%d.Sample(s%d, uv).r * 16777215.0;\n", st, st);
+                if (k->wbuffer & 0x10000)   /* reversed depth (vk VKR_RZ): the word is VKR_RZC over the texel */
+                    put(&b, "    float d = min(0.0009765625 / max(t%d.Sample(s%d, uv).r, 1e-30), 16777215.0);\n", st, st);
+                else
+                    put(&b, "    float d = t%d.Sample(s%d, uv).r * 16777215.0;\n", st, st);
                 if (mode == 2)
                     put(&b, "    float z = clamp(tc[%d].z / q + texinfo[%d].z, 0.0, 16777215.0);\n", st, st);
                 else
