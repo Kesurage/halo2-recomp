@@ -1213,3 +1213,14 @@ patch(p54, 'loc_0001F926: ;\n', 'loc_0001F926: ;\n    h2_btn_glyph(esp + 0x30, M
       'h2_btn_glyph(esp + 0x30, MEM32(esp + 0x14));')
 patch(p54, "#include <math.h>\n", "#include <math.h>\n\nvoid h2_btn_char(uint32_t ch, uint32_t font);\nvoid h2_btn_glyph(uint32_t buf, uint32_t hdr);\n",
       'void h2_btn_glyph(uint32_t buf, uint32_t hdr);')
+
+# 55. A dedicated server draws no world. sub_0002B9F0 (stdcall, ret 68; its result unused) renders one local
+#     player's view from the camera, half the server's game thread on a Raspberry Pi with 4 bots. With
+#     H2_SERVER_NOVIEWS=1 (linux-server/server_main.c sets it) it returns at once during a match (the menus' player
+#     models need it); the window loop around it, the HUD and the frame flip still run (src/h2_interp.c). Skipping
+#     the whole window loop (sub_0002B5B0) instead stopped the frames and the match.
+p55 = find("void sub_0002B9F0(void)\n{")
+hook = "    h2_interp_view_render(eax, MEM32(esp + 8), MEM32(esp + 0x18));   /* interpolation, split-screen bounds (hand hook) */\n"
+patch(p55, hook, hook + "    if (h2_server_noviews()) { g_ebp = ebp; g_seh_ebp = ebp; esp += 72; return; }   /* headless server (hand hook) */\n",
+      "if (h2_server_noviews()) { g_ebp = ebp;")
+patch(p55, "#include <math.h>\n", "#include <math.h>\n\nint h2_server_noviews(void);\n", "int h2_server_noviews(void);")

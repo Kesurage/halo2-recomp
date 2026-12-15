@@ -808,6 +808,9 @@ static volatile LONG s_cmd_goto = -1;    /* play this playlist entry next (now i
 static volatile LONG s_cmd_start;        /* start now, whatever min_players says */
 static volatile LONG s_after_at = -1;    /* the entry after the current match (a goto during a match) */
 static volatile LONG s_cur_screen = -1, s_matches, s_enough_at;   /* for the web page's status */
+/* h2_interp.c: a match is being played (screen 231), the only time a headless server skips drawing its views: the
+ * menus' player models need them (a crash on the split screen profile screen without) */
+int h2_server_in_match(void) { return s_cur_screen == 231; }
 static volatile LONG s_want_end;         /* end the match (game thread) */
 static void web_moderate(void);          /* bans and lobby lock, every 100 ms on the menu thread */
 static void web_frame(void);             /* the web page's game-thread work, from h2_server_frame */

@@ -451,7 +451,9 @@ int h2_server_lcd_info(H2LcdInfo *o)
     n = lobby_list(pl, 16);
     for (i = 0; i < n; i++) {
         if (!pl[i].self) o->joined++;
-        else if (selves++) o->bots_now++;      /* the first of this machine's players is the server itself */
+        else if (selves++ || s_bots >= 4 || !_stricmp(s_host_default, "bot"))
+            o->bots_now++;                      /* the first of this machine's players is the server itself: a bot
+                                                 * only with bots 4 or host=bot (else a spectator) */
     }
     o->web_port = s_web_on ? s_web_port : 0;
     return 1;

@@ -2702,3 +2702,16 @@ static void interp_switch_pending(void)
     s_on = (int)w;
     fprintf(stderr, "[INTERP] smooth motion %s (setting changed)\n", w ? "on" : "off");
 }
+
+/* apply-gen-patches.py 55: H2_SERVER_NOVIEWS=1 (a dedicated server, no screen) skips the local players' 3D views
+ * while a match is played (h2_server.c) */
+int h2_server_in_match(void);
+int h2_server_noviews(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("H2_SERVER_NOVIEWS");
+        on = e && e[0] == '1';
+    }
+    return on && h2_server_in_match();
+}

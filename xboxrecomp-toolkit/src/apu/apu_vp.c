@@ -1225,6 +1225,19 @@ static void starve_frame_end(float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME])
  * Sample fetching from voice buffers
  * ============================================================ */
 
+/* RECOMP_APU_SILENT=1 (a dedicated server: nobody listens). Voices still move on -- their positions, loops, ends
+ * and stream buffers, which the title follows -- but no sample is read or decoded, and no filter, 3D sound or
+ * mixing runs. */
+static int vp_silent(void)
+{
+    static int silent = -1;
+    if (silent < 0) {
+        const char *e = getenv("RECOMP_APU_SILENT");
+        silent = e && e[0] == '1';
+    }
+    return silent;
+}
+
 static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
                        int num_samples_requested)
 {
@@ -1352,6 +1365,13 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
 
     int sample_count = 0;
     hwaddr stat_addr = 0;
+    if (vp_silent()) {             /* step the position only: the samples would go nowhere */
+        if (cbo <= ebo && num_samples_requested > 0) {
+            uint32_t left = ebo - cbo + 1;
+            sample_count = left < (uint32_t)num_samples_requested ? (int)left : num_samples_requested;
+            cbo += (uint32_t)sample_count;
+        }
+    } else
     for (; (sample_count < num_samples_requested) && (cbo <= ebo);
          sample_count++, cbo++) {
         if (sample_count == 0 && s_vstat_on != 0) {
@@ -1436,10 +1456,11 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
         }
     }
 
+    if (!vp_silent())
     vp_stat_samples(v, samples, sample_count, stat_addr,
                     voice_get_mask(d, (uint16_t)v, NV_PAVS_VOICE_CFG_FMT,
                                    0xFFFFFFFF));
-    if (!stream && loop && !adpcm && sample_count > 0)
+    if (!stream && loop && !adpcm && sample_count > 0 && !vp_silent())
         vp_ring_check(d, v, ba, ebo, (uint32_t)block_size,
                       cbo - (uint32_t)sample_count, samples, sample_count);
 
@@ -1742,6 +1763,8 @@ static void voice_process(MCPXAPUState *d,
 
     if (voice_should_mute(v)) { s_vwhy[v] = 4; return; }
     s_vwhy[v] = 0;
+
+    if (vp_silent()) return;      /* moved on above; filters, 3D sound and mixing only make sound */
 
     /* Low-pass filter */
     int fmode = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_MISC,

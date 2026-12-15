@@ -53,7 +53,9 @@
 #include "nv2a_census.h"
 #include "nv2a_gpu_audit.h"
 
-#define GPU_AUDIT(call) do { if (nv2a_gpu_audit_enabled()) { call; } } while (0)
+/* the audit switch is read once (a call per method was 4% of the command thread on a Raspberry Pi) */
+static int s_audit_on = -1;
+#define GPU_AUDIT(call) do { if (s_audit_on < 0 ? (s_audit_on = nv2a_gpu_audit_enabled()) : s_audit_on) { call; } } while (0)
 #if defined(_WIN32)
 #include <windows.h>
 #include <fcntl.h>
@@ -4883,6 +4885,15 @@ static void raster_batch(void)
     uint32_t i;
     uint32_t before = s_gpu.tris_drawn;
     int textured = 0;
+    static int nodraw = -1;
+
+    /* RECOMP_GPU_NODRAW=1 (a dedicated server: no screen): the commands still run (flips, fences, notifies and
+     * state the title waits on), but a draw's vertices are never fetched, transformed or packed */
+    if (nodraw < 0) {
+        const char *e = getenv("RECOMP_GPU_NODRAW");
+        nodraw = e && e[0] == '1';
+    }
+    if (nodraw) return;
 
     s_trace_route = 0;
     s_xf_trace_valid = 0;
@@ -7157,3 +7168,7 @@ void nv2a_pb_exec_report(void)
         s_unhandled_slot[(s_unhandled[i].method & 0x1FFC) / 4] = (uint16_t)(i + 1);
     fflush(stderr);
 }
+
+/* frames the game has finished: the Linux server's profiler turns it into frames per second of wall time (the
+ * [GPU] fps log line counts per CPU second: clock() is the whole process's CPU time) */
+uint32_t nv2a_pb_flips(void) { return s_gpu.flips; }

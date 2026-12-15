@@ -423,6 +423,14 @@ int main(int argc, char **argv)
     signal(SIGPIPE, SIG_IGN);       /* a web client that hangs up mid-reply */
     signal(SIGTERM, on_stop);
     signal(SIGINT, on_stop);
+#ifndef H2_APP
+    /* nobody hears a dedicated server: sound positions move on, but no filters, 3D sound or mixing (apu_vp.c) */
+    setenv("RECOMP_APU_SILENT", "1", 0);
+    /* nor sees it: GPU commands run, but draws skip their vertex work (nv2a_pb_exec.c) */
+    setenv("RECOMP_GPU_NODRAW", "1", 0);
+    /* and the game skips drawing the local players' 3D views (apply-gen-patches.py 55) */
+    setenv("H2_SERVER_NOVIEWS", "1", 0);
+#endif
     {   /* H2_PROF=<seconds>: where the CPU time goes (prof_linux.c) */
         extern void h2_prof_start(void);
         h2_prof_start();
