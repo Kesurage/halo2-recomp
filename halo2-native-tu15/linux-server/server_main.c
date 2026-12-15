@@ -347,6 +347,10 @@ int main(int argc, char **argv)
         return 1;
     }
     h2_server_linux_prep();         /* server.log, the server's name, its profiles (h2_server_ui.inc) */
+    {   /* a Raspberry Pi's LCD HAT ([lcd] enabled=1 or H2_LCD=1; lcd_hat.c) */
+        extern void h2_lcd_start(void);
+        h2_lcd_start();
+    }
     {   /* a desktop firewall that drops System Link answers: players would not see this server (firewall_linux.c) */
         extern int h2_fw_blocked(void);
         extern const char *h2_fw_tool(void), *h2_fw_command(void);

@@ -21,6 +21,10 @@ H2_PROGRAM=/opt/h2server/h2server
 # The web page (kick, ban, playlist, options) on port 8080. With no password, its first visit asks you to create
 # one (saved in $H2_DIR/data/server.ini). Or set it here, or in server.ini ([web] password=...). Keep this file readable by root only if you set it here.
 #H2_WEB_PASSWORD=
+
+# Raspberry Pi with a Waveshare 1.3inch LCD HAT: 1 shows the server's address, players, bots, CPU and memory
+# use on it (SPI on and the spi/gpio groups: install-service.sh --lcd does both). Or server.ini [lcd] enabled=1.
+#H2_LCD=0
 #H2_WEB_PORT=8080
 
 # Extra arguments for h2server.

@@ -430,6 +430,33 @@ int h2_server_cmd(const char *line, char *out, int n)
     sb_free(&o);
     return 1;
 }
+/* lcd_hat.c (the Raspberry Pi's LCD HAT): what the server is doing now */
+#include "../linux-server/lcd_hat.h"
+int h2_server_ini_int(const char *sec, const char *key, int def) { return GetPrivateProfileIntA(sec, key, def, s_ini); }
+int h2_server_lcd_info(H2LcdInfo *o)
+{
+    WebLobbyPlayer pl[16];
+    int n, i, selves = 0;
+    memset(o, 0, sizeof *o);
+    if (s_cur_screen < 0) return 0;
+    wide_to_ascii(0x51DB4Cu, 16, o->name, sizeof o->name);
+    snprintf(o->phase, sizeof o->phase, "%s", phase_name(s_cur_screen));
+    EnterCriticalSection(&s_list_cs);
+    if (s_list_n) {
+        const SrvEntry *e = &s_list[s_list_at % s_list_n];
+        snprintf(o->type, sizeof o->type, "%s", e->type);
+        snprintf(o->map, sizeof o->map, "%s", e->map);
+    }
+    LeaveCriticalSection(&s_list_cs);
+    n = lobby_list(pl, 16);
+    for (i = 0; i < n; i++) {
+        if (!pl[i].self) o->joined++;
+        else if (selves++) o->bots_now++;      /* the first of this machine's players is the server itself */
+    }
+    o->web_port = s_web_on ? s_web_port : 0;
+    return 1;
+}
+
 /* tray_linux.c: the web page's address, signed in with a one-time code; 0 when the page is off (no password) */
 int h2_server_web_url(char *out, int n)
 {

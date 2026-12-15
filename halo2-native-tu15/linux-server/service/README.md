@@ -22,7 +22,11 @@ writes the settings file `/etc/default/h2server`, and starts the server. On the 
 If ufw or firewalld is on, it opens UDP 30740 (System Link) and TCP 8080 (the web page); `--no-firewall`
 leaves the firewall alone. Other firewalls: open those two ports yourself, or players will not see the server.
 
-Options: `--dir <folder>`, `--user <name>`, `--no-start`. Running it again updates the program and keeps
+Options: `--dir <folder>`, `--user <name>`, `--no-start`.
+
+Raspberry Pi with a Waveshare 1.3inch LCD HAT: add `--lcd` and the screen shows the server's address, players,
+bots, CPU and memory use (KEY1 turns it off and on). It turns SPI on (reboot once) and adds the user to the spi and
+gpio groups. `[lcd] rotate=180` in `server.ini` for a HAT mounted upside down. Running it again updates the program and keeps
 your settings. `--uninstall` removes the service and `/opt/h2server` and keeps the install folder.
 
 ## Use

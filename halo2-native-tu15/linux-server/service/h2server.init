@@ -21,7 +21,7 @@ H2_USER=halo2
 H2_PROGRAM=/opt/h2server/h2server
 H2_ARGS=
 [ -r /etc/default/h2server ] && . /etc/default/h2server
-export H2_DIR H2_PROGRAM H2_ARGS H2_SERVER_NAME H2_GAME_ISO H2_MAPPACK_ISO H2_WEB_PASSWORD H2_WEB_PORT
+export H2_DIR H2_PROGRAM H2_ARGS H2_SERVER_NAME H2_GAME_ISO H2_MAPPACK_ISO H2_WEB_PASSWORD H2_WEB_PORT H2_LCD
 START=/opt/h2server/h2server-service
 PIDFILE=/run/$NAME.pid
 [ -d /run ] || PIDFILE=/var/run/$NAME.pid
