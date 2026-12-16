@@ -35,6 +35,7 @@ __attribute__((weak)) int h2_widget_guard(uint32_t object, uint32_t next, uint32
 }
 
 int h2_game_main(int argc, char **argv);
+void h2_disc_args(int *argc, char **argv);   /* disc_setup.c */
 extern float g_h2_wide_fov;                     /* the 3D camera's widening (gen patch 7) */
 void halo2_gpu_set_ui_squeeze(float squeeze);   /* the 2D layer back into the middle 4:3 */
 void gpu_scale_set_widescreen(float picture_aspect);
@@ -47,6 +48,13 @@ void app_menu_boot(void);
 void app_menu_request(void);
 void xbox_InputSdlEvent(const SDL_Event *ev);   /* toolkit input/keyboard_sdl.c */
 int linux_menu_event(const SDL_Event *e);       /* linux_menu.c: 1 when the settings menu took it */
+/* linux_mouse.c */
+void linux_keys_boot(void);
+int linux_mouse_event(const SDL_Event *e);
+int linux_input_filter(const SDL_Event *e);   /* linux_mouse.c: Steam Deck desktop-layout keys */
+void linux_input_flush(void);
+int linux_input_wait_ms(int normal);
+void linux_mouse_tick(SDL_Window *w);
 
 static SDL_Window *s_window;
 static float s_wide_full = 1.0f, s_squeeze_full = 1.0f, s_cut_amount;
@@ -285,7 +293,7 @@ int main(int argc, char **argv)
     SDL_Event e;
     SDL_WindowFlags flags = SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
     int fullscreen, dw = 0, dh = 0;
-    (void)argc; (void)argv;
+    h2_disc_args(&argc, argv);      /* --iso / --mappack-iso (disc_setup.c), before anything changes folder */
 
     setvbuf(stdout, NULL, _IONBF, 0);
     setvbuf(stderr, NULL, _IONBF, 0);
@@ -312,23 +320,22 @@ int main(int argc, char **argv)
      * libvulkan_radeon landed on host base + 0x80000000, the contiguous window (WSL, 2026-12-14). */
     setenv("RECOMP_EXT_VMA", "1", 0);
     /* the keyboard as the pad on port 0 (Enter START, Z/X/C/V A/B/X/Y, WASD + IJKL the sticks, 1/3 the triggers):
-     * mouse aim is not ported yet, so without it a desktop with no controller could not leave the title screen.
+     * the keys are the PC game's (keymap.ini, linux_mouse.c: WASD, Space jump, the mouse to aim and fire).
      * A real pad on port 0 keeps working (merged on top); RECOMP_KEYBOARD=0 in env.txt turns it off. */
     setenv("RECOMP_KEYBOARD", "1", 0);
+    linux_keys_boot();
 
     SDL_SetAppMetadata("Halo 2 Recomp", NULL, "io.github.dalves408.halo2recomp");
     SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
     SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");      /* Ctrl+C in a terminal ends the game */
     SDL_SetHint(SDL_HINT_VIDEO_ALLOW_SCREENSAVER, "0");
+    /* a touchscreen (the Steam Deck's) taps the settings gear (linux_menu.c), not the mouse buttons the game reads */
+    SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD | SDL_INIT_AUDIO | SDL_INIT_EVENTS)) {
         fprintf(stderr, "[APP] SDL_Init: %s\n", SDL_GetError());
         return 1;
     }
     vpad_start();
-    {
-        extern void shader_share_start(void);
-        shader_share_start();       /* asks once, then sends new shaders only after a yes (shader_share.c) */
-    }
     {
         extern void linux_menu_firewall_start(void);
         linux_menu_firewall_start();    /* a firewall dropping System Link answers: asked once (linux_menu.c) */
@@ -362,8 +369,15 @@ int main(int argc, char **argv)
         return 1;
     }
     for (;;) {
-        if (!SDL_WaitEvent(&e)) continue;
+        /* a timeout: the pointer follows the game in and out of play (linux_mouse_tick) without an event */
+        int got;
+        linux_input_flush();            /* keys held back on a Steam Deck (linux_mouse.c) */
+        got = SDL_WaitEventTimeout(&e, linux_input_wait_ms(50));
+        linux_mouse_tick(s_window);
+        if (!got) continue;
+        if (linux_input_filter(&e)) continue;
         if (linux_menu_event(&e)) continue;
+        if (linux_mouse_event(&e)) continue;
         switch (e.type) {
         case SDL_EVENT_QUIT:
             quit_now();
@@ -381,10 +395,11 @@ int main(int argc, char **argv)
             xbox_InputSdlEvent(&e);
             break;
         case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
-            /* the settings (the PC's F1 menu): Back held with Start */
-            if (e.gbutton.button == SDL_GAMEPAD_BUTTON_START) {
+            /* the settings (the PC's F1 menu): Back and Start together (the Deck's View + Menu), either first */
+            if (e.gbutton.button == SDL_GAMEPAD_BUTTON_START || e.gbutton.button == SDL_GAMEPAD_BUTTON_BACK) {
                 SDL_Gamepad *gp = SDL_GetGamepadFromID(e.gbutton.which);
-                if (gp && SDL_GetGamepadButton(gp, SDL_GAMEPAD_BUTTON_BACK))
+                if (gp && SDL_GetGamepadButton(gp, e.gbutton.button == SDL_GAMEPAD_BUTTON_START ?
+                                                   SDL_GAMEPAD_BUTTON_BACK : SDL_GAMEPAD_BUTTON_START))
                     app_menu_request();
             }
             break;

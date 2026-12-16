@@ -9,8 +9,14 @@
  *   - no data/mappack.txt: each image is tried with "halo2_mappack <image> data" until one is the Halo 2
  *     Multiplayer Map Pack disc; its maps go where the game looks for downloaded content. Optional: no Map Pack
  *     disc, no Map Pack maps, and the server starts anyway.
- * The disc images: $H2_GAME_ISO and $H2_MAPPACK_ISO when they name a file (the Docker image's /setup/halo2.iso and
- * /setup/mappack.iso, the Unraid template's two picks), and every *.iso / *.xiso in the install folder.
+ * The disc images, in this order (every build looks the same way, user 2026-12-15):
+ *   1. the ones named: --iso / --mappack-iso on the command line (h2_disc_args), else $H2_GAME_ISO and
+ *      $H2_MAPPACK_ISO (the Docker image's /setup/halo2.iso and /setup/mappack.iso, the Unraid template's picks,
+ *      the service's /etc/default/h2server);
+ *   2. every *.iso / *.xiso beside the program: the AppImage's own folder ($APPIMAGE), the folder it was started
+ *      from ($OWD, the AppImage runtime's; $PWD for a plain program), and this program's folder;
+ *   3. every *.iso / *.xiso in the install folder.
+ * Each is tried until one is the disc wanted, so their names and order do not matter.
  * Progress goes to the terminal (and the log); on a desktop, a notification says that the setup runs. */
 #define _GNU_SOURCE
 #include <dirent.h>
@@ -67,23 +73,64 @@ static int is_image_name(const char *name)
     return (n > 4 && !strcasecmp(name + n - 4, ".iso")) || (n > 5 && !strcasecmp(name + n - 5, ".xiso"));
 }
 
-/* first: the named image (env), then the install folder's images in name order, then the other named one */
-static int gather(char list[][PATH_MAX], const char *root, const char *first, const char *last)
+/* a folder's disc images, in name order */
+static int add_folder(char list[][PATH_MAX], int n, const char *dir)
 {
     struct dirent **ents = NULL;
-    int n = 0, k, i;
-    n = add_disc(list, n, first);
-    k = scandir(root, &ents, NULL, alphasort);
+    int k, i;
+    if (!dir || !*dir) return n;
+    k = scandir(dir, &ents, NULL, alphasort);
     for (i = 0; i < k; i++) {
         if (is_image_name(ents[i]->d_name)) {
             char p[PATH_MAX];
-            snprintf(p, sizeof p, "%s/%s", root, ents[i]->d_name);
+            snprintf(p, sizeof p, "%s/%s", dir, ents[i]->d_name);
             n = add_disc(list, n, p);
         }
         free(ents[i]);
     }
     free(ents);
-    return add_disc(list, n, last);
+    return n;
+}
+
+/* first: the named image, then the other named one, then the images beside the program, then the install folder's
+ * (add_disc drops the same file seen twice) */
+static int gather(char list[][PATH_MAX], const char *root, const char *first, const char *last)
+{
+    char appdir[PATH_MAX];
+    const char *app = getenv("APPIMAGE");
+    int n = 0;
+    n = add_disc(list, n, first);
+    n = add_disc(list, n, last);
+    if (app && *app) {
+        snprintf(appdir, sizeof appdir, "%s", app);
+        if (strrchr(appdir, '/')) *strrchr(appdir, '/') = 0;
+        n = add_folder(list, n, appdir);
+    }
+    n = add_folder(list, n, getenv("OWD"));
+    n = add_folder(list, n, getenv("PWD"));
+    if (!app) n = add_folder(list, n, s_tools);   /* inside an AppImage this is its read-only mount */
+    return add_folder(list, n, root);
+}
+
+/* --iso <image> / --iso=<image> and --mappack-iso: taken off the command line into $H2_GAME_ISO / $H2_MAPPACK_ISO
+ * (a full path, made before the program changes folder). Called first thing by both programs' main. */
+void h2_disc_args(int *argc, char **argv)
+{
+    int i, o;
+    for (i = o = 1; i < *argc; i++) {
+        const char *a = argv[i], *v = NULL, *env = NULL;
+        char real[PATH_MAX];
+        if (!strcmp(a, "--iso") || !strcmp(a, "-iso")) { env = "H2_GAME_ISO"; if (i + 1 < *argc) v = argv[++i]; }
+        else if (!strncmp(a, "--iso=", 6)) { env = "H2_GAME_ISO"; v = a + 6; }
+        else if (!strcmp(a, "--mappack-iso") || !strcmp(a, "-mappack-iso")) { env = "H2_MAPPACK_ISO"; if (i + 1 < *argc) v = argv[++i]; }
+        else if (!strncmp(a, "--mappack-iso=", 14)) { env = "H2_MAPPACK_ISO"; v = a + 14; }
+        if (!env) { argv[o++] = argv[i]; continue; }
+        if (!v || !*v) { fprintf(stderr, "[SETUP] %s needs the disc image's path\n", a); continue; }
+        if (!realpath(v, real)) { fprintf(stderr, "[SETUP] %s: %s was not found\n", a, v); continue; }
+        setenv(env, real, 1);
+    }
+    *argc = o;
+    argv[o] = NULL;
 }
 
 static const char *base_name(const char *p) { const char *s = strrchr(p, '/'); return s ? s + 1 : p; }

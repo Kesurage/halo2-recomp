@@ -375,7 +375,14 @@ playlist. Players join it from **System Link** like any game, including xemu, Xb
 - Windows: the **Halo 2 Recomp Server** Start menu shortcut runs it as a tray icon;
   `h2server.exe` in a terminal runs it there (Ctrl+C stops it). It keeps its own data in
   `<install>\server`, never your game's saves or settings.
-- Linux: `Halo2-Server-x86_64.AppImage` from the release page (it needs the same disc files).
+- Linux: `Halo2-Server-x86_64.AppImage` from the release page (it needs the same disc files);
+  Raspberry Pi (3/4/5, 64-bit Raspberry Pi OS): `Halo2-Server-aarch64.AppImage`. Opened on a desktop it
+  shows Setup's window. With no desktop (Raspberry Pi OS Lite, SSH), put your disc images beside it and run
+  `./Halo2-Server-aarch64.AppImage --install-service` (or `-x86_64`): it installs the server as a service that
+  starts with the system and prints the web page's address. **Raspberry Pi with the Waveshare 1.3inch LCD HAT:
+  add `--lcd`** (`--install-service --lcd`), or the screen stays off. `--uninstall-service` removes the
+  service and keeps the game files; `--purge-service` removes everything. Details:
+  [linux-server/service/README.md](halo2-native-tu15/linux-server/service/README.md).
 - Docker and Unraid: the image `ghcr.io/dalves408/halo2-server:latest`. Unraid: put
   `halo2-server-unraid.xml` from the release page in
   `/boot/config/plugins/dockerMan/templates-user/`, then **Docker > Add Container**, template

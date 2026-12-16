@@ -33,24 +33,63 @@ void halo2_gpu_set_blur_near(float units) { (void)units; }
 /* the Vulkan renderer has no zoomed-blur switch yet (Windows #28 fix): weak so a later port wins */
 __attribute__((weak)) void halo2_gpu_set_blur_zoomed(int zoomed) { (void)zoomed; }
 
-/* h2_mouse.c */
-void h2_mouse_live_menu(int live) { (void)live; }
+/* h2_mouse.c; the Linux game's linux_mouse.c has its own */
+__attribute__((weak)) void h2_mouse_live_menu(int live) { (void)live; }
 #ifdef H2_APP
 /* The app: h2_mouse.c's play mark without the mouse. The entry hook of sub_0018A300 (the look-stick turn) runs every
  * frame a player controls a unit; called from the control update (return address 0x189BF3) it counts one update.
  * The renderer (hud_in_play) moves the HUD to the screen's edges only while these keep coming, so menus, intros,
  * cutscenes and the pause menu stay centred. */
 #include "gen/recomp_types.h"
-static volatile LONG s_play_updates, s_play_tick;
+#include <math.h>
+static volatile LONG s_play_updates, s_play_tick, s_play_flip;
+/* the renderer's presented-frame count (vk_backend.c); 0 where there is none (the server) */
+__attribute__((weak)) uint32_t halo2_gpu_flip_count(void) { return 0; }
+/* the Android touch controls' look finger (android/app_touch.c): degrees to turn; none in other builds */
+__attribute__((weak)) int app_touch_take_look(float *dx, float *dy) { *dx = *dy = 0; return 0; }
+static float stub_getf(uint32_t va) { uint32_t u = MEM32(va); float f; memcpy(&f, &u, 4); return f; }
+static void stub_putf(uint32_t va, float f) { uint32_t u; memcpy(&u, &f, 4); MEM32(va) = u; }
+/* through a scope the turn is divided by how much narrower the view is, as h2_mouse.c zoom_scale (issue #23) */
+static float touch_zoom_scale(void)
+{
+    static float unzoomed;
+    uint32_t look = MEM32(0x4F9B54u);
+    float v = stub_getf(0x48BA34u + 0x28u), r;
+    if (look < 0x10000u || !(v > 0.02f && v < 3.0f)) return 1.0f;
+    if ((int16_t)MEM16(look + 0x14u + 0x2Eu) == -1) { unzoomed = v; return 1.0f; }
+    if (!(unzoomed > 0.02f) || v >= unzoomed) return 1.0f;
+    r = tanf(v * 0.5f) / tanf(unzoomed * 0.5f);
+    return r < 0.02f ? 0.02f : r;
+}
 void sub_0018A300_enter(void)
 {
+    float dx, dy, k;
     if (MEM32(g_esp) != 0x00189BF3u)
         return;
     InterlockedExchange(&s_play_tick, (LONG)GetTickCount());
+    InterlockedExchange(&s_play_flip, (LONG)halo2_gpu_flip_count());
     InterlockedIncrement(&s_play_updates);
+    /* the first local player turned by a touch drag, as PC mouse aim (h2_mouse.c): added to the look-stick turn's
+     * yaw and pitch deltas (radians on the stack; Halo's yaw grows to the left, its pitch upwards) */
+    if (g_eax != 0 || !app_touch_take_look(&dx, &dy))
+        return;
+    k = 3.14159265f / 180.0f * touch_zoom_scale();
+    stub_putf(g_esp + 4, stub_getf(g_esp + 4) - dx * k);
+    stub_putf(g_esp + 8, stub_getf(g_esp + 8) + dy * k);
 }
 unsigned halo2_play_updates(void) { return (unsigned)s_play_updates; }
-int halo2_in_play(void) { return GetTickCount() - (DWORD)s_play_tick < 300; }
+/* Out of play only once the game has gone on without a control update: 300 ms and 3 presented frames. A slow frame
+ * or a stall (first load, shader builds, a weak tablet) presents nothing, so it no longer counts as a menu: the
+ * touch controls flipped between the play and menu layouts in play, and the HUD jumped (the user's tablet,
+ * 2026-12-15). Where frames are not counted (the server) the 300 ms alone decide, as before. */
+int halo2_in_play(void)
+{
+    uint32_t flips;
+    if (!s_play_updates) return 0;
+    if (GetTickCount() - (DWORD)s_play_tick < 300) return 1;
+    flips = halo2_gpu_flip_count();
+    return flips && flips - (uint32_t)s_play_flip < 3;
+}
 #else
 void sub_0018A300_enter(void) {}
 #endif

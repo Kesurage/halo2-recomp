@@ -1,8 +1,17 @@
 /* linux_menu.c - the Linux game's settings menu (the PC's F1 menu, overlay.c; the Android app's dialog), drawn by
  * the game itself so it works with only a controller (Steam Deck Game Mode has no other way in) and under gamescope.
  *
- * Opened by Back held with Start (the Deck's View + Menu), or F1. Pad: D-pad or left stick to move and change, A to
- * press, B or Start to close. Keyboard: arrows, Enter (or Z) to press, Esc (or X, Backspace) to close, F1.
+ * Opened by Back and Start together (the Deck's View + Menu), F1, or on a touchscreen a tap and then the gear that
+ * shows in the top right corner for 3 seconds (the "Touch gear" row turns it off). Pad: D-pad or left stick to move
+ * and change, A to press, B or Start to close, LB/RB the tabs. Keyboard: arrows, Enter (or Z) to press, Esc (or X,
+ * Backspace) to close, Tab / Shift+Tab (or Q/E, Page Up/Down) the tabs, F1. Mouse: click a tab or a row (right
+ * click changes back), the wheel scrolls. A tap or click outside the menu closes it. The first start shows how to
+ * open it, once (settings_hint).
+ *
+ * As the PC's F1 menu (the user, 2026-12-15: "match the Windows version"): tabs DISPLAY, GRAPHICS, GAMEPLAY and
+ * CONTROLS; CONTROLS has the mouse rows and the key binding rows (keybinds.c, the PC's own: three keys an action,
+ * saved to data/keymap.ini). Esc with the menu closed asks "Quit Halo 2?" (the PC's ESC prompt); a campaign saves
+ * before quitting (#19, overlay.c quit_game_now).
  *
  * The menu is a picture drawn here in software (RGBA8, the type from menu_font.h) and copied over each frame the
  * game presents (vk_output.c overlay_draw, through vkr_desktop_overlay); it is redrawn only when it changes. The FPS
@@ -22,26 +31,47 @@
 
 #include "../src/gpu/vk/vk_overlay.h"
 #include "menu_font.h"
+#include "keybinds.h"
+#include <dirent.h>
+#include <stddef.h>
+#include <sys/stat.h>
 
 /* android/app_menu.c */
 int app_menu_setting_count(void);
 const char *app_menu_setting(int i, int *value, int *lo, int *hi, int *step);
 void app_menu_setting_set(int i, int value);
 int app_menu_match_display_x100(void);
+int app_menu_value(const char *name);
 void app_menu_shown(int on);
 void app_menu_set_value(const char *name, int value);
+void app_menu_hold(int on);
 /* app_linux.c */
 int app_linux_fullscreen(int set);      /* -1: ask; 0/1: set; returns the state, -1 when it cannot change */
 extern uint32_t halo2_gpu_flip_count(void);
+int app_menu_setting_index(const char *name);
+/* linux_mouse.c */
+void linux_keys_changed(void);
+/* toolkit input/keyboard_sdl.c: an SDL key or mouse button as a Win32 key code */
+int xbox_InputSdlKeyToVk(int key);
+int xbox_InputSdlKeyToSideVk(int key);
+int xbox_InputSdlButtonToVk(int button);
+extern ptrdiff_t g_xbox_mem_offset;
 /* gpu/vk/port/part1.c: the first start's shader build (rc_prebuild_start) */
 int halo2_shader_build_status(int *done, int *total);
 void halo2_shader_build_background(void);
 
 /* ---- the rows ---- */
-enum { R_SETTING, R_FULLSCREEN, R_CLOSE, R_QUIT };
-typedef struct { int kind, setting; } Row;
-static Row s_rows[24];
+enum { R_SETTING, R_FULLSCREEN, R_GEAR, R_KEY, R_KEYS_RESET, R_CLOSE, R_QUIT };
+typedef struct { int kind, setting; } Row;     /* setting: the app_menu setting, or the key action (R_KEY) */
+static Row s_rows[64];
 static int s_nrows;
+enum { TAB_DISPLAY, TAB_GRAPHICS, TAB_GAMEPLAY, TAB_CONTROLS, TAB_COUNT };
+static const char *const TAB_NAMES[TAB_COUNT] = { "DISPLAY", "GRAPHICS", "GAMEPLAY", "CONTROLS" };
+static int s_tab;
+/* the key binding rows (CONTROLS): the player's keys, the slot chosen, listening for a key */
+static KbMap s_km;
+static int s_col, s_listen;
+static char s_key_note[160];    /* after a binding: which action the key was taken from */
 
 typedef struct { const char *name, *label, *help; } Text;
 static const Text TEXTS[] = {
@@ -60,11 +90,33 @@ static const Text TEXTS[] = {
     { "motion_blur", "Motion blur", "The blur when turning quickly." },
     { "cutscene_fill", "Full-screen cutscenes",
       "Cutscenes fill the screen instead of showing the black bars of the Xbox's widescreen picture." },
-    { "share_shaders", "Share new shaders",
-      "On: new shaders this PC builds are sent to the project, so later versions build them at the start. "
-      "Only shader settings are sent: nothing about you or this PC." },
+    { "anisotropy", "Anisotropic filter",
+      "Keeps textures sharp at steep angles, like floors and roads in the distance." },
+    { "smooth_motion", "Smooth motion",
+      "Draws in-between frames, so the game's 30 updates a second move at 60." },
+    { "draw_distance", "Draw distance",
+      "How far away people, vehicles and objects stay drawn and detailed. The game's own is 100%; Xbox Live games "
+      "always use it." },
+    { "button_prompts", "Button prompts",
+      "The buttons shown in the game's text and the controller pictures. Match device follows what you used last." },
+    { "mouse_aim", "Mouse aim",
+      "The mouse turns the player; left click fires, right click throws a grenade. Off in Xbox Live and XLink Kai "
+      "games (controller only there)." },
+    { "mouse_sens", "Mouse sensitivity", "How far the view turns for each movement of the mouse." },
+    { "mouse_invert", "Invert mouse", "Moving the mouse up looks down." },
 };
-static const char *SHARE_NO_HELP = "Nothing is sent. You can change this later in this menu (Share new shaders).";
+/* each tab's settings, in order (names: settings.txt's); "*fullscreen" and "*gear" are the window and touch rows */
+static const char *const TAB_ROWS[TAB_COUNT][8] = {
+    { "resolution", "*fullscreen", "frame_rate", "show_fps", "cutscene_fill" },
+    { "hires_textures", "anisotropy", "smooth_motion", "motion_blur", "draw_distance" },
+    { "fov", "center_crosshair", "button_prompts", "*gear" },
+    { "mouse_aim", "mouse_sens", "mouse_invert" },
+};
+static const int PROMPT_ORDER[] = { 0, 1, 2, 5, 3, 6, 4 };
+static const char *const PROMPT_NAMES[] = { "Match device", "Xbox", "PlayStation 4", "Switch Pro", "Keyboard",
+                                            "PlayStation 5", "Joy-Con" };
+static const int SENS_ORDER[] = { 25, 50, 75, 100, 125, 150, 200, 250, 300, 400, 500 };
+static const int ANISO_ORDER[] = { 1, 2, 4, 8, 16 };
 /* the one-time firewall question (firewall_linux.c) */
 int h2_fw_blocked(void);
 int h2_fw_allow(void);
@@ -75,7 +127,12 @@ static char s_fw_no_help[200];
 static volatile int s_fw_done, s_fw_refull;     /* the allow thread finished; full screen comes back then */
 static const Text T_FULLSCREEN = { "", "Full screen", "The game fills the screen, or runs in a window. F11 or "
                                    "Alt+Enter switch too." };
+static const Text T_GEAR = { "", "Touch gear", "On a touchscreen: a tap shows a gear in the top right corner for 3 "
+                              "seconds; tap it to open this menu." };
+static int s_has_touch = -1;    /* a touchscreen (SDL_GetTouchDevices, or a tap seen) */
 static const Text T_CLOSE = { "", "CLOSE MENU", "Back to the game." };
+static const Text T_KEYS_RESET = { "", "Reset keys to defaults", "Every key back to the PC game's layout (WASD, "
+                                   "Space jump, the mouse to aim and fire)." };
 static const Text T_QUIT = { "", "QUIT GAME", "Quit Halo 2. A campaign continues from its last checkpoint." };
 
 static const Text *setting_text(const char *name)
@@ -86,26 +143,70 @@ static const Text *setting_text(const char *name)
     return NULL;
 }
 
+static void install_root(char *out, size_t n)
+{
+    const char *d = getenv("H2_DIR");
+    snprintf(out, n, "%s", d && *d ? d : ".");
+}
+
 static void rows_build(void)
 {
-    int i, n = app_menu_setting_count();
+    int i;
     s_nrows = 0;
-    for (i = 0; i < n && s_nrows < 20; i++) {
-        const char *name = app_menu_setting(i, NULL, NULL, NULL, NULL);
-        if (name && setting_text(name)) {       /* bot: not a Linux menu row */
-            s_rows[s_nrows].kind = R_SETTING;
-            s_rows[s_nrows++].setting = i;
+    if (s_has_touch < 1) {
+        int n = 0;
+        SDL_TouchID *t = SDL_GetTouchDevices(&n);
+        SDL_free(t);
+        if (n > 0) s_has_touch = 1;
+    }
+    for (i = 0; i < 8 && TAB_ROWS[s_tab][i]; i++) {
+        const char *name = TAB_ROWS[s_tab][i];
+        if (!strcmp(name, "*fullscreen")) {
+            if (app_linux_fullscreen(-1) >= 0) s_rows[s_nrows++].kind = R_FULLSCREEN;
+        } else if (!strcmp(name, "*gear")) {
+            if (s_has_touch == 1) s_rows[s_nrows++].kind = R_GEAR;
+        } else {
+            int ix = app_menu_setting_index(name);
+            if (ix >= 0) {
+                s_rows[s_nrows].kind = R_SETTING;
+                s_rows[s_nrows++].setting = ix;
+            }
         }
     }
-    if (app_linux_fullscreen(-1) >= 0) s_rows[s_nrows++].kind = R_FULLSCREEN;
+    if (s_tab == TAB_CONTROLS) {
+        for (i = 0; i < kb_action_count && s_nrows < 60; i++) {
+            s_rows[s_nrows].kind = R_KEY;
+            s_rows[s_nrows++].setting = i;
+        }
+        s_rows[s_nrows++].kind = R_KEYS_RESET;
+    }
     s_rows[s_nrows++].kind = R_CLOSE;
     s_rows[s_nrows++].kind = R_QUIT;
 }
 
 static const Text *row_text(int r)
 {
+    static Text key;
+    static char help[200];
     if (s_rows[r].kind == R_SETTING) return setting_text(app_menu_setting(s_rows[r].setting, NULL, NULL, NULL, NULL));
     if (s_rows[r].kind == R_FULLSCREEN) return &T_FULLSCREEN;
+    if (s_rows[r].kind == R_GEAR) return &T_GEAR;
+    if (s_rows[r].kind == R_KEYS_RESET) return &T_KEYS_RESET;
+    if (s_rows[r].kind == R_KEY) {
+        const KbAction *a = &kb_actions[s_rows[r].setting];
+        key.label = a->label;
+        if (s_listen)
+            snprintf(help, sizeof help, "Press a key, a mouse button or the wheel for \"%s\". Esc cancels, Delete "
+                     "clears the key.", a->label);
+        else if (s_key_note[0])
+            snprintf(help, sizeof help, "%s", s_key_note);
+        else
+            snprintf(help, sizeof help, "%s%s%s. Enter or A sets the chosen key (left and right choose one of the "
+                     "three), Delete clears it. Mouse buttons and the wheel count while Mouse aim is on.",
+                     a->section ? a->section : "Keys", a->dual ? ": " : "", a->dual ? a->dual : "");
+        key.help = help;
+        return &key;
+    }
     return s_rows[r].kind == R_CLOSE ? &T_CLOSE : &T_QUIT;
 }
 
@@ -115,6 +216,7 @@ static void value_text(int r, char *out, size_t n)
     const char *name;
     out[0] = 0;
     if (s_rows[r].kind == R_FULLSCREEN) { snprintf(out, n, "%s", app_linux_fullscreen(-1) > 0 ? "On" : "Off"); return; }
+    if (s_rows[r].kind == R_GEAR) { snprintf(out, n, "%s", app_menu_value("touch_gear") ? "On" : "Off"); return; }
     if (s_rows[r].kind != R_SETTING) return;
     name = app_menu_setting(s_rows[r].setting, &v, &lo, &hi, &step);
     if (!strcmp(name, "resolution")) {
@@ -123,6 +225,9 @@ static void value_text(int r, char *out, size_t n)
         else snprintf(out, n, "%dx", v >= 2 ? (v + 1) / 2 : 1);          /* 0 = 1x, 3 = 2x ... 9 = 5x */
     } else if (!strcmp(name, "frame_rate")) snprintf(out, n, "%d fps", v ? 60 : 30);
     else if (!strcmp(name, "fov")) snprintf(out, n, "%d\xB0", v);
+    else if (!strcmp(name, "anisotropy")) { if (v < 2) snprintf(out, n, "Off"); else snprintf(out, n, "%dx", v); }
+    else if (!strcmp(name, "draw_distance") || !strcmp(name, "mouse_sens")) snprintf(out, n, "%d%%", v);
+    else if (!strcmp(name, "button_prompts")) snprintf(out, n, "%s", v >= 0 && v <= 6 ? PROMPT_NAMES[v] : "?");
     else if (lo == 0 && hi == 1) snprintf(out, n, "%s", v ? "On" : "Off");
     else snprintf(out, n, "%d", v);
 }
@@ -132,9 +237,9 @@ static pthread_mutex_t s_lock = PTHREAD_MUTEX_INITIALIZER;
 static int s_open;              /* the menu shows */
 static int s_releasing;         /* closed, the game still held until the pad is let go */
 static int s_sel;               /* the selected row */
-static int s_quit;              /* a Yes/No prompt shows: 1 quit (No by default), 2 the one-time "share new shaders?"
-                                   (Yes first, as Android's), 3 the one-time "allow System Link through the
-                                   firewall?" (Yes first); s_quit_yes: Yes selected */
+static int s_quit;              /* a Yes/No prompt shows: 1 quit (No by default), 3 the one-time "allow System Link
+                                   through the firewall?" (Yes first); s_quit_yes: Yes selected. (2 was the "share
+                                   new shaders?" question: the Linux game shares no shaders, the user, 2026-12-15) */
 static int s_quit_yes;
 static int s_dirty = 1;
 static int s_keyboard_style;    /* the prompts show keys (the last input was the keyboard) */
@@ -306,15 +411,75 @@ static int prompt(int x, int top, int size, const char *pad_letter, uint32_t pad
     return (int)text((float)x, top + (int)(size * 0.14f), what, size * 0.66f, C_TEXT) + U(22);
 }
 
+/* the hit boxes of the last picture, in its own pixels (the mouse: linux_menu_event) */
+#define MAX_VIS 12
+static int s_hit_tab[TAB_COUNT][4];
+static int s_hit_row_y0[MAX_VIS], s_hit_row_y1[MAX_VIS], s_hit_rows, s_hit_first;
+static int s_hit_slot_x[KB_SLOTS][2];
+static int s_hit_yes[2][4];     /* the prompt's NO and YES */
+static int s_scroll;            /* the first row shown */
+static int s_quit_only;         /* the ESC prompt: only "Quit Halo 2?", no settings behind it */
+static volatile int s_quitting; /* yes was said: saving the campaign, then the game ends */
+
+/* the Yes/No box (the quit prompt, the firewall question) at bx, by */
+static void draw_prompt_box(int bx, int by, int bw, int bh)
+{
+    int fw = s_quit == 3, big = fw, i;
+    const char *q = fw ? "Allow System Link through the firewall?" : "Quit Halo 2?";
+    chamfer(bx, by, bx + bw, by + bh, U(18), C_PANEL, C_LIT_EDGE, U(2) > 0 ? U(2) : 1);
+    text(bx + (bw - text_w(q, (float)U(26))) / 2, by + U(22), q, (float)U(26), C_WHITE);
+    if (fw) {
+        char m[240];
+        snprintf(m, sizeof m, "This PC's firewall (%s) blocks the answers of other machines, so their System Link "
+                 "games and servers do not show here. Yes opens UDP port 30740 for the game.", h2_fw_tool());
+        text_wrap(bx + U(30), by + U(66), bw - U(60), m, (float)U(17), C_TEXT, U(23), 3);
+    } else if (s_quit_only) {
+        const char *m = "A campaign saves first.";
+        text(bx + (bw - text_w(m, (float)U(16))) / 2, by + U(58), m, (float)U(16), C_DIM);
+    }
+    for (i = 0; i < 2; i++) {
+        const char *s = i ? (fw ? "YES, ALLOW" : "YES") : "NO";
+        int w = U(big ? 180 : 140), x0 = bx + bw / 2 + (i ? U(20) : -U(20) - w);
+        int y0 = by + bh - U(78), on = s_quit_yes == i;
+        chamfer(x0, y0, x0 + w, y0 + U(44), U(8), on ? C_LIT : C_HELP_BG, on ? C_LIT_EDGE : C_EDGE,
+                U(1.5f) > 0 ? U(1.5f) : 1);
+        text(x0 + (w - text_w(s, (float)U(22))) / 2, y0 + U(10), s, (float)U(22), on ? C_YELLOW : C_TEXT);
+        s_hit_yes[i][0] = x0; s_hit_yes[i][1] = y0; s_hit_yes[i][2] = x0 + w; s_hit_yes[i][3] = y0 + U(44);
+    }
+}
+
+/* the ESC prompt alone: the picture is the box */
+static void draw_quit_only(void)
+{
+    memset(s_px, 0, (size_t)s_w * s_h * 4);
+    draw_prompt_box(0, 0, (int)s_w, (int)s_h);
+}
+
+static int visible_rows(void) { return s_nrows < MAX_VIS ? s_nrows : MAX_VIS; }
+
+static void scroll_to_sel(void)
+{
+    int v = visible_rows();
+    if (s_sel < s_scroll) s_scroll = s_sel;
+    if (s_sel >= s_scroll + v) s_scroll = s_sel - v + 1;
+    if (s_scroll > s_nrows - v) s_scroll = s_nrows - v;
+    if (s_scroll < 0) s_scroll = 0;
+}
+
 static void draw_menu(void)
 {
-    int pw = (int)s_w, ph = (int)s_h, r, y, cut = U(30);
-    int list_top = U(86), lx = U(46), rx = pw - U(46);
-    /* the rows share the room between the title and the help box (a gap before CLOSE MENU) */
-    int row_h = (ph - U(130) - list_top - U(8)) / (s_nrows ? s_nrows : 1);
+    int pw = (int)s_w, ph = (int)s_h, r, y, cut = U(30), i;
+    int tab_top = U(80), tab_h = U(34);
+    int list_top = tab_top + tab_h + U(10), lx = U(46), rx = pw - U(46);
+    int vis = visible_rows();
+    /* the rows share the room between the tabs and the help box (a gap before CLOSE MENU) */
+    int row_h = (ph - U(130) - list_top - U(8)) / (vis ? vis : 1);
     char v[96];
     const Text *t;
 
+    if (s_quit_only) { draw_quit_only(); return; }
+    if (row_h > U(40)) row_h = U(40);
+    scroll_to_sel();
     memset(s_px, 0, (size_t)s_w * s_h * 4);
     /* the panel: a top-to-bottom gradient inside a bright edge, with faint lines across */
     {
@@ -343,17 +508,57 @@ static void draw_menu(void)
     }
     fill(U(36), U(72), pw - U(36), U(72) + (U(2) > 0 ? U(2) : 1), C_BAND_EDGE);
 
+    /* tabs */
+    {
+        int tw = (pw - U(64)) / TAB_COUNT;
+        for (i = 0; i < TAB_COUNT; i++) {
+            int x0 = U(32) + i * tw + U(3), x1 = U(32) + (i + 1) * tw - U(3), on = i == s_tab;
+            float px = (float)U(18);
+            chamfer(x0, tab_top, x1, tab_top + tab_h, U(8), on ? C_LIT : C_HELP_BG, on ? C_LIT_EDGE : C_EDGE,
+                    U(1.5f) > 0 ? U(1.5f) : 1);
+            text(x0 + (x1 - x0 - text_w(TAB_NAMES[i], px)) / 2, tab_top + (tab_h - (int)(px * 1.17f)) / 2,
+                 TAB_NAMES[i], px, on ? C_YELLOW : C_TEXT);
+            s_hit_tab[i][0] = x0; s_hit_tab[i][1] = tab_top; s_hit_tab[i][2] = x1; s_hit_tab[i][3] = tab_top + tab_h;
+        }
+    }
+
     /* rows */
-    for (r = 0; r < s_nrows; r++) {
-        int top = list_top + r * row_h + (s_rows[r].kind >= R_CLOSE ? U(8) : 0);
+    s_hit_first = s_scroll;
+    s_hit_rows = 0;
+    for (r = s_scroll; r < s_scroll + vis && r < s_nrows; r++) {
+        int top = list_top + (r - s_scroll) * row_h + (s_rows[r].kind >= R_CLOSE ? U(8) : 0);
         int sel = r == s_sel && !s_quit;
         float px = row_h * 0.58f > U(21) ? (float)U(21) : row_h * 0.58f;
         int ty = top + (int)((row_h - U(4) - px * 1.17f) / 2);
+        int kind = s_rows[r].kind;
+        s_hit_row_y0[s_hit_rows] = top; s_hit_row_y1[s_hit_rows++] = top + row_h - U(4);
         t = row_text(r);
         if (sel)
             chamfer(U(32), top, pw - U(32), top + row_h - U(4), U(8), C_LIT, C_LIT_EDGE, U(1.5f) > 0 ? U(1.5f) : 1);
-        text((float)lx, ty, t->label, px, s_rows[r].kind >= R_CLOSE ? (sel ? C_YELLOW : C_CYAN)
-                                                                              : (sel ? C_WHITE : C_TEXT));
+        text((float)lx, ty, t->label, px, kind >= R_KEYS_RESET ? (sel ? C_YELLOW : C_CYAN)
+                                                                 : (sel ? C_WHITE : C_TEXT));
+        if (kind == R_KEY) {    /* the action's three keys */
+            int sw = U(128), gap = U(8), k;
+            int x0 = rx - KB_SLOTS * sw - (KB_SLOTS - 1) * gap;
+            for (k = 0; k < KB_SLOTS; k++) {
+                int a = x0 + k * (sw + gap), on = sel && k == s_col;
+                char name[48];
+                const char *key = kb_slot(&s_km, s_rows[r].setting, k);
+                if (on && s_listen) snprintf(name, sizeof name, "press a key");
+                else if (key) kb_display(key, name, sizeof name);
+                else snprintf(name, sizeof name, "-");
+                chamfer(a, top + U(3), a + sw, top + row_h - U(7), U(5), on ? RGB(30, 96, 170) : C_HELP_BG,
+                        on ? C_LIT_EDGE : C_EDGE, U(1) > 0 ? U(1) : 1);
+                {
+                    float kp = px * 0.86f;
+                    while (text_w(name, kp) > sw - U(8) && kp > U(10)) kp -= 1.0f;
+                    text(a + (sw - text_w(name, kp)) / 2, top + (int)((row_h - U(4) - kp * 1.17f) / 2), name, kp,
+                         on && s_listen ? C_YELLOW : key ? C_WHITE : C_DIM);
+                }
+                s_hit_slot_x[k][0] = a; s_hit_slot_x[k][1] = a + sw;
+            }
+            continue;
+        }
         value_text(r, v, sizeof v);
         if (v[0]) {
             float w = text_w(v, px);
@@ -365,6 +570,12 @@ static void draw_menu(void)
             }
         }
     }
+    if (s_nrows > vis) {    /* where the list is: a bar at the right edge */
+        int top = list_top, bot = list_top + vis * row_h, h = bot - top;
+        int y0 = top + h * s_scroll / s_nrows, y1 = top + h * (s_scroll + vis) / s_nrows;
+        fill(pw - U(30), top, pw - U(27), bot, C_HELP_EDGE);
+        fill(pw - U(30), y0, pw - U(27), y1, C_LIT_EDGE);
+    }
 
     /* the help box */
     {
@@ -372,8 +583,7 @@ static void draw_menu(void)
         chamfer(U(32), top, pw - U(32), bot, U(8), C_HELP_BG, C_HELP_EDGE, U(1.5f) > 0 ? U(1.5f) : 1);
         t = s_quit ? NULL : row_text(s_sel);
         text_wrap(U(46), top + U(10), pw - U(92),
-                  t ? t->help : s_quit == 2 ? (s_quit_yes ? setting_text("share_shaders")->help : SHARE_NO_HELP)
-                  : s_quit == 3 ? (s_quit_yes ? "Your system asks for your password (a window may open behind the "
+                  t ? t->help : s_quit == 3 ? (s_quit_yes ? "Your system asks for your password (a window may open behind the "
                                    "game), then System Link games from other machines show up." : s_fw_no_help)
                   : "",
                   (float)U(17), C_DIM, U(23), 2);
@@ -385,35 +595,16 @@ static void draw_menu(void)
         x = prompt(x, top, size, "A", RGB(60, 160, 60), "Enter", s_quit ? "Select" : "Change");
         x = prompt(x, top, size, "B", RGB(190, 50, 40), "Esc", s_quit ? "Back" : "Close");
         if (!s_quit) {
-            text((float)x, top + (int)(size * 0.14f), s_keyboard_style ? "Arrows: move and change" :
-                 "D-pad: move and change", size * 0.66f, C_DIM);
+            text((float)x, top + (int)(size * 0.14f), s_keyboard_style ? "Arrows: move and change   Tab: tabs" :
+                 "D-pad: move and change   LB/RB: tabs", size * 0.66f, C_DIM);
         }
     }
 
     /* the quit prompt over the list */
     if (s_quit) {
-        int share = s_quit >= 2, fw = s_quit == 3;
-        int bw = U(share ? 600 : 440), bh = U(share ? 250 : 170), bx = (pw - bw) / 2, by = U(share ? 110 : 160), i;
-        const char *q = fw ? "Allow System Link through the firewall?" : share ? "Share new shaders?" : "Quit Halo 2?";
-        chamfer(bx, by, bx + bw, by + bh, U(18), C_PANEL, C_LIT_EDGE, U(2) > 0 ? U(2) : 1);
-        text(bx + (bw - text_w(q, (float)U(26))) / 2, by + U(22), q, (float)U(26), C_WHITE);
-        if (fw) {
-            char m[240];
-            snprintf(m, sizeof m, "This PC's firewall (%s) blocks the answers of other machines, so their System Link "
-                     "games and servers do not show here. Yes opens UDP port 30740 for the game.", h2_fw_tool());
-            text_wrap(bx + U(30), by + U(66), bw - U(60), m, (float)U(17), C_TEXT, U(23), 3);
-        } else if (share)
-            text_wrap(bx + U(30), by + U(66), bw - U(60),
-                      "Shaders the game builds while you play can be sent to the project, so later versions "
-                      "have them ready and the game stutters less for everyone.", (float)U(17), C_TEXT, U(23), 3);
-        for (i = 0; i < 2; i++) {
-            const char *s = i ? (fw ? "YES, ALLOW" : share ? "YES, SHARE" : "YES") : "NO";
-            int w = U(share ? 180 : 140), x0 = bx + bw / 2 + (i ? U(20) : -U(20) - w);
-            int y0 = by + bh - U(78), on = s_quit_yes == i;
-            chamfer(x0, y0, x0 + w, y0 + U(44), U(8), on ? C_LIT : C_HELP_BG, on ? C_LIT_EDGE : C_EDGE,
-                    U(1.5f) > 0 ? U(1.5f) : 1);
-            text(x0 + (w - text_w(s, (float)U(22))) / 2, y0 + U(10), s, (float)U(22), on ? C_YELLOW : C_TEXT);
-        }
+        int big = s_quit == 3;
+        int bw = U(big ? 600 : 440), bh = U(big ? 250 : 170);
+        draw_prompt_box((pw - bw) / 2, U(big ? 110 : 160), bw, bh);
     }
 }
 
@@ -558,11 +749,134 @@ static int build_overlay(uint32_t sw, uint32_t sh, VkrOverlay *o)
     return 1;
 }
 
+/* ---- the touch gear: a tap shows it for 3 s in the top right corner; a tap on it opens the menu ---- */
+static uint64_t s_gear_until;           /* SDL ticks */
+static float s_gear_f[4];               /* where it is (tap area, a bit larger), fractions of the window: x0 y0 x1 y1 */
+static float s_panel_f[4];              /* the open menu's panel, the same way */
+static uint8_t *s_gear_px;
+static uint32_t s_gear_sz;
+
+static int gear_overlay(uint32_t sw, uint32_t sh, VkrOverlay *o)
+{
+    uint32_t g = (uint32_t)(sh * 0.085f), m = (uint32_t)(sh * 0.025f);
+    int dirty = 0;
+    if (g < 56) g = 56;
+    if (g != s_gear_sz || !s_gear_px) {
+        free(s_gear_px);
+        s_gear_px = (uint8_t *)malloc((size_t)g * g * 4);
+        if (!s_gear_px) return 0;
+        s_gear_sz = g;
+        dirty = 1;
+    }
+    if (dirty) {
+        uint8_t *keep = s_px;
+        uint32_t kw = s_w, kh = s_h;
+        float ku = s_u, c = (g - 1) / 2.0f, R = g * 0.34f;
+        int x, y;
+        s_px = s_gear_px; s_w = g; s_h = g; s_u = g / 80.0f;
+        memset(s_px, 0, (size_t)g * g * 4);
+        chamfer(0, 0, (int)g, (int)g, U(14), C_PANEL, C_BAND_EDGE, U(2) > 1 ? U(2) : 2);
+        for (y = 0; y < (int)g; y++)        /* the gear: 8 teeth, a hole, edges smoothed */
+            for (x = 0; x < (int)g; x++) {
+                float dx = x - c, dy = y - c, r = sqrtf(dx * dx + dy * dy), t = cosf(8.0f * atan2f(dy, dx));
+                float k = t < -0.1f ? 0.0f : t > 0.35f ? 1.0f : (t + 0.1f) / 0.45f;
+                float outer = R * (0.76f + 0.24f * k), hole = R * 0.36f;
+                float a = (outer - r + 0.5f), b = (r - hole + 0.5f);
+                if (a > 1) a = 1;
+                if (b > 1) b = 1;
+                if (a > 0 && b > 0) put(x, y, C_CYAN, (int)(255 * a * b));
+            }
+        s_px = keep; s_w = kw; s_h = kh; s_u = ku;
+    }
+    o->px = s_gear_px; o->w = g; o->h = g; o->pitch = g * 4;
+    o->x = (int32_t)(sw - g - m); o->y = (int32_t)m;
+    o->dirty = dirty;
+    corner_rects(o, (int)(14 * g / 80.0f));
+    s_gear_f[0] = (o->x - g * 0.3f) / sw; s_gear_f[1] = 0.0f;       /* to the screen's edges: easy to hit */
+    s_gear_f[2] = 1.0f; s_gear_f[3] = (o->y + g * 1.3f) / sh;
+    return 1;
+}
+
+/* ---- the settings hint: once, on the first start (settings_hint), how to open this menu ---- */
+static uint64_t s_hint_from, s_hint_until, s_hint_seen;  /* s_hint_seen: the last call (the clock stops between) */
+static uint8_t *s_hint_px;
+static uint32_t s_hint_w, s_hint_h;
+static char s_hint_line[2][96];
+
+static int hint_overlay(uint32_t sw, uint32_t sh, VkrOverlay *o)
+{
+    uint64_t now = SDL_GetTicks();
+    float k = sh / 800.0f;
+    uint32_t w, h;
+    int dirty = 0;
+    if (!s_hint_from) {         /* the first frame: 10 s in (past the start screens), for 12 s */
+        if (getenv("H2_TEST_TOUCH") && getenv("H2_TEST_TOUCH")[0] == '1') s_has_touch = 1;
+        if (app_menu_value("settings_hint") != 0) { s_hint_from = UINT64_MAX; return 0; }
+        s_hint_from = now + 10000;
+        s_hint_until = s_hint_from + 12000;
+    } else if (s_hint_until && now - s_hint_seen > 300) {   /* hidden meanwhile (shader build, menu): not counted */
+        s_hint_from += now - s_hint_seen;
+        s_hint_until += now - s_hint_seen;
+    }
+    s_hint_seen = now;
+    if (now < s_hint_from || now >= s_hint_until) {
+        if (now >= s_hint_until && s_hint_until) {
+            s_hint_until = 0;
+            app_menu_set_value("settings_hint", 1);
+            fprintf(stderr, "[MENU] settings hint shown\n");
+        }
+        return 0;
+    }
+    if (!s_hint_line[0][0]) {
+        int pads = 0;
+        SDL_JoystickID *ids = SDL_GetGamepads(&pads);
+        SDL_free(ids);
+        snprintf(s_hint_line[0], sizeof s_hint_line[0], "%s", pads > 0 || s_has_touch == 1 ?
+                 "SETTINGS: press VIEW + MENU together (BACK + START)" : "SETTINGS: press F1");
+        snprintf(s_hint_line[1], sizeof s_hint_line[1], "%s", s_has_touch == 1 && app_menu_value("touch_gear") ?
+                 "or tap the screen, then the gear in the top right corner" :
+                 pads > 0 ? "or F1 on the keyboard" : "");
+        dirty = 1;
+    }
+    {   /* as wide as its text */
+        float t0 = text_w(s_hint_line[0], 25 * k), t1 = text_w(s_hint_line[1], 25 * k * 0.85f);
+        w = (uint32_t)((t0 > t1 ? t0 : t1) + 64 * k);
+    }
+    h = (uint32_t)((s_hint_line[1][0] ? 92 : 60) * k);
+    if (w > sw) w = sw;
+    if (w != s_hint_w || h != s_hint_h || !s_hint_px) {
+        free(s_hint_px);
+        s_hint_px = (uint8_t *)malloc((size_t)w * h * 4);
+        if (!s_hint_px) return 0;
+        s_hint_w = w; s_hint_h = h;
+        dirty = 1;
+    }
+    if (dirty) {
+        uint8_t *keep = s_px;
+        uint32_t kw = s_w, kh = s_h;
+        float ku = s_u, px = 25 * k;
+        s_px = s_hint_px; s_w = w; s_h = h; s_u = k;
+        memset(s_px, 0, (size_t)w * h * 4);
+        chamfer(0, 0, (int)w, (int)h, U(14), C_PANEL, C_BAND_EDGE, U(2) > 1 ? U(2) : 2);
+        text((w - text_w(s_hint_line[0], px)) / 2, U(16), s_hint_line[0], px, C_WHITE);
+        if (s_hint_line[1][0])
+            text((w - text_w(s_hint_line[1], px * 0.85f)) / 2, U(54), s_hint_line[1], px * 0.85f, C_TEXT);
+        s_px = keep; s_w = kw; s_h = kh; s_u = ku;
+    }
+    o->px = s_hint_px; o->w = w; o->h = h; o->pitch = w * 4;
+    o->x = (int32_t)(sw - w) / 2; o->y = (int32_t)(sh - h - (uint32_t)(70 * k));
+    o->dirty = dirty;
+    corner_rects(o, (int)(14 * k));
+    return 1;
+}
+
 /* ---- input, on the main thread ---- */
 static void close_menu(void)
 {
     s_open = 0;
     s_quit = 0;
+    s_quit_only = 0;
+    s_listen = 0;
     s_releasing = 1;            /* the game reads a neutral pad until this press is let go (linux_menu_event) */
     s_hold_dir = 0;
     s_dirty = 1;
@@ -588,6 +902,79 @@ static int pads_released(void)
     return idle;
 }
 
+/* the next value of a list (ord, n entries) from v, no wrap */
+static int ord_step(const int *ord, int n, int v, int dir)
+{
+    int i, pos = 0;
+    for (i = 0; i < n; i++) if (ord[i] == v) pos = i;
+    pos += dir;
+    if (pos < 0) pos = 0;
+    if (pos >= n) pos = n - 1;
+    return ord[pos];
+}
+
+/* ---- the key binding rows ---- */
+static void keys_load(void)
+{
+    char root[2048];
+    install_root(root, sizeof root);
+    kb_load(root, &s_km);
+}
+
+static void keys_save(void)
+{
+    char root[2048];
+    install_root(root, sizeof root);
+    if (!kb_save(root, &s_km))
+        snprintf(s_key_note, sizeof s_key_note, "The keys could not be saved (data/keymap.ini).");
+    linux_keys_changed();
+}
+
+/* the chosen slot of the selected action takes the key (a Win32 code from the toolkit's SDL keyboard) */
+static void key_bind_vk(int vk)
+{
+    int action = s_rows[s_sel].setting, from;
+    const char *name = vk ? kb_name_from_vk(vk) : NULL;
+    s_listen = 0;
+    s_dirty = 1;
+    if (!name) {
+        snprintf(s_key_note, sizeof s_key_note, "That key cannot be set (F1 opens this menu; Esc is the quit "
+                 "prompt). Choose another.");
+        return;
+    }
+    s_key_note[0] = 0;
+    from = kb_bind(&s_km, action, s_col, name);
+    if (from >= 0 && from != action) {
+        char shown[48];
+        kb_display(name, shown, sizeof shown);
+        snprintf(s_key_note, sizeof s_key_note, "%s was taken off \"%s\".", shown, kb_actions[from].label);
+    }
+    keys_save();
+    fprintf(stderr, "[MENU] key %s for \"%s\"\n", name, kb_actions[action].label);
+}
+
+static void key_clear(void)
+{
+    kb_clear(&s_km, s_rows[s_sel].setting, s_col);
+    s_listen = 0;
+    s_key_note[0] = 0;
+    keys_save();
+    s_dirty = 1;
+}
+
+static void keys_reset(void)
+{
+    char root[2048], p[2200];
+    install_root(root, sizeof root);
+    snprintf(p, sizeof p, "%s/data/keymap.ini", root);
+    unlink(p);
+    keys_load();
+    linux_keys_changed();
+    snprintf(s_key_note, sizeof s_key_note, "Every key is back to the defaults.");
+    fprintf(stderr, "[MENU] keys reset to the defaults\n");
+    s_dirty = 1;
+}
+
 static void change(int dir)
 {
     Row *row = &s_rows[s_sel];
@@ -595,34 +982,45 @@ static void change(int dir)
         int v, lo, hi, step;
         const char *name = app_menu_setting(row->setting, &v, &lo, &hi, &step);
         if (!strcmp(name, "resolution") && hi > 1) {
-            /* the list: Match display (1), then 1x (0), 1.5x (2) ... 5x (9); no wrap */
-            static const int ORD[] = { 1, 0, 2, 3, 4, 5, 6, 7, 8, 9 };
-            int i, pos = 0, n = (int)(sizeof ORD / sizeof ORD[0]);
-            for (i = 0; i < n; i++) if (ORD[i] == v) pos = i;
-            pos += dir;
-            if (pos < 0) pos = 0;
-            if (pos >= n) pos = n - 1;
-            app_menu_setting_set(row->setting, ORD[pos]);
+            /* the list: Match display (1, the default), then 1x (0), 2x (3), 3x (5), 4x (7), 5x (9); no wrap (the
+             * user, 2026-12-15: whole steps only) */
+            static const int ORD[] = { 1, 0, 3, 5, 7, 9 };
+            app_menu_setting_set(row->setting, ord_step(ORD, (int)(sizeof ORD / sizeof ORD[0]), v, dir));
             s_dirty = 1;
             return;
         }
-        v += dir * step;
-        if (hi - lo == 1) v = v > hi ? lo : (v < lo ? hi : v);     /* a switch wraps */
+        if (!strcmp(name, "anisotropy")) v = ord_step(ANISO_ORDER, 5, v, dir);
+        else if (!strcmp(name, "button_prompts")) v = ord_step(PROMPT_ORDER, 7, v, dir);
+        else if (!strcmp(name, "mouse_sens")) v = ord_step(SENS_ORDER, (int)(sizeof SENS_ORDER / sizeof SENS_ORDER[0]), v, dir);
+        else {
+            v += dir * step;
+            if (hi - lo == 1) v = v > hi ? lo : (v < lo ? hi : v);     /* a switch wraps */
+        }
         if (v < lo) v = lo;
         if (v > hi) v = hi;
         app_menu_setting_set(row->setting, v);
     } else if (row->kind == R_FULLSCREEN) {
         app_linux_fullscreen(!(app_linux_fullscreen(-1) > 0));
+    } else if (row->kind == R_GEAR) {
+        app_menu_set_value("touch_gear", !app_menu_value("touch_gear"));
+    } else if (row->kind == R_KEY) {
+        s_col += dir;
+        if (s_col < 0) s_col = 0;
+        if (s_col >= KB_SLOTS) s_col = KB_SLOTS - 1;
     }
     s_dirty = 1;
 }
 
-static void share_answer(int yes)
+static void switch_tab(int tab)
 {
-    app_menu_set_value("share_shaders", yes);
-    app_menu_set_value("share_asked", 1);
-    fprintf(stderr, "[SHARE] the player said %s\n", yes ? "yes" : "no");
-    close_menu();
+    s_tab = (tab + TAB_COUNT) % TAB_COUNT;
+    rows_build();
+    s_sel = 0;
+    s_scroll = 0;
+    s_col = 0;
+    s_listen = 0;
+    s_key_note[0] = 0;
+    s_dirty = 1;
 }
 
 static void *fw_allow_thread(void *arg)
@@ -647,18 +1045,102 @@ static void fw_answer(int yes)
     }
 }
 
+/* ---- quitting: a campaign saves first (overlay.c quit_game_now, #19) ---- */
+static int campaign_can_save(void)
+{
+    const volatile uint8_t *m = (const volatile uint8_t *)g_xbox_mem_offset;
+    uint32_t opt;
+    if (!m) return 0;
+    opt = *(const volatile uint32_t *)(m + 0x4F3218u);
+    if (!((opt >= 0x10000u && opt < 0x8000000u) || (opt >= 0x80000000u && opt < 0x88000000u))) return 0;
+    return *(const volatile int32_t *)(m + opt + 0x08) == 1 &&
+           !(*(const volatile int8_t *)(m + opt + 0x0C) >= 2 && *(const volatile int8_t *)(m + opt + 0x0C) <= 5) &&
+           !*(const volatile uint8_t *)(m + opt + 0x134);
+}
+
+/* the newest write time (ns) of any file under dir (the saved games) */
+static int64_t udata_newest(const char *dir, int depth)
+{
+    DIR *d = opendir(dir);
+    struct dirent *de;
+    int64_t newest = 0;
+    if (!d) return 0;
+    while ((de = readdir(d)) != NULL) {
+        char p[4096];
+        struct stat st;
+        int64_t t;
+        if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+        snprintf(p, sizeof p, "%s/%s", dir, de->d_name);
+        if (stat(p, &st) != 0) continue;
+        if (S_ISDIR(st.st_mode)) t = depth < 8 ? udata_newest(p, depth + 1) : 0;
+        else t = (int64_t)st.st_mtim.tv_sec * 1000000000 + st.st_mtim.tv_nsec;
+        if (t > newest) newest = t;
+    }
+    closedir(d);
+    return newest;
+}
+
+static char s_udata[2300];
+static int64_t s_udata_start;
+
+static void quit_now(const char *why)
+{
+    SDL_Event e;
+    memset(&e, 0, sizeof e);
+    e.type = SDL_EVENT_QUIT;
+    fprintf(stderr, "[MENU] quit%s%s\n", why ? ": " : "", why ? why : "");
+    SDL_PushEvent(&e);
+}
+
+static void *save_quit_thread(void *arg)
+{
+    int64_t last = s_udata_start;
+    uint64_t t0 = SDL_GetTicks(), changed_at = 0;
+    const char *why = "the save timed out";
+    (void)arg;
+    for (;;) {
+        int64_t now = udata_newest(s_udata, 0);
+        if (now != last) { last = now; changed_at = SDL_GetTicks(); }
+        if (changed_at && SDL_GetTicks() - changed_at >= 1000) { why = "the campaign saved"; break; }
+        if (!changed_at && SDL_GetTicks() - t0 >= 6000 && !campaign_can_save()) {
+            why = "the campaign ended without a write";
+            break;
+        }
+        if (SDL_GetTicks() - t0 >= 15000) break;
+        SDL_Delay(100);
+    }
+    fprintf(stderr, "[MENU] save before quit after %llu ms (%s)\n", (unsigned long long)(SDL_GetTicks() - t0),
+            s_udata);
+    quit_now(why);
+    return NULL;
+}
+
+static void quit_game(void)
+{
+    pthread_t t;
+    if (s_quitting) return;
+    if (campaign_can_save()) {
+        const char *ov = getenv("RECOMP_SAVE_DIR");
+        char root[2048];
+        install_root(root, sizeof root);
+        if (ov && *ov) snprintf(s_udata, sizeof s_udata, "%s/UDATA", ov);
+        else snprintf(s_udata, sizeof s_udata, "%s/data/UDATA", root);
+        s_udata_start = udata_newest(s_udata, 0);
+        s_quitting = 1;
+        close_menu();                   /* the game's clock runs again for the save screen */
+        *(volatile uint8_t *)((uint8_t *)g_xbox_mem_offset + 0x556E01u) = 1;   /* Save & Quit */
+        fprintf(stderr, "[MENU] quit: campaign running, saving first (Save & Quit)\n");
+        if (pthread_create(&t, NULL, save_quit_thread, NULL) == 0) { pthread_detach(t); return; }
+    }
+    quit_now(NULL);
+}
+
 static void press(void)
 {
     if (s_quit == 3) { fw_answer(s_quit_yes); return; }
-    if (s_quit == 2) { share_answer(s_quit_yes); return; }
     if (s_quit) {
-        if (s_quit_yes) {
-            SDL_Event e;
-            memset(&e, 0, sizeof e);
-            e.type = SDL_EVENT_QUIT;
-            fprintf(stderr, "[MENU] quit\n");
-            SDL_PushEvent(&e);
-        }
+        if (s_quit_yes) { s_quit = 0; quit_game(); return; }
+        if (s_quit_only) close_menu();
         s_quit = 0;
         s_dirty = 1;
         return;
@@ -666,14 +1148,17 @@ static void press(void)
     switch (s_rows[s_sel].kind) {
     case R_CLOSE: close_menu(); break;
     case R_QUIT: s_quit = 1; s_quit_yes = 0; s_dirty = 1; break;
+    case R_KEY: s_listen = 1; s_key_note[0] = 0; s_dirty = 1; break;
+    case R_KEYS_RESET: keys_reset(); break;
     default: change(+1); break;
     }
 }
 
 static void back(void)
 {
-    if (s_quit == 3) fw_answer(0);
-    else if (s_quit == 2) share_answer(0);
+    if (s_listen) { s_listen = 0; s_dirty = 1; }
+    else if (s_quit == 3) fw_answer(0);
+    else if (s_quit && s_quit_only) close_menu();
     else if (s_quit) { s_quit = 0; s_dirty = 1; }
     else close_menu();
 }
@@ -681,12 +1166,13 @@ static void back(void)
 /* dir: 1 up, 2 down, 3 left, 4 right */
 static void move(int dir)
 {
+    if (s_listen) return;
     if (s_quit) {
         if (dir == 3 || dir == 4) { s_quit_yes = dir == 4; s_dirty = 1; }
         return;
     }
-    if (dir == 1) s_sel = (s_sel + s_nrows - 1) % s_nrows;
-    else if (dir == 2) s_sel = (s_sel + 1) % s_nrows;
+    if (dir == 1) { s_sel = (s_sel + s_nrows - 1) % s_nrows; s_key_note[0] = 0; }
+    else if (dir == 2) { s_sel = (s_sel + 1) % s_nrows; s_key_note[0] = 0; }
     else change(dir == 3 ? -1 : +1);
     s_dirty = 1;
 }
@@ -703,48 +1189,56 @@ static void hold(int dir)
 static void open_menu(void)
 {
     if (s_open) return;
+    keys_load();
     rows_build();
     s_open = 1;
     s_releasing = 0;
     s_quit = 0;
+    s_quit_only = 0;
+    s_listen = 0;
+    s_key_note[0] = 0;
     s_sel = 0;
+    s_scroll = 0;
+    s_col = 0;
     s_dirty = 1;
     s_stick_dir = 0;
     s_hold_dir = 0;
+    s_gear_until = 0;
     app_menu_shown(1);
+}
+
+/* the player opened the menu (not one of its one-time questions): the hint did its job */
+static void open_menu_player(void)
+{
+    if (s_hint_until) { s_hint_from = s_hint_seen = SDL_GetTicks(); s_hint_until = s_hint_from + 1; }
+    open_menu();
+}
+
+/* Esc with the menu closed: the PC's "Quit Halo 2?" (overlay.c open_quit), No first */
+static void open_quit_only(void)
+{
+    open_menu();
+    s_quit = 1;
+    s_quit_yes = 0;
+    s_quit_only = 1;
+    fprintf(stderr, "[MENU] quit prompt\n");
 }
 
 void app_menu_request(void)
 {
     pthread_mutex_lock(&s_lock);
-    open_menu();
+    open_menu_player();
     pthread_mutex_unlock(&s_lock);
 }
 
 int linux_menu_open(void) { return s_open; }
-
-/* shader_share.c's one-time question: 1 when it shows now, 0 while the menu or the shader build is up */
-int linux_menu_ask_share(void)
-{
-    int shown = 0;
-    pthread_mutex_lock(&s_lock);
-    if (!s_open && !s_releasing && !s_bld_showing) {
-        open_menu();
-        s_quit = 2;
-        s_quit_yes = 1;
-        shown = 1;
-        fprintf(stderr, "[SHARE] asking the player\n");
-    }
-    pthread_mutex_unlock(&s_lock);
-    return shown;
-}
 
 /* the one-time firewall question: 1 when it shows now, 0 while the menu or the shader build is up */
 static int linux_menu_ask_firewall(void)
 {
     int shown = 0;
     pthread_mutex_lock(&s_lock);
-    if (!s_open && !s_releasing && !s_bld_showing) {
+    if (!s_open && !s_releasing && !s_bld_showing && !s_quitting) {
         snprintf(s_fw_no_help, sizeof s_fw_no_help, "Other machines' games will not show. To allow it later, in a "
                  "terminal: %s", h2_fw_command());
         open_menu();
@@ -775,6 +1269,91 @@ void linux_menu_firewall_start(void)
     if (pthread_create(&t, NULL, fw_check_thread, NULL) == 0) pthread_detach(t);
 }
 
+/* where the last picture was (vkr_desktop_overlay): the mouse's place in it */
+static int s_pic_x, s_pic_y, s_pic_sw, s_pic_sh;
+static int mouse_at(SDL_WindowID id, float mx, float my, int *x, int *y)
+{
+    SDL_Window *w = SDL_GetWindowFromID(id);
+    int ww = 0, wh = 0;
+    if (!w || !s_pic_sw || !s_pic_sh) return 0;
+    SDL_GetWindowSize(w, &ww, &wh);
+    if (ww <= 0 || wh <= 0) return 0;
+    *x = (int)(mx / ww * s_pic_sw) - s_pic_x;
+    *y = (int)(my / wh * s_pic_sh) - s_pic_y;
+    return 1;
+}
+static int in_box(int x, int y, const int *b) { return x >= b[0] && x < b[2] && y >= b[1] && y < b[3]; }
+/* the row under the mouse, -1 for none */
+static int row_at(int x, int y)
+{
+    int i;
+    if (x < U(32) || x >= (int)s_w - U(32)) return -1;
+    for (i = 0; i < s_hit_rows; i++)
+        if (y >= s_hit_row_y0[i] && y < s_hit_row_y1[i]) return s_hit_first + i;
+    return -1;
+}
+
+/* a mouse event while the menu is open */
+static void menu_mouse(const SDL_Event *e)
+{
+    int x, y, i, r;
+    if (e->type == SDL_EVENT_MOUSE_MOTION) {
+        if (s_listen || !mouse_at(e->motion.windowID, e->motion.x, e->motion.y, &x, &y)) return;
+        s_keyboard_style = 1;
+        if (s_quit) {
+            for (i = 0; i < 2; i++)
+                if (in_box(x, y, s_hit_yes[i]) && s_quit_yes != i) { s_quit_yes = i; s_dirty = 1; }
+            return;
+        }
+        r = row_at(x, y);
+        if (r >= 0 && r != s_sel) { s_sel = r; s_key_note[0] = 0; s_dirty = 1; }
+        return;
+    }
+    if (e->type == SDL_EVENT_MOUSE_WHEEL) {
+        if (s_listen) { key_bind_vk(e->wheel.y > 0 ? 0x0E : 0x0F); return; }
+        if (!s_quit && e->wheel.y != 0) move(e->wheel.y > 0 ? 1 : 2);
+        return;
+    }
+    if (e->type != SDL_EVENT_MOUSE_BUTTON_DOWN) return;
+    if (s_listen) { key_bind_vk(xbox_InputSdlButtonToVk(e->button.button)); return; }
+    if (!mouse_at(e->button.windowID, e->button.x, e->button.y, &x, &y)) return;
+    s_keyboard_style = 1;
+    if (s_quit) {
+        for (i = 0; i < 2; i++)
+            if (in_box(x, y, s_hit_yes[i])) { s_quit_yes = i; press(); return; }
+        if (s_quit_only && (x < 0 || y < 0 || x >= (int)s_w || y >= (int)s_h)) back();     /* outside the box */
+        return;
+    }
+    if (x < 0 || y < 0 || x >= (int)s_w || y >= (int)s_h) { close_menu(); return; }        /* outside the panel */
+    for (i = 0; i < TAB_COUNT; i++)
+        if (in_box(x, y, s_hit_tab[i])) { if (i != s_tab) switch_tab(i); return; }
+    r = row_at(x, y);
+    if (r < 0) return;
+    s_sel = r;
+    s_dirty = 1;
+    if (s_rows[r].kind == R_KEY) {
+        for (i = 0; i < KB_SLOTS; i++)
+            if (x >= s_hit_slot_x[i][0] && x < s_hit_slot_x[i][1]) s_col = i;
+        if (e->button.button == SDL_BUTTON_RIGHT) key_clear();
+        else { s_listen = 1; s_key_note[0] = 0; }
+        return;
+    }
+    if (e->button.button == SDL_BUTTON_RIGHT) change(-1);
+    else if (e->button.button == SDL_BUTTON_LEFT) press();
+}
+
+/* a key while a key row listens */
+static void listen_key(const SDL_Event *e)
+{
+    int vk;
+    if (e->key.repeat) return;
+    if (e->key.key == SDLK_ESCAPE || e->key.key == SDLK_F1) { s_listen = 0; s_dirty = 1; return; }
+    if (e->key.key == SDLK_DELETE) { key_clear(); return; }
+    vk = xbox_InputSdlKeyToSideVk(e->key.key);
+    if (!vk) vk = xbox_InputSdlKeyToVk(e->key.key);
+    key_bind_vk(vk);
+}
+
 /* An event from the main loop. Returns 1 when the menu took it (the game must not see it). */
 int linux_menu_event(const SDL_Event *e)
 {
@@ -790,14 +1369,39 @@ int linux_menu_event(const SDL_Event *e)
         s_bld_showing = 0;
         fprintf(stderr, "[MENU] shader build sent to the background\n");
         took = 1;
-    } else if (e->type == SDL_EVENT_KEY_DOWN && e->key.key == SDLK_F1 && !e->key.repeat) {
+    } else if (e->type == SDL_EVENT_FINGER_DOWN) {
+        float x = e->tfinger.x, y = e->tfinger.y;
+        uint64_t now = SDL_GetTicks();
+        if (s_has_touch != 1) { s_has_touch = 1; s_hint_line[0][0] = 0; }
+        if (s_open && !s_quit) {
+            if (x < s_panel_f[0] || x > s_panel_f[2] || y < s_panel_f[1] || y > s_panel_f[3]) close_menu();
+        } else if (!s_open && !s_releasing && app_menu_value("touch_gear")) {
+            if (now < s_gear_until && x >= s_gear_f[0] && x <= s_gear_f[2] && y >= s_gear_f[1] && y <= s_gear_f[3]) {
+                fprintf(stderr, "[MENU] opened by the touch gear\n");
+                open_menu_player();
+            } else {
+                s_gear_until = now + 3000;
+            }
+        }
+        took = 1;
+    } else if (e->type == SDL_EVENT_FINGER_UP || e->type == SDL_EVENT_FINGER_MOTION) {
+        took = 1;
+    } else if (e->type == SDL_EVENT_KEY_DOWN && e->key.key == SDLK_F1 && !e->key.repeat && !s_listen) {
         s_keyboard_style = 1;
-        if (s_open) close_menu(); else open_menu();
+        if (s_open) close_menu(); else if (!s_quitting) open_menu_player();
+        took = 1;
+    } else if (e->type == SDL_EVENT_KEY_DOWN && e->key.key == SDLK_ESCAPE && !s_open) {
+        /* the PC's ESC: "Quit Halo 2?" (not while a campaign is saving to quit) */
+        if (!e->key.repeat && !s_quitting) {
+            s_keyboard_style = 1;
+            open_quit_only();
+        }
         took = 1;
     } else if (s_open) {
         switch (e->type) {
         case SDL_EVENT_KEY_DOWN:
             s_keyboard_style = 1;
+            if (s_listen) { listen_key(e); took = 1; break; }
             switch (e->key.key) {
             case SDLK_UP: case SDLK_W: move(1); break;
             case SDLK_DOWN: case SDLK_S: move(2); break;
@@ -809,12 +1413,38 @@ int linux_menu_event(const SDL_Event *e)
             case SDLK_ESCAPE: case SDLK_BACKSPACE: case SDLK_X:
                 if (!e->key.repeat) back();
                 break;
+            case SDLK_TAB:
+                if (!e->key.repeat && !s_quit) switch_tab(s_tab + ((e->key.mod & SDL_KMOD_SHIFT) ? -1 : 1));
+                break;
+            case SDLK_Q: case SDLK_PAGEUP:
+                if (!e->key.repeat && !s_quit) switch_tab(s_tab - 1);
+                break;
+            case SDLK_E: case SDLK_PAGEDOWN:
+                if (!e->key.repeat && !s_quit) switch_tab(s_tab + 1);
+                break;
+            case SDLK_DELETE:
+                if (!s_quit && s_rows[s_sel].kind == R_KEY) key_clear();
+                break;
             default: break;
             }
             took = 1;
             break;
+        case SDL_EVENT_KEY_UP:
+            took = 1;
+            break;
+        case SDL_EVENT_MOUSE_MOTION: case SDL_EVENT_MOUSE_WHEEL:
+        case SDL_EVENT_MOUSE_BUTTON_DOWN: case SDL_EVENT_MOUSE_BUTTON_UP:
+            menu_mouse(e);
+            took = 1;
+            break;
         case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
             if (s_keyboard_style) { s_keyboard_style = 0; s_dirty = 1; }
+            if (s_listen) {     /* a pad sets no keys: B (or Start) stops listening */
+                if (e->gbutton.button == SDL_GAMEPAD_BUTTON_EAST || e->gbutton.button == SDL_GAMEPAD_BUTTON_START)
+                    back();
+                took = 1;
+                break;
+            }
             switch (e->gbutton.button) {
             case SDL_GAMEPAD_BUTTON_DPAD_UP: hold(1); break;
             case SDL_GAMEPAD_BUTTON_DPAD_DOWN: hold(2); break;
@@ -822,6 +1452,11 @@ int linux_menu_event(const SDL_Event *e)
             case SDL_GAMEPAD_BUTTON_DPAD_RIGHT: hold(4); break;
             case SDL_GAMEPAD_BUTTON_SOUTH: press(); break;
             case SDL_GAMEPAD_BUTTON_EAST: case SDL_GAMEPAD_BUTTON_START: back(); break;
+            case SDL_GAMEPAD_BUTTON_WEST:
+                if (!s_quit && s_rows[s_sel].kind == R_KEY) key_clear();
+                break;
+            case SDL_GAMEPAD_BUTTON_LEFT_SHOULDER: if (!s_quit) switch_tab(s_tab - 1); break;
+            case SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER: if (!s_quit) switch_tab(s_tab + 1); break;
             default: break;
             }
             took = 1;
@@ -832,6 +1467,7 @@ int linux_menu_event(const SDL_Event *e)
             took = 1;
             break;
         case SDL_EVENT_GAMEPAD_AXIS_MOTION:
+            if (s_listen) { took = 1; break; }
             if (e->gaxis.axis == SDL_GAMEPAD_AXIS_LEFTX || e->gaxis.axis == SDL_GAMEPAD_AXIS_LEFTY) {
                 SDL_Gamepad *gp = SDL_GetGamepadFromID(e->gaxis.which);
                 int x = gp ? SDL_GetGamepadAxis(gp, SDL_GAMEPAD_AXIS_LEFTX) : 0;
@@ -873,6 +1509,14 @@ int vkr_desktop_overlay(uint32_t sw, uint32_t sh, VkrOverlay *o, int max)
             if (pads_released()) { s_releasing = 0; app_menu_shown(0); }
         }
     }
+    {   /* the first-start shader build holds the game (no intro behind it) until it is done or the player goes on */
+        static int held;
+        int running = halo2_shader_build_status(NULL, NULL);
+        if (running != held) {
+            held = running;
+            app_menu_hold(running);
+        }
+    }
     if (s_open && s_hold_dir && SDL_GetTicks() >= s_hold_next) {
         move(s_hold_dir);
         s_hold_next = SDL_GetTicks() + 110;
@@ -880,15 +1524,21 @@ int vkr_desktop_overlay(uint32_t sw, uint32_t sh, VkrOverlay *o, int max)
     if (s_open && n < max) {
         /* the panel: 3:2, most of the screen's height, at the window's own pixel size */
         uint32_t ph = (uint32_t)(sh * 0.86f), pw = (uint32_t)(ph * 1.5f);
+        float u;
         if (pw > sw * 0.94f) { pw = (uint32_t)(sw * 0.94f); ph = (uint32_t)(pw / 1.5f); }
         if (pw < 300 || ph < 200) { pw = sw; ph = sh; }
+        u = ph / 600.0f;
+        if (s_quit_only) {      /* the ESC prompt: only its box, over the game */
+            pw = (uint32_t)lroundf(440 * u);
+            ph = (uint32_t)lroundf(170 * u);
+        }
         if (pw != s_w || ph != s_h || !s_px) {
             free(s_px);
             s_px = (uint8_t *)malloc((size_t)pw * ph * 4);
             s_w = pw; s_h = ph;
-            s_u = ph / 600.0f;
             s_dirty = 1;
         }
+        s_u = u;
         if (s_px) {
             VkrOverlay *ov = &o[n++];
             if (s_dirty) draw_menu();
@@ -896,7 +1546,10 @@ int vkr_desktop_overlay(uint32_t sw, uint32_t sh, VkrOverlay *o, int max)
             ov->x = (int32_t)(sw - pw) / 2;
             ov->y = (int32_t)(sh - ph) / 2;
             ov->dirty = s_dirty;
-            corner_rects(ov, U(30));
+            corner_rects(ov, U(s_quit_only ? 18 : 30));
+            s_pic_x = ov->x; s_pic_y = ov->y; s_pic_sw = (int)sw; s_pic_sh = (int)sh;
+            s_panel_f[0] = (float)ov->x / sw; s_panel_f[1] = (float)ov->y / sh;
+            s_panel_f[2] = (float)(ov->x + (int32_t)pw) / sw; s_panel_f[3] = (float)(ov->y + (int32_t)ph) / sh;
             s_dirty = 0;
         }
     }
@@ -904,6 +1557,11 @@ int vkr_desktop_overlay(uint32_t sw, uint32_t sh, VkrOverlay *o, int max)
         n += build_overlay(sw, sh, &o[n]);
     else
         s_bld_showing = 0;
+    if (!s_open && n < max && app_menu_value("touch_gear") &&
+        (SDL_GetTicks() < s_gear_until || (getenv("H2_TEST_TOUCH") && getenv("H2_TEST_TOUCH")[0] == '1')))
+        n += gear_overlay(sw, sh, &o[n]);
+    if (!s_open && !s_bld_showing && n < max)
+        n += hint_overlay(sw, sh, &o[n]);
     if (n < max && fps_setting())
         n += fps_overlay(sh, &o[n]);
     else {

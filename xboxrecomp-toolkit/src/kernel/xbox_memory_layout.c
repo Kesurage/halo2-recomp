@@ -29,6 +29,13 @@
 #include <stdlib.h>
 #include <string.h>
 #include <setjmp.h>
+
+/* Called on the GPU-command thread after each pass, before its idle wait. A title may define it to present
+ * something of its own while the guest sends no frames (Halo 2 Linux: the shader build's panel while the game
+ * is held, vk_output.c). The default does nothing. */
+#ifndef _WIN32
+__attribute__((weak)) void xbox_render_idle_tick(void) {}
+#endif
 #if !defined(_WIN32)
 #include <unistd.h>   /* _exit */
 #endif
@@ -1878,6 +1885,9 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
                                + g_memory_offset) = xbox_tick_now();
 
         RPZ_END(RPZ_ACK_PASS, rpz_pass);
+#ifndef _WIN32
+        xbox_render_idle_tick();    /* the title's chance to show something while the guest sends no frames */
+#endif
         {
             RPZ_BEGIN(rpz_idle);
             nv2a_idle_wait_after_pass(did_work);

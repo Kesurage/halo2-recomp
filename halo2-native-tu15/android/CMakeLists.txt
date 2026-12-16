@@ -117,6 +117,8 @@ if(NOT EXISTS ${H2_ROOT}/src/h2_buttons.c)
   list(APPEND H2_SERVER_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/hooks_stub.c)
 endif()
 add_executable(h2server ${H2_SERVER_SOURCES} $<TARGET_OBJECTS:h2_gen>)
+include(${H2_ROOT}/cmake/h2_embed.cmake)
+h2_embed(h2server ${H2_ROOT})
 target_include_directories(h2server BEFORE PRIVATE ${H2_SERVER}/compat)
 target_include_directories(h2server PRIVATE ${H2_ROOT}/src ${H2_RECOMP_DIR} ${XBOXRECOMP_DIR}/include ${XBOXRECOMP_DIR}/src ${XBOXRECOMP_DIR}/src/kernel
     ${H2_SERVER} ${H2_OPENSSL}/include)
@@ -187,7 +189,7 @@ static const char *const TP_SHAS[TP_PARTS] = { ${_tp_shas}};
 static const unsigned long long TP_BYTES[TP_PARTS] = { ${_tp_bytes}};
 ")
     set(LZMA_DIR ${H2_ROOT}/third_party/lzma)
-    add_library(main SHARED ${H2_SERVER_SOURCES} ${CMAKE_CURRENT_SOURCE_DIR}/app_android.c ${CMAKE_CURRENT_SOURCE_DIR}/app_menu.c
+    add_library(main SHARED ${H2_SERVER_SOURCES} ${CMAKE_CURRENT_SOURCE_DIR}/app_android.c ${CMAKE_CURRENT_SOURCE_DIR}/app_menu.c ${CMAKE_CURRENT_SOURCE_DIR}/app_touch.c
         ${CMAKE_CURRENT_SOURCE_DIR}/det_math.c
         ${CMAKE_CURRENT_SOURCE_DIR}/app_texpack.c
         ${LZMA_DIR}/7zArcIn.c ${LZMA_DIR}/7zBuf.c ${LZMA_DIR}/7zCrc.c ${LZMA_DIR}/7zCrcOpt.c ${LZMA_DIR}/7zDec.c
@@ -196,6 +198,7 @@ static const unsigned long long TP_BYTES[TP_PARTS] = { ${_tp_bytes}};
         $<TARGET_OBJECTS:h2_gen> $<TARGET_OBJECTS:h2_vk> $<TARGET_OBJECTS:h2_vk_hlsl>)
     set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/app_texpack.c PROPERTIES
         INCLUDE_DIRECTORIES "${LZMA_DIR};${CMAKE_BINARY_DIR}/generated")
+    h2_embed(main ${H2_ROOT})
     target_include_directories(main BEFORE PRIVATE ${H2_SERVER}/compat)
     target_include_directories(main PRIVATE ${H2_ROOT}/src ${H2_RECOMP_DIR} ${XBOXRECOMP_DIR}/include ${XBOXRECOMP_DIR}/src
         ${XBOXRECOMP_DIR}/src/kernel ${H2_SERVER} ${H2_OPENSSL}/include ${H2_SDL2}/include/SDL2)
@@ -204,6 +207,17 @@ static const unsigned long long TP_BYTES[TP_PARTS] = { ${_tp_bytes}};
     target_link_libraries(main PRIVATE xboxrecomp OpenSSL::Crypto ${H2_SDL2}/lib/libSDL2.a
         ${H2_SHADERC}/obj/local/arm64-v8a/libshaderc_combined.a vulkan android log m dl GLESv2 EGL OpenSLES c++_static c++abi)
     target_link_options(main PRIVATE -Wl,--no-dependent-libraries -Wl,--no-undefined)
+    # libh2setup.so: the first-run setup (SetupActivity.java, app_setup.c) runs the PC importers in-process: the game
+    # files from the player's disc image, the Map Pack's maps from its disc (installer/, on installer/posix)
+    add_library(h2setup SHARED ${CMAKE_CURRENT_SOURCE_DIR}/app_setup.c ${H2_ROOT}/installer/halo2_import.c
+        ${H2_ROOT}/installer/halo2_mappack.c ${H2_ROOT}/installer/posix/posix.c)
+    set_source_files_properties(${H2_ROOT}/installer/halo2_import.c PROPERTIES COMPILE_DEFINITIONS "wmain=h2_import_wmain")
+    set_source_files_properties(${H2_ROOT}/installer/halo2_mappack.c PROPERTIES COMPILE_DEFINITIONS "wmain=h2_mappack_wmain")
+    target_include_directories(h2setup BEFORE PRIVATE ${H2_ROOT}/installer/posix ${H2_ROOT}/installer ${H2_OPENSSL}/include)
+    target_compile_definitions(h2setup PRIVATE H2_POSIX_NO_MAIN=1)
+    target_compile_options(h2setup PRIVATE -Wall -Wno-unused-function -Wno-deprecated-declarations)
+    target_link_libraries(h2setup PRIVATE OpenSSL::Crypto log)
+    target_link_options(h2setup PRIVATE -Wl,--no-undefined)
     # H2_CALLPROF (test, off): count getenv/memcmp/memcpy calls by caller (callprof.c), printed every 10 s
     option(H2_CALLPROF "test: count getenv/memcmp/memcpy calls by caller" OFF)
     if(H2_CALLPROF)

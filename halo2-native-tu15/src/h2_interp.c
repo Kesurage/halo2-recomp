@@ -2708,10 +2708,14 @@ static void interp_switch_pending(void)
 int h2_server_in_match(void);
 int h2_server_noviews(void)
 {
+#ifdef H2_DOWNLOADER
+    return 0;                           /* the downloader is never a server (and links no h2_server.c) */
+#else
     static int on = -1;
     if (on < 0) {
         const char *e = getenv("H2_SERVER_NOVIEWS");
         on = e && e[0] == '1';
     }
     return on && h2_server_in_match();
+#endif
 }

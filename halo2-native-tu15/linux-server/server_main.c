@@ -37,6 +37,7 @@ extern ptrdiff_t g_xbox_mem_offset;
 extern void xbe_entry_point(void);
 int recomp_dispatch_init(void);     /* gen/recomp_dispatch.c */
 int h2_disc_setup(const char *root, int desktop);    /* disc_setup.c */
+void h2_disc_args(int *argc, char **argv);          /* disc_setup.c: --iso / --mappack-iso */
 
 typedef struct MCPXAPUState MCPXAPUState;
 extern MCPXAPUState *mcpx_apu_init_standalone(uint8_t *ram_ptr);
@@ -294,6 +295,7 @@ int main(int argc, char **argv)
 
     setvbuf(stdout, NULL, _IONBF, 0);
     setvbuf(stderr, NULL, _IONBF, 0);
+    h2_disc_args(&argc, argv);      /* before the folder changes: a relative --iso path is the caller's */
     if (argc >= 2 && !strcmp(argv[1], "-dialog")) return h2_dialog_main(argc - 2, argv + 2);   /* AppRun's dialogs */
 
     /* the install folder: H2_DIR, else this program's folder (GetModuleFileNameA follows H2_DIR, win_shim.c) */
@@ -324,8 +326,11 @@ int main(int argc, char **argv)
                "h2server console [cmd]   the running server's console (no cmd: interactive)\n"
                "h2server -setup          only set up the game files (and the Map Pack) from the disc images,\n"
                "                         then exit: 0 ready, 1 not (the AppImage's first start runs this)\n"
-               "First start: put your Halo 2 disc image (.iso) in the install folder, and the Map Pack's\n"
-               "             disc image too (optional): the server sets up game_files/ and the maps from them.\n"
+               "h2server --iso <image> [--mappack-iso <image>]\n"
+               "                         the disc images for the first start, wherever they are\n"
+               "First start: the server sets up game_files/ (and the Map Pack's maps, optional) from your disc\n"
+               "             images: the ones named, else any .iso beside this program (or its AppImage), in\n"
+               "             the folder it was started from, or in the install folder.\n"
                "Environment: H2_DIR (install folder: game_files/ and data/), H2_SERVER_NAME (first start),\n"
                "             H2_GAME_ISO, H2_MAPPACK_ISO (disc images elsewhere, for the first start),\n"
                "             H2_WEB_PORT, H2_WEB_PASSWORD (the web page; override data/server.ini [web])\n", root);
@@ -431,10 +436,12 @@ int main(int argc, char **argv)
     /* and the game skips drawing the local players' 3D views (apply-gen-patches.py 55) */
     setenv("H2_SERVER_NOVIEWS", "1", 0);
 #endif
-    {   /* H2_PROF=<seconds>: where the CPU time goes (prof_linux.c) */
+#ifndef H2_APP
+    {   /* H2_PROF=<seconds>: where the CPU time goes (prof_linux.c: the server build only, not the apps) */
         extern void h2_prof_start(void);
         h2_prof_start();
     }
+#endif
 
     fprintf(stderr, "[BOOT] Halo 2 dedicated server (Linux) in %s\n", root);
     if (!load_file("game_files/default.xbe", &xbe, &xbe_size)) {

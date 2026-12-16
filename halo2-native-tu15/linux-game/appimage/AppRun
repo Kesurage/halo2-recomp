@@ -1,200 +1,104 @@
 #!/bin/sh
-# AppRun: the Halo 2 Recomp game AppImage (Linux desktop and Steam Deck; adapted from the server's AppRun).
+# AppRun: Halo 2 Recomp for Linux (desktop and Steam Deck). One AppImage is both Setup and the game (as NHL Hitz
+# Pro's, 2026-12-15):
 #
-#   Halo2-Recomp-x86_64.AppImage          the game (full screen; H2_WINDOWED=1 for a window, F11 toggles)
+#   Halo2-Recomp-*.AppImage            in a folder holding the installed game (game_files/ beside it): plays;
+#                                      anywhere else: opens Setup (usr/share/halo2-recomp/setup.py), which installs
+#                                      into a folder the player chooses and puts a copy of the AppImage there
+#   ... --setup                        Setup even when the game is installed (repair, Map Pack, menu entry)
+#   ... --play                         play, never Setup
+#   ... --install <folder> [--iso <image>] [--mappack-iso <image>] [--no-menu] [--textures]
+#                                      install without a window (headless: scripts, SSH)
 #
-# First start:
-#   1. the install folder: this AppImage's folder, or one the player picks. The folder holds everything
-#      (game_files/, data/: saves, settings, logs); only a pointer to it is kept in
-#      ~/.config/halo2-recomp/install-dir, so the next start goes straight there.
-#   2. no game files yet: pick the Halo 2 disc image, and the Map Pack's image too if wanted; game_files/ is set up
-#      from them with a progress window (halo2 -setup).
-#   3. the app menu gets "Halo 2" (for Steam: Add a Non-Steam Game, then it starts from Game Mode too).
-# Dialogs: zenity or kdialog, else the game's own GTK dialogs (halo2 -dialog); questions in a terminal.
-# H2_DIR skips step 1. A read-only AppImage folder: ~/.local/share/halo2-recomp is offered instead.
+# Setup finds the disc images by itself: the ones named with --iso / --mappack-iso (H2_GAME_ISO / H2_MAPPACK_ISO),
+# else any beside this AppImage, in the folder it was started from, or in the install folder. With no window
+# possible (no display), a missing game is set up headless into this AppImage's folder from those discs.
+# H2_DIR=<folder>: the install folder instead of the AppImage's own. Full screen; H2_WINDOWED=1 for a window.
 
 HERE=$(dirname "$(readlink -f "$0")")
 BIN="$HERE/usr/bin"
+SHARE="$HERE/usr/share/halo2-recomp"
+PY="$HERE/usr/python/bin/python3"
 SELF=${APPIMAGE:-$HERE/AppRun}
-CFG="${XDG_CONFIG_HOME:-$HOME/.config}/halo2-recomp"
-TITLE="Halo 2"
+OWN=$(dirname "$SELF")
 
-CLI=0
-PASS=0
-
-# ---- how to ask: a desktop dialog, the terminal, or nobody (a service) ----
-UI=none
-if [ "$CLI" = 0 ] && [ -n "$DISPLAY$WAYLAND_DISPLAY" ]; then
-    if command -v kdialog >/dev/null 2>&1 && [ -n "$KDE_FULL_SESSION$KDE_SESSION_VERSION" ]; then UI=kdialog
-    elif command -v zenity >/dev/null 2>&1; then UI=zenity
-    elif command -v kdialog >/dev/null 2>&1; then UI=kdialog
-    elif "$BIN/halo2" -dialog check >/dev/null 2>&1; then UI=gtk    # no zenity or kdialog: the game's own GTK dialogs
-    fi
-fi
-if [ "$UI" = none ] && [ -t 0 ] && [ -t 1 ]; then UI=tty; fi
-
-say() {     # an information message
-    case "$UI" in
-        zenity) zenity --info --title="$TITLE" --width=420 --text="$1" 2>/dev/null ;;
-        kdialog) kdialog --title "$TITLE" --msgbox "$1" 2>/dev/null ;;
-        gtk) "$BIN/halo2" -dialog info "$TITLE" "$1" 2>/dev/null ;;
-        *) printf '%s\n' "$1" >&2 ;;
+# ---- the options (--setup and --play are AppRun's own: not passed on to the game) ----
+MODE=auto
+prev=
+n=$#
+for a in "$@"; do
+    case "$prev" in
+        --iso|-iso) H2_GAME_ISO=$(readlink -f "$a"); export H2_GAME_ISO ;;
+        --mappack-iso|-mappack-iso) H2_MAPPACK_ISO=$(readlink -f "$a"); export H2_MAPPACK_ISO ;;
     esac
-}
-fail() {
-    case "$UI" in
-        zenity) zenity --error --title="$TITLE" --width=420 --text="$1" 2>/dev/null ;;
-        kdialog) kdialog --title "$TITLE" --error "$1" 2>/dev/null ;;
-        gtk) "$BIN/halo2" -dialog error "$TITLE" "$1" 2>/dev/null ;;
-        *) printf '%s\n' "$1" >&2 ;;
+    case "$a" in
+        --iso=*) H2_GAME_ISO=$(readlink -f "${a#--iso=}"); export H2_GAME_ISO ;;
+        --mappack-iso=*) H2_MAPPACK_ISO=$(readlink -f "${a#--mappack-iso=}"); export H2_MAPPACK_ISO ;;
+        --install|--install=*) MODE=install ;;
+        -h|--help) MODE=help ;;
     esac
-    exit 1
-}
-ask() {     # ask "question" "yes label" "no label": status 0 for yes
-    case "$UI" in
-        zenity) zenity --question --title="$TITLE" --width=460 --text="$1" --ok-label="$2" --cancel-label="$3" 2>/dev/null ;;
-        kdialog) kdialog --title "$TITLE" --yesno "$1" --yes-label "$2" --no-label "$3" 2>/dev/null ;;
-        gtk) "$BIN/halo2" -dialog question "$TITLE" "$1" "$2" "$3" 2>/dev/null ;;
-        tty)
-            printf '%s\n  1) %s\n  2) %s\nChoose 1 or 2: ' "$1" "$2" "$3"
-            read -r r
-            [ "$r" = 1 ] ;;
-        *) return 1 ;;
+    case "$a" in
+        --setup) [ "$MODE" = auto ] && MODE=setup ;;
+        --play) [ "$MODE" = auto ] && MODE=play ;;
+        *) set -- "$@" "$a" ;;
     esac
-}
-pick_dir() {    # pick_dir start: prints the folder
-    case "$UI" in
-        zenity) zenity --file-selection --directory --title="Choose the folder for Halo 2" --filename="$1/" 2>/dev/null ;;
-        kdialog) kdialog --title "Choose the folder for Halo 2" --getexistingdirectory "$1" 2>/dev/null ;;
-        gtk) "$BIN/halo2" -dialog dir "Choose the folder for Halo 2" "$1" 2>/dev/null ;;
-        tty) printf 'Folder for Halo 2 (it is made if missing): ' >&2; read -r r; printf '%s' "$r" ;;
-    esac
-}
-pick_iso() {    # pick_iso title start: prints the file
-    case "$UI" in
-        zenity) zenity --file-selection --title="$1" --filename="$2/" \
-                    --file-filter="Disc images (*.iso *.xiso) | *.iso *.ISO *.xiso *.XISO" --file-filter="All files | *" 2>/dev/null ;;
-        kdialog) kdialog --title "$1" --getopenfilename "$2" "Disc images (*.iso *.ISO *.xiso *.XISO)" 2>/dev/null ;;
-        gtk) "$BIN/halo2" -dialog file "$1" "$2" 2>/dev/null ;;
-        tty) printf '%s\nPath to the disc image (empty: none): ' "$1" >&2; read -r r; printf '%s' "$r" ;;
-    esac
-}
-
-# ---- the install folder ----
-remember() { mkdir -p "$CFG" && printf '%s\n' "$1" > "$CFG/install-dir"; }
-if [ -n "$H2_DIR" ]; then
-    DIR=$H2_DIR
-else
-    DIR=
-    [ -f "$CFG/install-dir" ] && DIR=$(head -n 1 "$CFG/install-dir")
-    if [ -z "$DIR" ] || [ ! -d "$DIR" ]; then
-        HOME_DIR=$(dirname "$SELF")
-        if [ ! -w "$HOME_DIR" ] && [ ! -f "$HOME_DIR/game_files/default.xbe" ] && [ ! -d "$HOME_DIR/data/UDATA" ]; then
-            # the AppImage's folder is read-only (/opt, a mounted share, a sandbox): offer a folder of the user's own
-            HOME_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/halo2-recomp"
-        fi
-        if [ -f "$HOME_DIR/game_files/default.xbe" ] || [ -d "$HOME_DIR/data/UDATA" ] || [ "$PASS" = 1 ] || [ "$UI" = none ]; then
-            DIR=$HOME_DIR       # an install already there (or no one to ask): this folder
-        elif ask "Where should Halo 2 keep its files (game files, saves, settings, logs)?
-
-This folder: $HOME_DIR" "This folder" "Choose another"; then
-            DIR=$HOME_DIR
-        else
-            DIR=$(pick_dir "$HOME")
-            [ -n "$DIR" ] || exit 0      # cancelled
-        fi
-        mkdir -p "$DIR" 2>/dev/null || fail "The folder $DIR cannot be made."
-        [ -w "$DIR" ] || fail "Halo 2 cannot write to $DIR. Choose a folder of your own."
-        DIR=$(cd "$DIR" && pwd)
-        remember "$DIR"
-    fi
-fi
-export H2_DIR="$DIR"
-
-# ---- the starter shader lists (the renderer reads them beside the game files), when missing or changed ----
-for f in shader_keys.bin shader_vs_pack.bin; do
-    s="$HERE/usr/share/halo2-recomp/$f"
-    [ -f "$s" ] || continue
-    if ! cmp -s "$s" "$DIR/$f" 2>/dev/null; then cp -f "$s" "$DIR/$f.tmp" 2>/dev/null && mv -f "$DIR/$f.tmp" "$DIR/$f"; fi
+    prev=$a
 done
+shift "$n"
 
-# ---- the app menu (rewritten when the AppImage moves) ----
-if [ -n "$APPIMAGE" ]; then
-    APPS="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
-    ICONS="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/256x256/apps"
-    mkdir -p "$APPS" "$ICONS"
-    cp -f "$HERE/halo2-recomp.png" "$ICONS/halo2-recomp.png" 2>/dev/null
-    q=$(printf '%s' "$APPIMAGE" | sed 's/["`$\\]/\\&/g')
-    new=$(cat <<EOF
-[Desktop Entry]
-Type=Application
-Name=Halo 2
-Comment=Halo 2 Recomp
-Exec="$q"
-Icon=halo2-recomp
-Terminal=false
-Categories=Game;
+if [ "$MODE" = help ]; then
+    cat <<EOF
+Halo 2 Recomp: the original Xbox Halo 2 (title update 1.5), native on Linux.
+
+  $(basename "$SELF")                  play (in an installed folder), else open Setup
+  $(basename "$SELF") --setup          open Setup
+  $(basename "$SELF") --play           play, never Setup
+  $(basename "$SELF") --install <folder> [--iso <Halo 2 disc>] [--mappack-iso <Map Pack disc>] [--no-menu]
+                [--textures]           install without a window (--textures: also the hi-res texture pack, a
+                                       3.8 GB download; texture-NN.bin parts beside the AppImage are used instead)
+
+The disc images (.iso, .xiso, or a folder with the disc's files) are found by themselves when they are beside the
+AppImage, in the current folder or in the install folder. Saves, settings and logs stay in the install folder.
 EOF
-)
-    if [ "$(cat "$APPS/halo2-recomp.desktop" 2>/dev/null)" != "$new" ]; then
-        printf '%s\n' "$new" > "$APPS/halo2-recomp.desktop"
-        command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$APPS" >/dev/null 2>&1
+    exit 0
+fi
+[ "$MODE" = install ] && exec "$PY" "$SHARE/setup.py" "$@"
+
+DIR=${H2_DIR:-$OWN}
+
+# ---- play ----
+if [ "$MODE" != setup ] && [ -f "$DIR/game_files/default.xbe" ]; then
+    export H2_DIR="$DIR"
+    # the starter shader lists (the renderer reads them beside the game files), when missing or changed
+    for f in shader_keys.bin shader_vs_pack.bin; do
+        s="$SHARE/$f"
+        [ -f "$s" ] || continue
+        if ! cmp -s "$s" "$DIR/$f" 2>/dev/null; then cp -f "$s" "$DIR/$f.tmp" 2>/dev/null && mv -f "$DIR/$f.tmp" "$DIR/$f"; fi
+    done
+    # Setup's menu entry follows the AppImage when the one it named is gone (moved or renamed)
+    E="${XDG_DATA_HOME:-$HOME/.local/share}/applications/halo2-recomp.desktop"
+    if [ -n "$APPIMAGE" ] && [ -f "$E" ]; then
+        old=$(sed -n 's/^Exec="\(.*\)"$/\1/p' "$E" | sed 's/\\\(.\)/\1/g')
+        if [ ! -e "$old" ]; then
+            q=$(printf '%s' "$APPIMAGE" | sed 's/["`$\\]/\\&/g')
+            sed -i "s|^Exec=.*|Exec=\"$(printf '%s' "$q" | sed 's/[|&\\]/\\&/g')\"|" "$E" 2>/dev/null
+        fi
     fi
+    exec "$BIN/halo2" "$@"
+fi
+if [ "$MODE" = play ]; then
+    echo "No game files in $DIR. Start the AppImage without --play to open Setup." >&2
+    exit 1
 fi
 
-# ---- first start: the disc images ----
-if [ ! -f "$DIR/game_files/default.xbe" ] && [ "$UI" != none ] && [ -z "$H2_GAME_ISO" ]; then
-    GAME=$(pick_iso "Choose your Halo 2 disc image" "$DIR")
-    [ -n "$GAME" ] || { say "No Halo 2 disc image chosen. Start Halo 2 again to choose it."; exit 0; }
-    [ -f "$GAME" ] || fail "$GAME was not found."
-    export H2_GAME_ISO="$GAME"
-    if [ ! -f "$DIR/data/mappack.txt" ] && [ -z "$H2_MAPPACK_ISO" ] &&
-       ask "Add the Halo 2 Multiplayer Map Pack too? It needs the Map Pack's disc image." "Choose the Map Pack" "Not now"; then
-        PACK=$(pick_iso "Choose the Map Pack disc image" "$(dirname "$GAME")")
-        [ -n "$PACK" ] && [ -f "$PACK" ] && export H2_MAPPACK_ISO="$PACK"
-    fi
-
-    LOG="$DIR/data/logs/setup-$(date +%Y%m%d-%H%M%S).log"
-    RC="$DIR/data/logs/.setup-status"
-    rm -f "$RC"
-    run_setup() { "$BIN/halo2" -setup 2>&1; echo $? > "$RC"; }
-    case "$UI" in
-        zenity)
-            # 100 only at the very end: the game files reach 100 before the Map Pack starts, and --auto-close
-            # would close the window then (and the setup's output pipe with it)
-            { run_setup | tee "$LOG" | sed -un 's/^\[SETUP\] *\([0-9][0-9]*\)% \(.*\)/\1\n# \2/p' | sed -u 's/^100$/99/'; echo 100; } |
-                zenity --progress --title="$TITLE" --width=480 --text="Setting up the game files..." --auto-close --no-cancel 2>/dev/null ;;
-        gtk)
-            { run_setup | tee "$LOG" | sed -un 's/^\[SETUP\] *\([0-9][0-9]*\)% \(.*\)/\1\n# \2/p'; } |
-                "$BIN/halo2" -dialog progress "$TITLE" "Setting up the game files..." 2>/dev/null ;;
-        kdialog)
-            QD=
-            for q in qdbus qdbus6 qdbus-qt6 qdbus-qt5; do command -v $q >/dev/null 2>&1 && { QD=$q; break; }; done
-            if [ -n "$QD" ] && REF=$(kdialog --title "$TITLE" --progressbar "Setting up the game files..." 100 2>/dev/null); then
-                $QD $REF showCancelButton false >/dev/null 2>&1    # the setup cannot be stopped half-way
-                run_setup | tee "$LOG" | sed -un 's/^\[SETUP\] *\([0-9][0-9]*\)% \(.*\)/\1 \2/p' | while read -r pct text; do
-                    $QD $REF Set "" value "$pct" >/dev/null 2>&1
-                    $QD $REF setLabelText "$text" >/dev/null 2>&1
-                done
-                $QD $REF close >/dev/null 2>&1
-            else
-                kdialog --title "$TITLE" --passivepopup "Setting up the game files (a few minutes)..." 10 2>/dev/null &
-                run_setup > "$LOG"
-            fi ;;
-        *)
-            run_setup | tee "$LOG" ;;
-    esac
-    [ "$(cat "$RC" 2>/dev/null)" = 0 ] || {
-        why=$(grep '^\[SETUP\]' "$LOG" | grep -v '%' | tail -n 3)
-        rm -f "$RC"
-        fail "The game files could not be set up.
-
-$why
-
-Full log: $LOG"
-    }
-    rm -f "$RC"
-    [ "$UI" = tty ] || say "The game files are ready. Halo 2 starts now."
+# ---- Setup: the window, else headless ----
+if [ -n "$DISPLAY$WAYLAND_DISPLAY" ]; then
+    "$PY" "$SHARE/setup.py" "$@"
+    rc=$?
+    [ "$rc" = 2 ] || exit "$rc"         # 2: no window could be opened
 fi
-
-exec "$BIN/halo2" "$@"
+T=$OWN
+[ -w "$T" ] || T="$HOME/Games/Halo 2 Recomp"
+echo "Halo 2 Recomp: no game files yet. Setting them up in $T without a window" \
+     "(run with --install <folder> to choose another folder)." >&2
+exec "$PY" "$SHARE/setup.py" --install "$T" "$@"

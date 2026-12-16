@@ -112,10 +112,13 @@ set(H2_GAME_SOURCES
     ${H2_ROOT}/android/app_menu.c
     ${CMAKE_CURRENT_SOURCE_DIR}/app_linux.c
     ${CMAKE_CURRENT_SOURCE_DIR}/linux_menu.c
-    ${CMAKE_CURRENT_SOURCE_DIR}/shader_share.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/linux_mouse.c
+    ${H2_ROOT}/src/keybinds.c
     ${CMAKE_CURRENT_SOURCE_DIR}/game_stubs.c
 )
 add_executable(halo2 ${H2_GAME_SOURCES} $<TARGET_OBJECTS:h2_gen> $<TARGET_OBJECTS:h2_vk> $<TARGET_OBJECTS:h2_vk_hlsl>)
+include(${H2_ROOT}/cmake/h2_embed.cmake)
+h2_embed(halo2 ${H2_ROOT})
 target_include_directories(halo2 BEFORE PRIVATE ${H2_SERVER}/compat)
 target_include_directories(halo2 PRIVATE ${H2_ROOT}/src ${H2_RECOMP_DIR} ${XBOXRECOMP_DIR}/include ${XBOXRECOMP_DIR}/src
     ${XBOXRECOMP_DIR}/src/kernel ${XBOXRECOMP_DIR}/src/input ${H2_SERVER})
@@ -136,5 +139,13 @@ foreach(tool halo2_import halo2_mappack)
     target_compile_options(${tool} PRIVATE -Wno-deprecated-declarations)
     target_link_libraries(${tool} PRIVATE OpenSSL::Crypto)
 endforeach()
+# the hi-res texture pack's unpacker for Setup (texture_unpack_cli.c, the Windows helper's decoder; LZMA SDK)
+set(H2_LZMA ${H2_ROOT}/third_party/lzma)
+add_executable(halo2_texunpack texture_unpack_cli.c ${H2_LZMA}/7zArcIn.c ${H2_LZMA}/7zBuf.c ${H2_LZMA}/7zCrc.c
+    ${H2_LZMA}/7zCrcOpt.c ${H2_LZMA}/7zDec.c ${H2_LZMA}/7zStream.c ${H2_LZMA}/7zAlloc.c ${H2_LZMA}/7zFile.c
+    ${H2_LZMA}/LzmaDec.c ${H2_LZMA}/Lzma2Dec.c ${H2_LZMA}/CpuArch.c ${H2_LZMA}/Bcj2.c ${H2_LZMA}/Bra.c
+    ${H2_LZMA}/Bra86.c ${H2_LZMA}/BraIA64.c ${H2_LZMA}/Delta.c)
+target_include_directories(halo2_texunpack PRIVATE ${H2_LZMA})
+target_compile_definitions(halo2_texunpack PRIVATE Z7_NO_METHODS_FILTERS _FILE_OFFSET_BITS=64)
 file(GLOB H2_TU_PATCHES "${H2_ROOT}/installer/patches/*.tu15.h2p")
 file(COPY ${H2_TU_PATCHES} DESTINATION ${CMAKE_BINARY_DIR}/patches)

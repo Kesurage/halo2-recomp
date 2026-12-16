@@ -34,6 +34,20 @@ static void win_path(const char *in, WCHAR *out, size_t n)
     for (p = out; *p; p++) if (*p == L'/') *p = L'\\';
 }
 
+/* ---- files already open: /proc/self/fd/<n> -------------------------------------------------------------------------
+ * Android's file picker hands the app an open descriptor; opening its /proc/self/fd path again goes back through the
+ * storage layer, which refuses the app (app_setup.c). So that path uses the descriptor itself: dup() for a handle
+ * (the importers seek before every read), fstat() for its attributes. */
+static int proc_fd(const char *p)
+{
+    return !strncmp(p, "/proc/self/fd/", 14) && p[14] >= '0' && p[14] <= '9' ? atoi(p + 14) : -1;
+}
+static int path_stat(const char *p, struct stat *st)
+{
+    int fd = proc_fd(p);
+    return fd >= 0 ? fstat(fd, st) : stat(p, st);
+}
+
 /* ---- file handles: fd + 1 ---------------------------------------------------------------------------------------- */
 static int fd_of(HANDLE h) { return (int)(intptr_t)h - 1; }
 static HANDLE handle_of(int fd) { return fd < 0 ? INVALID_HANDLE_VALUE : (HANDLE)(intptr_t)(fd + 1); }
@@ -45,6 +59,11 @@ HANDLE CreateFileW(LPCWSTR name, DWORD access, DWORD share, void *sa, DWORD disp
     (void)share; (void)sa; (void)flags; (void)tmpl;
     os_path(name, p, sizeof p);
     if (disposition == CREATE_ALWAYS) mode |= O_CREAT | O_TRUNC;
+    if (mode == O_RDONLY && proc_fd(p) >= 0) {
+        int fd = dup(proc_fd(p));
+        if (fd >= 0) lseek(fd, 0, SEEK_SET);
+        return handle_of(fd);
+    }
     return handle_of(open(p, mode | O_CLOEXEC, 0666));
 }
 BOOL ReadFile(HANDLE h, void *buf, DWORD n, DWORD *got, void *ov)
@@ -100,7 +119,7 @@ DWORD GetFileAttributesW(LPCWSTR path)
     char p[PATH_MAX];
     struct stat st;
     os_path(path, p, sizeof p);
-    return stat(p, &st) ? INVALID_FILE_ATTRIBUTES : attr_of(&st);
+    return path_stat(p, &st) ? INVALID_FILE_ATTRIBUTES : attr_of(&st);
 }
 BOOL GetFileAttributesExW(LPCWSTR path, GET_FILEEX_INFO_LEVELS lvl, void *out)
 {
@@ -110,7 +129,7 @@ BOOL GetFileAttributesExW(LPCWSTR path, GET_FILEEX_INFO_LEVELS lvl, void *out)
     unsigned long long ft;
     (void)lvl;
     os_path(path, p, sizeof p);
-    if (stat(p, &st)) return FALSE;
+    if (path_stat(p, &st)) return FALSE;
     memset(a, 0, sizeof *a);
     a->dwFileAttributes = attr_of(&st);
     a->nFileSizeHigh = (DWORD)((unsigned long long)st.st_size >> 32);
@@ -219,8 +238,15 @@ int SHFileOperationW(SHFILEOPSTRUCTW *op)
 DWORD GetModuleFileNameW(void *module, WCHAR *out, DWORD n)
 {
     char p[PATH_MAX];
-    ssize_t r = readlink("/proc/self/exe", p, sizeof p - 1);
+    ssize_t r;
+    const char *tools = getenv("H2_TOOL_DIR");   /* run inside an app (Android's setup screen): its patches/ there */
     (void)module;
+    if (tools && *tools) {
+        snprintf(p, sizeof p, "%s/halo2_import", tools);
+        win_path(p, out, n);
+        return (DWORD)wcslen(out);
+    }
+    r = readlink("/proc/self/exe", p, sizeof p - 1);
     if (r <= 0) { if (n) out[0] = 0; return 0; }
     p[r] = 0;
     win_path(p, out, n);
@@ -423,7 +449,8 @@ NTSTATUS BCryptDestroyHash(BCRYPT_HASH_HANDLE h)
     return 0;
 }
 
-/* ---- main: UTF-8 arguments to wide ------------------------------------------------------------------------------- */
+/* ---- main: UTF-8 arguments to wide (H2_POSIX_NO_MAIN: linked into an app, which calls the tools' wmain itself) --- */
+#ifndef H2_POSIX_NO_MAIN
 int main(int argc, char **argv)
 {
     wchar_t **w = calloc((size_t)argc + 1, sizeof *w);
@@ -440,3 +467,4 @@ int main(int argc, char **argv)
     }
     return wmain(argc, w);
 }
+#endif

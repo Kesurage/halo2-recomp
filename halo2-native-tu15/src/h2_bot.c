@@ -1894,7 +1894,7 @@ static V3 s_idle_pos, s_idle_aim;
 #define MB_N 13
 #define MB_LO 0.4f
 #define MB_W 0.2f
-#define MKEY_MAX 96
+#define MKEY_MAX 256
 typedef struct { uint32_t enemy, weapon; uint16_t tries[MB_N], hits[MB_N]; float said; } MKey;
 static MKey s_mk[MKEY_MAX];
 static int s_mk_n, s_mk_loaded, s_mk_dirty;
@@ -1922,6 +1922,8 @@ static void mem_seed(const char *path, const char *name)
         bot_log("[BOT] memory: started from the shipped starter memory (%s)\n", name);
     }
 }
+static void hub_push(const char *name, const char *path);   /* the bot hub (below) */
+static void hub_pull(const char *name);
 static void fight_file(char *out, size_t n)
 {
     char dir[MAX_PATH];
@@ -1934,6 +1936,9 @@ static void fight_load(void)
     char path[MAX_PATH], line[400];
     FILE *f;
     s_mk_loaded = 1;
+#if BOT_PAD == 0
+    hub_pull("_fight");   /* what the other machines learned (merged once it comes in) */
+#endif
     fight_file(path, sizeof path);
     mem_seed(path, "_fight.txt");
     if (!(f = fopen(path, "r"))) return;
@@ -1971,6 +1976,7 @@ static void fight_save(void)
     }
     fclose(f);
     s_mk_dirty = 0;
+    hub_push("_fight", path);   /* to the bot hub (player 1's bot only: see above) */
 }
 static MKey *mk_get(uint32_t enemy, uint32_t weapon)
 {
@@ -2168,6 +2174,7 @@ static void mem_save(void)
     s_mem_dirty = 0;
 #if BOT_PAD == 0
     mem_send(s_mem_map, path);   /* to the other bot (data\\bot_send.txt) */
+    hub_push(s_mem_map, path);   /* and to the bot hub (data\\bot_hub.txt) */
 #endif
 }
 
@@ -2264,6 +2271,9 @@ static void mem_load(const char *map)
     }
     peer_file(path, sizeof path, map);   /* what the other bot learned here */
     if (GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES) mem_merge(path);
+#if BOT_PAD == 0
+    hub_pull(map);   /* what every other machine learned here (merged in hub_poll once it comes in) */
+#endif
 }
 
 /* what this run taught it, and how it compares with the runs before (the log) */
@@ -3272,6 +3282,9 @@ static void chal_match_end(DWORD now, const char *why)
                 s_vh_mine, s_vh_top, s_vh_n, s_vh_kills, s_vh_deaths, mins);
         fclose(f);
     }
+#if BOT_PAD == 0
+    hub_push("_challenge", path);
+#endif
     /* each human's record against the bots, all matches */
     mem_file(path, sizeof path, "_rivals");
     {
@@ -3297,6 +3310,9 @@ static void chal_match_end(DWORD now, const char *why)
             fprintf(f, "# each human against the bots: rival <bot kills on them> <their kills on bots> <bot-matches> <name>\n");
             for (j = 0; j < rn; j++) fprintf(f, "rival %d %d %d %s\n", r[j].k, r[j].d, r[j].m, r[j].name);
             fclose(f);
+#if BOT_PAD == 0
+            hub_push("_rivals", path);
+#endif
         }
     }
     mem_unlock();
@@ -4148,6 +4164,270 @@ static DWORD WINAPI mem_recv_thread(LPVOID arg)
     }
 }
 
+/* ---- the bot hub (personal test setup, user 2026-12-15; tools/bot-hub, Docker on Tower): data\bot_hub.txt (or
+ * H2_BOT_HUB) lists the hub's addresses, tried in that order with a 2 s connect each (the LAN address first, then
+ * its Tailscale address for laptops and tablets away from home; "host" or "host:port", port 3090 by default).
+ * Every save also goes there (a map's memory, _fight, _rivals, _challenge), and at each map start (and the melee
+ * file at the first fight) the bot pulls every other machine's latest copy and merges it. No file: no hub. Releases
+ * never ship the file. Player 1's bot (pad 0) does the network side for all the bots on the machine. ---- */
+#define HUB_PORT 3090
+#define HUB_PUSH 0x50483248u   /* "H2HP" */
+#define HUB_PULL 0x51483248u   /* "H2HQ" */
+#define HUB_SLOTS 4
+#define HUB_MAXF 48
+typedef struct { volatile LONG state; char name[64]; int n; } HubSlot;   /* state 0 free, 1 pulling, 2 ready */
+static HubSlot s_hub[HUB_SLOTS];
+static volatile LONG s_hub_good = -1;   /* the address that answered last */
+static void fight_merge(const char *path);
+
+static int hub_line(int n, char *host, size_t hn)
+{
+    char p[MAX_PATH], w[128];
+    const char *env = getenv("H2_BOT_HUB");
+    int i = 0;
+    FILE *f;
+    if (env && *env) {   /* "a,b,c" */
+        const char *s = env;
+        while (*s) {
+            size_t k = strcspn(s, ", ;");
+            if (k && i++ == n) { snprintf(host, hn, "%.*s", (int)(k < hn ? k : hn - 1), s); return 1; }
+            s += k; while (*s == ',' || *s == ' ' || *s == ';') s++;
+        }
+        return 0;
+    }
+    bot_path(p, sizeof p, "bot_hub.txt");
+    if (!(f = fopen(p, "r"))) return 0;
+    while (fscanf(f, "%127s", w) == 1) {
+        if (w[0] == '#') { int ch; while ((ch = fgetc(f)) != EOF && ch != '\n') {} continue; }
+        if (i++ == n) { fclose(f); snprintf(host, hn, "%s", w); return 1; }
+    }
+    fclose(f);
+    return 0;
+}
+static int hub_on(void) { char h[128]; return hub_line(0, h, sizeof h); }
+
+/* this machine's name at the hub: data\bot_hub_id.txt, made once (the computer's name and a random tail) */
+static const char *hub_id(void)
+{
+    static char id[64];
+    char p[MAX_PATH], nm[48] = "";
+    FILE *f;
+    int i;
+    if (id[0]) return id;
+    bot_path(p, sizeof p, "bot_hub_id.txt");
+    if ((f = fopen(p, "r")) != NULL) { if (fscanf(f, "%63s", id) != 1) id[0] = 0; fclose(f); }
+    if (!id[0]) {
+        const char *e = getenv("COMPUTERNAME");
+        if (!e || !*e) e = getenv("HOSTNAME");
+#ifdef H2_APP
+        if (!e || !*e) e = "android";
+#endif
+        if ((!e || !*e) && (f = fopen("/etc/hostname", "r")) != NULL) { if (fscanf(f, "%47s", nm) != 1) nm[0] = 0; fclose(f); e = nm; }
+        snprintf(nm, sizeof nm, "%s", e && *e ? e : "machine");
+        snprintf(id, sizeof id, "%s-%04x", nm, (unsigned)((GetTickCount() ^ (uintptr_t)&id ^ (uintptr_t)p) & 0xFFFF));
+        if ((f = fopen(p, "w")) != NULL) { fprintf(f, "%s\n", id); fclose(f); }
+    }
+    for (i = 0; id[i]; i++) if (!isalnum((unsigned char)id[i]) && id[i] != '-' && id[i] != '_' && id[i] != '.') id[i] = '_';
+    return id;
+}
+
+/* connected to the n-th address, or INVALID_SOCKET (2 s to answer, 20 s for each send or receive after) */
+static SOCKET hub_try(int n)
+{
+    char host[128], *colon;
+    int port = HUB_PORT, r;
+    struct addrinfo hints, *res = NULL;
+    struct sockaddr_in to;
+    SOCKET s;
+    unsigned long nb = 1;
+    WSAPOLLFD pf;
+    if (!hub_line(n, host, sizeof host)) return INVALID_SOCKET;
+    if ((colon = strchr(host, ':')) != NULL) { *colon = 0; port = atoi(colon + 1); }
+    memset(&hints, 0, sizeof hints);
+    hints.ai_family = AF_INET; hints.ai_socktype = SOCK_STREAM;
+    if (getaddrinfo(host, NULL, &hints, &res) != 0 || !res) return INVALID_SOCKET;
+    memset(&to, 0, sizeof to);
+    to.sin_family = AF_INET; to.sin_port = htons((uint16_t)port);
+    to.sin_addr = ((struct sockaddr_in *)res->ai_addr)->sin_addr;
+    freeaddrinfo(res);
+    if ((s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)) == INVALID_SOCKET) return INVALID_SOCKET;
+    ioctlsocket(s, FIONBIO, &nb);
+    r = connect(s, (struct sockaddr *)&to, sizeof to);
+    if (r != 0) {
+        int err = 0;
+        socklen_t el = sizeof err;
+        memset(&pf, 0, sizeof pf); pf.fd = s; pf.events = POLLOUT;
+        if (WSAPoll(&pf, 1, 2000) != 1 || getsockopt(s, SOL_SOCKET, SO_ERROR, (char *)&err, &el) || err) { closesocket(s); return INVALID_SOCKET; }
+    }
+    nb = 0; ioctlsocket(s, FIONBIO, &nb);
+    {
+#ifdef _WIN32
+        DWORD tv = 20000;
+#else
+        struct timeval tv = { 20, 0 };
+#endif
+        setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char *)&tv, sizeof tv);
+        setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (const char *)&tv, sizeof tv);
+    }
+    return s;
+}
+static SOCKET hub_connect(void)
+{
+    LONG g = s_hub_good;
+    SOCKET s;
+    int i;
+    if (g >= 0 && (s = hub_try((int)g)) != INVALID_SOCKET) return s;
+    for (i = 0; i < 8; i++) {
+        if (i == g) continue;
+        if ((s = hub_try(i)) != INVALID_SOCKET) {
+            if (i != g) bot_log("[BOT] hub: reached at address %d in data\\bot_hub.txt\n", i + 1);
+            InterlockedExchange(&s_hub_good, i);
+            return s;
+        }
+    }
+    return INVALID_SOCKET;
+}
+static int hub_recv(SOCKET s, char *b, int n)
+{
+    int got = 0, r;
+    while (got < n && (r = recv(s, b + got, n - got, 0)) > 0) got += r;
+    return got == n;
+}
+static DWORD WINAPI hub_push_thread(LPVOID arg)
+{
+    MemSend *m = (MemSend *)arg;
+    SOCKET s = hub_connect();
+    int ok = 0;
+    if (s != INVALID_SOCKET) {
+        uint32_t head[2] = { HUB_PUSH, (uint32_t)m->n };
+        char src[64] = "";
+        snprintf(src, sizeof src, "%s", hub_id());
+        ok = send(s, (const char *)head, 8, 0) == 8 && send(s, m->map, 64, 0) == 64 && send(s, src, 64, 0) == 64 &&
+             send(s, m->buf, m->n, 0) == m->n;
+        shutdown(s, SD_SEND); closesocket(s);
+    }
+    {
+        static int said;
+        if (!ok && said++ < 5) bot_log("[BOT] hub: could not send %s (no address in data\\bot_hub.txt answered)\n", m->map);
+    }
+    free(m->buf); free(m);
+    return 0;
+}
+static void hub_push(const char *name, const char *path)
+{
+    FILE *f;
+    MemSend *m;
+    long n;
+    if (!hub_on() || !(f = fopen(path, "rb"))) return;
+    fseek(f, 0, SEEK_END); n = ftell(f); fseek(f, 0, SEEK_SET);
+    m = (MemSend *)calloc(1, sizeof *m);
+    if (!m || n <= 0 || n > (8 << 20) || !(m->buf = (char *)malloc((size_t)n))) { fclose(f); free(m); return; }
+    m->n = (int)fread(m->buf, 1, (size_t)n, f);
+    fclose(f);
+    snprintf(m->map, sizeof m->map, "%s", name);
+    CloseHandle(CreateThread(NULL, 0, hub_push_thread, m, 0, NULL));
+}
+static void hub_file(char *out, size_t n, const char *name, int i)
+{
+    char dir[MAX_PATH];
+    peer_file(dir, sizeof dir, name);   /* makes bot_memory\peer */
+    bot_path(dir, sizeof dir, "bot_memory\\peer");
+    snprintf(out, n, "%s\\hub_%s_%d.txt", dir, name, i);
+}
+static DWORD WINAPI hub_pull_thread(LPVOID arg)
+{
+    HubSlot *h = (HubSlot *)arg;
+    SOCKET s = hub_connect();
+    int got = 0, total = 0;
+    uint32_t cnt = 0;
+    if (s != INVALID_SOCKET) {
+        uint32_t head[2] = { HUB_PULL, 0 };
+        char src[64] = "", name[64] = "";
+        snprintf(src, sizeof src, "%s", hub_id());
+        snprintf(name, sizeof name, "%s", h->name);
+        if (send(s, (const char *)head, 8, 0) == 8 && send(s, name, 64, 0) == 64 && send(s, src, 64, 0) == 64 &&
+            hub_recv(s, (char *)&cnt, 4)) {
+            uint32_t i;
+            for (i = 0; i < cnt && i < HUB_MAXF; i++) {
+                uint32_t len;
+                char from[64], p[MAX_PATH], *buf;
+                FILE *f;
+                if (!hub_recv(s, (char *)&len, 4) || len > (8u << 20) || !hub_recv(s, from, 64)) break;
+                if (!(buf = (char *)malloc(len ? len : 1))) break;
+                if (len && !hub_recv(s, buf, (int)len)) { free(buf); break; }
+                hub_file(p, sizeof p, h->name, got);
+                if ((f = fopen(p, "wb")) != NULL) { fwrite(buf, 1, len, f); fclose(f); got++; total += (int)len; }
+                free(buf);
+            }
+        }
+        closesocket(s);
+        bot_log("[BOT] hub: pulled %s: %d file(s) from other machines, %d KB\n", h->name, got, total / 1024);
+    } else {
+        static int said;
+        if (said++ < 5) bot_log("[BOT] hub: could not pull %s (no address in data\\bot_hub.txt answered)\n", h->name);
+    }
+    h->n = got;
+    InterlockedExchange(&h->state, got ? 2 : 0);
+    return 0;
+}
+static void hub_pull(const char *name)
+{
+    int i;
+    if (!hub_on()) return;
+    for (i = 0; i < HUB_SLOTS; i++)
+        if (InterlockedCompareExchange(&s_hub[i].state, 1, 0) == 0) {
+            snprintf(s_hub[i].name, sizeof s_hub[i].name, "%s", name);
+            s_hub[i].n = 0;
+            CloseHandle(CreateThread(NULL, 0, hub_pull_thread, &s_hub[i], 0, NULL));
+            return;
+        }
+}
+
+/* merge what a pull brought in (the game's thread): this map's memory, or the melee file */
+static void hub_poll(void)
+{
+    int i, k;
+    for (i = 0; i < HUB_SLOTS; i++) {
+        HubSlot *h = &s_hub[i];
+        char p[MAX_PATH];
+        if (h->state != 2) continue;
+        if (!strcmp(h->name, "_fight")) {
+            for (k = 0; k < h->n; k++) { hub_file(p, sizeof p, h->name, k); fight_merge(p); }
+        } else if (s_mem_map[0] && !strcmp(h->name, s_mem_map)) {
+            for (k = 0; k < h->n; k++) { hub_file(p, sizeof p, h->name, k); mem_merge(p); }
+        } else if (s_mem_map[0]) {
+            bot_log("[BOT] hub: %s came in after the map changed: not merged\n", h->name);
+        } else continue;   /* no map yet: keep it until there is one */
+        InterlockedExchange(&h->state, 0);
+    }
+}
+
+/* merge another machine's melee distances: for each enemy + weapon pair the record with more tries wins */
+static void fight_merge(const char *path)
+{
+    char line[400];
+    FILE *f;
+    int took = 0;
+    if (!s_mk_loaded) fight_load();
+    if (!(f = fopen(path, "r"))) return;
+    while (fgets(line, sizeof line, f)) {
+        unsigned e, w, v[MB_N * 2], mine = 0, theirs = 0;
+        int b, n = sscanf(line, "melee %X %X %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u",
+                          &e, &w, &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7], &v[8], &v[9], &v[10], &v[11], &v[12],
+                          &v[13], &v[14], &v[15], &v[16], &v[17], &v[18], &v[19], &v[20], &v[21], &v[22], &v[23], &v[24], &v[25]);
+        MKey *k;
+        if (n != 2 + MB_N * 2 || !(k = mk_get(e, w))) continue;
+        for (b = 0; b < MB_N; b++) { mine += k->tries[b]; theirs += v[b * 2]; }
+        if (theirs > mine) {
+            for (b = 0; b < MB_N; b++) { k->tries[b] = (uint16_t)v[b * 2]; k->hits[b] = (uint16_t)v[b * 2 + 1]; }
+            took++;
+        }
+    }
+    fclose(f);
+    if (took) s_mk_dirty = 1;
+    bot_log("[BOT] fight: merged another machine's melee distances: %d enemy + weapon pairs taken\n", took);
+}
+
 /* merge the other bot's memory for this map (the file it sent) into this one's */
 static void mem_merge(const char *path)
 {
@@ -4528,6 +4808,9 @@ static void bot_step(DWORD now)
         peer_file(pp, sizeof pp, s_mem_map);
         mem_merge(pp);
     }
+#if BOT_PAD == 0
+    hub_poll();
+#endif
     mode = s_mode == BOT_AUTO ? s_auto_sub : s_mode;
     {
         uint32_t gopt = MEM32(0x4F3218);

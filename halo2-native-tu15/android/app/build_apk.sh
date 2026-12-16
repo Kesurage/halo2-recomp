@@ -20,6 +20,8 @@ javac -nowarn --release 11 -cp $JAR -d $O/classes \
     || { grep -v "^Note:" $O/javac.log; exit 1; }
 $BT/d8 --release --min-api 33 --lib $JAR --output $O/stage $(find $O/classes -name '*.class')
 $NDKBIN/llvm-strip --strip-debug -o $O/stage/lib/arm64-v8a/libmain.so $LIB
+# the first-run setup's importers (SetupActivity, app_setup.c), built beside libmain.so
+$NDKBIN/llvm-strip --strip-debug -o $O/stage/lib/arm64-v8a/libh2setup.so $(dirname $LIB)/libh2setup.so
 
 python3 - "$O" "$APP/build_apk.sh" <<'PY'
 import sys, zipfile, shutil, os
@@ -28,6 +30,7 @@ shutil.copy(f"{o}/base.apk", f"{o}/unsigned.apk")
 with zipfile.ZipFile(f"{o}/unsigned.apk", "a", zipfile.ZIP_DEFLATED) as z:
     z.write(f"{o}/stage/classes.dex", "classes.dex")
     z.write(f"{o}/stage/lib/arm64-v8a/libmain.so", "lib/arm64-v8a/libmain.so")
+    z.write(f"{o}/stage/lib/arm64-v8a/libh2setup.so", "lib/arm64-v8a/libh2setup.so")
     # the starter list of combiner shaders the app builds at launch (copied beside the game files, app_android.c)
     # Android's own list (android/shader_keys_android.bin, recorded on Android: its keys carry the reversed depth
     # and the no-geometry-shader lighting bits, which the Windows list's do not), else the Windows one
@@ -38,6 +41,18 @@ with zipfile.ZipFile(f"{o}/unsigned.apk", "a", zipfile.ZIP_DEFLATED) as z:
     if os.path.exists(keys):
         z.write(keys, "assets/apk_shader_keys.bin")   # app_android.c: "apk_" + the name it is copied to
     # compiled vertex shaders recorded on Android (scripts/android_shaders.py), unpacked into the cache at launch
+    # title update 1.5 made from the player's disc (halo2_import's patches/, unpacked by SetupActivity)
+    # (git-ignored: H2_PATCHES, else this tree's installer/patches, else the Windows work tree's)
+    import glob
+    h2ps = []
+    for d in (os.environ.get("H2_PATCHES", ""), os.path.join(here, "../../installer/patches"),
+              "/mnt/c/Recomp/Halo2-Insig/halo2-native-tu15/installer/patches"):
+        h2ps = sorted(glob.glob(os.path.join(d, "*.tu15.h2p"))) if d else []
+        if h2ps: break
+    if len(h2ps) < 2:
+        sys.exit("build_apk.sh: the title update patches (*.tu15.h2p) were not found: set H2_PATCHES")
+    for h2p in h2ps:
+        z.write(h2p, "assets/patches/" + os.path.basename(h2p))
     pack = os.path.join(here, "../shader_vs_pack.bin")
     if os.path.exists(pack):
         z.write(pack, "assets/apk_shader_vs_pack.bin")

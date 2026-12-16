@@ -17,6 +17,7 @@
  */
 #include <windows.h>
 #include <commdlg.h>
+#include <shellapi.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -284,29 +285,84 @@ static const WCHAR *code_text(DWORD code)
     }
 }
 
-/* the server's disc images: every *.iso and *.xiso in its folder, in name order */
+static void say_named(const char *opt, const WCHAR *w)
+{
+    char a[MAX_PATH * 3], t[MAX_PATH * 3 + 64];
+    WideCharToMultiByte(CP_UTF8, 0, w, -1, a, sizeof a, NULL, NULL);
+    snprintf(t, sizeof t, "[SETUP] %s: %s was not found\n", opt, a);
+    say(t);
+}
+/* The disc images, the same way on every build (user, 2026-12-15; linux-server/disc_setup.c too):
+ *   1. the ones named: --iso <image> / --iso=<image> and --mappack-iso on the command line, else H2_GAME_ISO /
+ *      H2_MAPPACK_ISO;
+ *   2. every *.iso / *.xiso beside the program (the install folder: the ZIP's own folder);
+ *   3. every *.iso / *.xiso in the folder it was started from.
+ * Each is tried until one is the disc wanted (the importers answer "not this disc", exit 3 or 4), so names and order
+ * do not matter. The game tries them before its picker; the server, the game and the Map Pack alike. */
 #define MAX_DISCS 16
-static int find_discs(const char *root, WCHAR out[][MAX_PATH])
+static int add_disc(WCHAR out[][MAX_PATH], int n, const WCHAR *path)
+{
+    WCHAR full[MAX_PATH];
+    DWORD a;
+    int i;
+    if (!path || !*path || n >= MAX_DISCS || !GetFullPathNameW(path, MAX_PATH, full, NULL)) return n;
+    a = GetFileAttributesW(full);
+    if (a == INVALID_FILE_ATTRIBUTES || (a & FILE_ATTRIBUTE_DIRECTORY)) return n;
+    for (i = 0; i < n; i++) if (!_wcsicmp(out[i], full)) return n;
+    wcscpy_s(out[n], MAX_PATH, full);
+    return n + 1;
+}
+static int add_folder(WCHAR out[][MAX_PATH], int n, const WCHAR *dir)
 {
     static const WCHAR *const pats[] = { L"*.iso", L"*.xiso" };
-    WCHAR dir[MAX_PATH], pat[MAX_PATH];
-    int n = 0, i, k;
-    MultiByteToWideChar(CP_ACP, 0, root, -1, dir, MAX_PATH);
+    WCHAR pat[MAX_PATH], full[MAX_PATH];
+    int k;
     for (k = 0; k < 2; k++) {
         WIN32_FIND_DATAW fd;
         HANDLE h;
         swprintf_s(pat, MAX_PATH, L"%s\\%s", dir, pats[k]);
         if ((h = FindFirstFileW(pat, &fd)) == INVALID_HANDLE_VALUE) continue;
         do {
-            WCHAR full[MAX_PATH];
-            int dup = 0;
-            if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || n >= MAX_DISCS) continue;
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
             swprintf_s(full, MAX_PATH, L"%s\\%s", dir, fd.cFileName);
-            for (i = 0; i < n; i++) if (!_wcsicmp(out[i], full)) dup = 1;
-            if (!dup) wcscpy_s(out[n++], MAX_PATH, full);
+            n = add_disc(out, n, full);
         } while (FindNextFileW(h, &fd));
         FindClose(h);
     }
+    return n;
+}
+/* the images named on the command line (else in the environment): 1 when there is one */
+static int named_discs(WCHAR game[MAX_PATH], WCHAR pack[MAX_PATH])
+{
+    int argc = 0, i;
+    LPWSTR *argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    const WCHAR *e;
+    game[0] = pack[0] = 0;
+    for (i = 1; argv && i < argc; i++) {
+        const WCHAR *a = argv[i];
+        if ((!_wcsicmp(a, L"--iso") || !_wcsicmp(a, L"-iso")) && i + 1 < argc) wcscpy_s(game, MAX_PATH, argv[++i]);
+        else if (!_wcsnicmp(a, L"--iso=", 6)) wcscpy_s(game, MAX_PATH, a + 6);
+        else if ((!_wcsicmp(a, L"--mappack-iso") || !_wcsicmp(a, L"-mappack-iso")) && i + 1 < argc) wcscpy_s(pack, MAX_PATH, argv[++i]);
+        else if (!_wcsnicmp(a, L"--mappack-iso=", 14)) wcscpy_s(pack, MAX_PATH, a + 14);
+    }
+    if (argv) LocalFree(argv);
+    if (!game[0] && (e = _wgetenv(L"H2_GAME_ISO")) != NULL) wcscpy_s(game, MAX_PATH, e);
+    if (!pack[0] && (e = _wgetenv(L"H2_MAPPACK_ISO")) != NULL) wcscpy_s(pack, MAX_PATH, e);
+    return game[0] || pack[0];
+}
+static int find_discs(const char *root, WCHAR out[][MAX_PATH])
+{
+    WCHAR dir[MAX_PATH], game[MAX_PATH], pack[MAX_PATH];
+    int n = 0;
+    if (named_discs(game, pack)) {
+        n = add_disc(out, n, game);
+        n = add_disc(out, n, pack);
+        if (game[0] && GetFileAttributesW(game) == INVALID_FILE_ATTRIBUTES) say_named("--iso", game);
+        if (pack[0] && GetFileAttributesW(pack) == INVALID_FILE_ATTRIBUTES) say_named("--mappack-iso", pack);
+    }
+    MultiByteToWideChar(CP_ACP, 0, root, -1, dir, MAX_PATH);
+    n = add_folder(out, n, dir);
+    if (GetCurrentDirectoryW(MAX_PATH, dir)) n = add_folder(out, n, dir);
     return n;
 }
 
@@ -385,14 +441,16 @@ int h2_first_setup(void)
     snprintf(xbe, sizeof xbe, "%s\\%s\\default.xbe", root, h2_game_name());
     have = GetFileAttributesA(xbe) != INVALID_FILE_ATTRIBUTES;
     server = h2_server_on();
-    if (have && !server)
-        return 1;
+    if (have && !server) {
+        WCHAR g[MAX_PATH], pk[MAX_PATH];
+        named_discs(g, pk);
+        if (!pk[0]) return 1;          /* set up already; --mappack-iso still adds the Map Pack below */
+    }
     s_cli = server && h2_server_cli();
     InitializeCriticalSection(&s_lock);
     memset(&j, 0, sizeof j);
     MultiByteToWideChar(CP_ACP, 0, root, -1, wroot, MAX_PATH);
-    if (server)
-        n = find_discs(root, discs);
+    n = find_discs(root, discs);       /* the game too: a disc image beside it is used without asking */
 
     if (!have) {
         swprintf_s(j.exe, MAX_PATH, L"%s\\halo2_import.exe", wroot);
@@ -408,7 +466,7 @@ int h2_first_setup(void)
                         L"Halo 2", MB_ICONERROR);
             return 0;
         }
-        /* the server: a Halo 2 disc image in its folder, before asking */
+        /* a Halo 2 disc image named or found (beside the program, or where it was started), before asking */
         for (i = 0; i < n && !have; i++) {
             DWORD code;
             say_w("[SETUP] no game files yet: trying %s\n", discs[i]);
@@ -429,7 +487,7 @@ int h2_first_setup(void)
                 say(e);
                 say("\n");
                 if (s_cli) return 0;
-                break;                  /* the tray server: the picker below says it again and asks */
+                break;                  /* the game, the tray server: the picker below says it again and asks */
             }
         }
         if (!have && s_cli) {
@@ -471,7 +529,7 @@ int h2_first_setup(void)
     /* the server: the Map Pack's maps from its disc image, once (data\mappack.txt is written when they are in) */
     snprintf(marker, sizeof marker, "%s\\%s\\mappack.txt", root, h2_data_name());
     if (server) server_mappack_from_game(root);
-    if (server && n && GetFileAttributesA(marker) == INVALID_FILE_ATTRIBUTES) {
+    if (n && GetFileAttributesA(marker) == INVALID_FILE_ATTRIBUTES) {   /* the game too (data\\mappack.txt) */
         swprintf_s(j.exe, MAX_PATH, L"%s\\halo2_mappack.exe", wroot);
         swprintf_s(j.dest, MAX_PATH, L"%s\\%S", wroot, h2_data_name());
         if (GetFileAttributesW(j.exe) != INVALID_FILE_ATTRIBUTES)

@@ -276,6 +276,10 @@ int SDL_main(int argc, char **argv)
         widescreen_boot(w, h);
     }
     give_window();
+    {
+        extern void app_touch_init(void);
+        app_touch_init();               /* the on-screen touch controls as player 1's pad (app_touch.c) */
+    }
 
     pthread_attr_init(&attr);
     pthread_attr_setstacksize(&attr, 64u << 20);    /* the game's thread: as a desktop main thread, and more */

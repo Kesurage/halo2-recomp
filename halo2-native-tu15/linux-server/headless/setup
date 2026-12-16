@@ -1,0 +1,62 @@
+#!/bin/sh
+# setup: installs this Halo 2 Server package (h2server-linux-<arch>) as a service that starts with the system.
+#   On a desktop (Raspberry Pi OS with desktop, any Linux desktop): Setup's window (service/setup.py --service),
+#   which finds the disc images, asks for the server's name and options, and installs with progress.
+#   With no desktop (a headless OS, SSH): no questions at all: service/install-service.sh with the disc images
+#   found beside this package or in the current folder (or named: ./setup --iso <image> [--mappack-iso <image>]).
+# Every option of service/install-service.sh works here too (--help).
+HERE=$(dirname "$(readlink -f "$0")")
+cd "$HERE" || exit 1
+case " $* " in *" --help "*|*" -h "*)
+    cat <<'HELP'
+Halo 2 Server (Linux package)
+
+Install as a system service (starts with the system):
+  ./setup [options]
+      a desktop: Setup's window; no desktop (SSH, Raspberry Pi OS Lite): installs with no questions
+      --iso <image>           the Halo 2 disc image (found by itself beside this package or in this folder)
+      --mappack-iso <image>   the Map Pack disc image (optional)
+      --name "<name>"         the server's name
+      --dir <folder>          install folder (default /srv/halo2)
+      --user <name>           the service's user (default halo2)
+      --lcd                   Raspberry Pi: turn on the Waveshare 1.3inch LCD HAT's screen (never on by itself)
+      --no-start              install without starting
+      --no-firewall           leave ufw / firewalld alone (else it opens UDP 30740-30747 and TCP 8080)
+      --no-setup              the service sets up the game files on its first start, not the installer
+      --init systemd|sysv     choose the init system
+      Running it again updates the program and keeps your settings and game files.
+  ./setup --uninstall
+      remove the service and the program; keep the install folder (game files, saves, settings)
+  ./setup --purge [--yes]
+      remove everything: service, program, install folder, settings, user, firewall openings
+      (asks you to type yes unless --yes)
+  (the same as: sudo ./service/install-service.sh [options])
+
+Run the server by hand (no service):
+  ./h2server              the server, with a tray icon on a desktop
+  ./h2server -cli         the server in this terminal only
+  ./h2server console      the running server's console
+
+The server program's own options:
+HELP
+    exec "$HERE/h2server" --help ;;
+esac
+
+# a window when this session has a desktop and Python can draw it (Raspberry Pi OS with desktop has python3-tk)
+if [ $# = 0 ] && [ -n "$DISPLAY$WAYLAND_DISPLAY" ] && command -v python3 >/dev/null 2>&1 &&
+   python3 -c 'import tkinter' 2>/dev/null; then
+    python3 "$HERE/service/setup.py" --service
+    rc=$?
+    [ "$rc" = 2 ] || exit "$rc"         # 2: no window could be opened: on to the headless install
+fi
+
+# headless: the installer itself, as root, no questions
+if [ "$(id -u)" = 0 ]; then exec "$HERE/service/install-service.sh" "$@"; fi
+if [ -t 0 ] || sudo -n true 2>/dev/null; then exec sudo "$HERE/service/install-service.sh" "$@"; fi
+# started from a desktop without a terminal and no window could open: a terminal shows the install
+for t in x-terminal-emulator lxterminal gnome-terminal konsole xfce4-terminal xterm; do
+    if command -v $t >/dev/null 2>&1; then
+        exec $t -e sh -c "sudo '$HERE/service/install-service.sh' $*; echo; echo 'Press Enter to close.'; read x"
+    fi
+done
+exec pkexec "$HERE/service/install-service.sh" "$@"

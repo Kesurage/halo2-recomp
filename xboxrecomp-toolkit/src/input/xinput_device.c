@@ -328,6 +328,33 @@ static int pad_idle(const XBOX_INPUT_STATE *s)
 
 static DWORD input_get_live(DWORD dwPort, XBOX_INPUT_STATE *pState);
 
+/* An app's on-screen pad (the Android app's touch controls, android/app_touch.c): player 1's pad while it is on.
+ * Called with a state to fill (what is held now) or NULL (only: is it on?); returns 1 while on. With no controller
+ * on port 0 it stands in for one; with one it is merged on top, as the keyboard is. NULL: none. */
+int (*xbox_input_touch_poll)(XBOX_INPUT_STATE *s);
+
+static int touch_on(void) { return xbox_input_touch_poll && xbox_input_touch_poll(NULL); }
+static void touch_merge(XBOX_INPUT_STATE *pState)
+{
+    XBOX_INPUT_STATE t;
+    int i;
+    memset(&t, 0, sizeof t);
+    if (!xbox_input_touch_poll || !xbox_input_touch_poll(&t))
+        return;
+    pState->Gamepad.wButtons |= t.Gamepad.wButtons;
+    for (i = 0; i < 8; i++)
+        if (t.Gamepad.bAnalogButtons[i] > pState->Gamepad.bAnalogButtons[i])
+            pState->Gamepad.bAnalogButtons[i] = t.Gamepad.bAnalogButtons[i];
+    if (t.Gamepad.sThumbLX || t.Gamepad.sThumbLY) {
+        pState->Gamepad.sThumbLX = t.Gamepad.sThumbLX;
+        pState->Gamepad.sThumbLY = t.Gamepad.sThumbLY;
+    }
+    if (t.Gamepad.sThumbRX || t.Gamepad.sThumbRY) {
+        pState->Gamepad.sThumbRX = t.Gamepad.sThumbRX;
+        pState->Gamepad.sThumbRY = t.Gamepad.sThumbRY;
+    }
+}
+
 DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
 {
     DWORD r = input_get_live(dwPort, pState);
@@ -358,6 +385,13 @@ static DWORD input_get_live(DWORD dwPort, XBOX_INPUT_STATE *pState)
     SDL_GameController *c = controller_for_port_locked(dwPort);
     if (!c) {
         SDL_UnlockJoysticks();
+        if (dwPort == 0 && touch_on()) {        /* the on-screen pad stands in */
+            memset(pState, 0, sizeof *pState);
+            pState->dwPacketNumber = ++g_packet[0];
+            touch_merge(pState);
+            keyboard_merge(pState);
+            return ERROR_SUCCESS;
+        }
         if (dwPort == 0 && xbox_InputKeyboardPoll(pState))
             return ERROR_SUCCESS;
         return ERROR_DEVICE_NOT_CONNECTED;
@@ -406,8 +440,10 @@ static DWORD input_get_live(DWORD dwPort, XBOX_INPUT_STATE *pState)
         (SHORT)(-1 - SDL_GameControllerGetAxis(c, SDL_CONTROLLER_AXIS_RIGHTY));
     SDL_UnlockJoysticks();
 
-    if (dwPort == 0)
+    if (dwPort == 0) {
         keyboard_merge(pState);
+        touch_merge(pState);
+    }
     return ERROR_SUCCESS;
 }
 
@@ -444,7 +480,7 @@ BOOL xbox_InputIsConnected(DWORD dwPort)
     SDL_LockJoysticks();
     connected = controller_for_port_locked(dwPort) != NULL;
     SDL_UnlockJoysticks();
-    return connected;
+    return connected || (dwPort == 0 && touch_on());
 }
 
 DWORD xbox_InputGetCapabilities(DWORD dwPort, DWORD dwFlags, XBOX_INPUT_CAPABILITIES *pCaps)
@@ -455,7 +491,7 @@ DWORD xbox_InputGetCapabilities(DWORD dwPort, DWORD dwFlags, XBOX_INPUT_CAPABILI
 
     update_controllers();
     SDL_LockJoysticks();
-    if (!controller_for_port_locked(dwPort)) {
+    if (!controller_for_port_locked(dwPort) && !(dwPort == 0 && touch_on())) {
         SDL_UnlockJoysticks();
         return ERROR_DEVICE_NOT_CONNECTED;
     }

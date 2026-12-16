@@ -378,6 +378,41 @@ begin
   Result.Height := ScaleY(16) * (1 + Length(Text) div 80);
 end;
 
+{ A disc image beside Setup (or in the folder it was started from) fills the disc fields, the same way every build
+  looks for the discs (2026-12-15): MapPack False = the Halo 2 disc, True = the Map Pack's. Told apart by name
+  (the Map Pack's has "map pack" or "mappack" in it); the import checks the disc either way. }
+function DiscIn(Dir: String; MapPack: Boolean): String;
+var
+  F: TFindRec;
+  N: String;
+  K: Integer;
+  Pat: String;
+begin
+  Result := '';
+  for K := 0 to 1 do begin
+    if K = 0 then Pat := '*.iso' else Pat := '*.xiso';
+    if FindFirst(AddBackslash(Dir) + Pat, F) then begin
+      try
+        repeat
+          N := Lowercase(F.Name);
+          if (F.Attributes and FILE_ATTRIBUTE_DIRECTORY) = 0 then
+            if ((Pos('map pack', N) > 0) or (Pos('mappack', N) > 0)) = MapPack then begin
+              Result := AddBackslash(Dir) + F.Name;
+              exit;
+            end;
+        until not FindNext(F);
+      finally
+        FindClose(F);
+      end;
+    end;
+  end;
+end;
+function DiscBeside(MapPack: Boolean): String;
+begin
+  Result := DiscIn(ExpandConstant('{src}'), MapPack);
+  if Result = '' then Result := DiscIn(GetCurrentDir, MapPack);
+end;
+
 procedure InitializeWizard;
 var
   L: TNewStaticText;
@@ -394,6 +429,7 @@ begin
   SrcEdit.Left := 0; SrcEdit.Top := L.Top + L.Height + ScaleY(4);
   SrcEdit.Width := SrcPage.SurfaceWidth;
   SrcEdit.Text := ExpandConstant('{param:SOURCE|}');   { setup /SOURCE=<image or folder> for silent installs }
+  if SrcEdit.Text = '' then SrcEdit.Text := DiscBeside(False);   { a disc image beside Setup }
   B1 := TNewButton.Create(SrcPage);
   B1.Parent := SrcPage.Surface;
   B1.Caption := 'Disc image...';
@@ -421,6 +457,7 @@ begin
   MapEdit.Left := 0; MapEdit.Top := L.Top + L.Height + ScaleY(4);
   MapEdit.Width := MapPage.SurfaceWidth;
   MapEdit.Text := ExpandConstant('{param:MAPPACK|}');   { setup /MAPPACK=<image or folder> }
+  if MapEdit.Text = '' then MapEdit.Text := DiscBeside(True);    { a Map Pack disc image beside Setup }
   B1 := TNewButton.Create(MapPage);
   B1.Parent := MapPage.Surface;
   B1.Caption := 'Disc image...';

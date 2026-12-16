@@ -191,6 +191,51 @@ BOOLEAN RtlGenRandom(PVOID out, ULONG n);
 #define VK_F10 0x79
 #define VK_F11 0x7A
 #define VK_F12 0x7B
+/* the key names of keybinds.c (the Linux game's key binding page): the rest of the Win32 codes the toolkit's
+ * SDL keyboard (keyboard_sdl.c) reports */
+#ifndef VK_DECIMAL
+#define VK_DECIMAL 0x6E
+#endif
+#ifndef VK_NUMPAD0
+#define VK_NUMPAD0 0x60
+#define VK_NUMPAD9 0x69
+#endif
+#ifndef VK_LSHIFT
+#define VK_LSHIFT 0xA0
+#define VK_RSHIFT 0xA1
+#define VK_LCONTROL 0xA2
+#define VK_RCONTROL 0xA3
+#define VK_LMENU 0xA4
+#define VK_RMENU 0xA5
+#endif
+#ifndef VK_OEM_1
+#define VK_OEM_1 0xBA
+#define VK_OEM_2 0xBF
+#define VK_OEM_3 0xC0
+#define VK_OEM_4 0xDB
+#define VK_OEM_5 0xDC
+#define VK_OEM_6 0xDD
+#define VK_OEM_7 0xDE
+#endif
+#ifndef VK_OEM_PLUS
+#define VK_OEM_PLUS 0xBB
+#define VK_OEM_COMMA 0xBC
+#define VK_OEM_MINUS 0xBD
+#define VK_OEM_PERIOD 0xBE
+#endif
+#ifndef _TRUNCATE
+#define _TRUNCATE ((size_t)-1)
+static inline int strncpy_s(char *d, size_t dn, const char *s, size_t n)
+{
+    size_t k = strlen(s);
+    if (!d || !dn) return 22;
+    if (n != _TRUNCATE && n < k) k = n;
+    if (k >= dn) k = dn - 1;
+    memcpy(d, s, k);
+    d[k] = 0;
+    return 0;
+}
+#endif
 #define SW_HIDE 0
 #define SW_SHOW 5
 #define SW_SHOWNORMAL 1

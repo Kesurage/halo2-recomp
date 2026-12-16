@@ -456,7 +456,156 @@ int h2_server_lcd_info(H2LcdInfo *o)
                                                  * only with bots 4 or host=bot (else a spectator) */
     }
     o->web_port = s_web_on ? s_web_port : 0;
+    o->entry = s_list_n ? s_list_at % s_list_n : 0;
+    o->entries = s_list_n;
+    o->matches = (int)s_matches;
+    o->locked = s_locked;
+    o->min_players = s_min_players;
+    o->start_in_ms = s_cur_screen == 14 && !s_start_done ? (int)s_enough_at : -1;
+    EnterCriticalSection(&s_list_cs);
+    if (s_after_at >= 0 && s_after_at < s_list_n) {
+        snprintf(o->next_type, sizeof o->next_type, "%s", s_list[s_after_at].type);
+        snprintf(o->next_map, sizeof o->next_map, "%s", s_list[s_after_at].map);
+    } else if (s_list_n > 1 && !s_shuffle) {
+        const SrvEntry *e = &s_list[(s_list_at + 1) % s_list_n];
+        snprintf(o->next_type, sizeof o->next_type, "%s", e->type);
+        snprintf(o->next_map, sizeof o->next_map, "%s", e->map);
+    }
+    LeaveCriticalSection(&s_list_cs);
     return 1;
+}
+/* the lobby, numbered as the console's kick / ban take them (slot + 1) */
+int h2_server_lcd_players(H2LcdPlayer *p, int max)
+{
+    WebLobbyPlayer pl[16];
+    int n = lobby_list(pl, 16), i, k = 0, selves = 0;
+    EnterCriticalSection(&s_mod_cs);
+    for (i = 0; i < n && k < max; i++, k++) {
+        memset(&p[k], 0, sizeof p[k]);
+        p[k].slot = pl[i].slot;
+        snprintf(p[k].name, sizeof p[k].name, "%s", pl[i].name[0] ? pl[i].name : "?");
+        p[k].self = pl[i].self;
+        p[k].bot = pl[i].self && (selves++ || s_bots >= 4 || !_stricmp(s_host_default, "bot"));   /* as h2_server_lcd_info */
+        p[k].banned = is_banned(&pl[i]);
+    }
+    LeaveCriticalSection(&s_mod_cs);
+    return k;
+}
+/* a running match's players and scores (as the web page's scoreboard) */
+int h2_server_lcd_scores(H2LcdPlayer *p, int max)
+{
+    uint32_t pool = MEM32(0x4F54F4), sbd = MEM32(0x52D898), data;
+    int i, k = 0;
+    if (s_cur_screen != 231 || !pool || !(data = MEM32(pool + 0x44))) return 0;
+    for (i = 0; i < 16 && k < max; i++) {
+        uint32_t e = data + i * 0x21C;
+        if (!MEM16(e)) continue;
+        memset(&p[k], 0, sizeof p[k]);
+        wide_to_ascii(e + 0x44, 16, p[k].name, sizeof p[k].name);
+        p[k].team = (int)(int8_t)MEM8(e + 0xC0);
+        if (sbd >= 0x80000000u) {
+            int s = (int)MEM32(sbd + 0x20C + i * 0x1C);
+            if (s >= -999 && s <= 9999) { p[k].score = s; p[k].has_score = 1; }
+        }
+        k++;
+    }
+    return k;
+}
+int h2_server_lcd_bans(char (*names)[24], int max)
+{
+    int i, k = 0;
+    EnterCriticalSection(&s_mod_cs);
+    for (i = 0; i < s_ban_n && k < max; i++) snprintf(names[k++], 24, "%s", s_bans[i].name[0] ? s_bans[i].name : "?");
+    LeaveCriticalSection(&s_mod_cs);
+    return k;
+}
+int h2_server_lcd_playlist(char (*lines)[160], int max, int *at, int *next)
+{
+    int i, k = 0;
+    EnterCriticalSection(&s_list_cs);
+    for (i = 0; i < s_list_n && k < max; i++) entry_line(&s_list[i], lines[k++], 160);
+    if (at) *at = s_list_n ? s_list_at % s_list_n : 0;
+    if (next) *next = s_after_at >= 0 && s_after_at < s_list_n ? (int)s_after_at : -1;
+    LeaveCriticalSection(&s_list_cs);
+    return k;
+}
+int h2_server_lcd_playlist_save(const char *text)
+{
+    int n = save_playlist(text);
+    if (n) srv_log("LCD: playlist saved (%d entries)\n", n);
+    return n;
+}
+/* the maps and game types the game knows (as the web page's lists) */
+int h2_server_lcd_tables(char (*maps)[32], int *nmaps, char (*types)[32], int *ntypes, int max)
+{
+    uint32_t ui = MEM32(0x4ECC1C), t, n, e, k;
+    *nmaps = *ntypes = 0;
+    if (ui && (t = MEM32(ui + 0x17C)) != 0) {
+        n = MEM32(t + 0x10); e = MEM32(t + 0x14);
+        for (k = 0; e && k < n && k < 200 && *nmaps < max; k++) {
+            if ((int)MEM32(e + k * 0xC64) < 0) continue;
+            wide_to_ascii(e + k * 0xC64 + 8, 32, maps[*nmaps], 32);
+            if (maps[*nmaps][0]) (*nmaps)++;
+        }
+    }
+    if ((t = MEM32(0x52D4A4)) != 0) {
+        n = MEM32(t);
+        for (k = 0; k < n && k < 200 && *ntypes < max; k++) {
+            if (MEM32(t + 4 + k * 0x1E4 + 4 + 0x44) == 0) continue;
+            wide_to_ascii(t + 4 + k * 0x1E4 + 8, 32, types[*ntypes], 32);
+            if (types[*ntypes][0]) (*ntypes)++;
+        }
+    }
+    return *nmaps + *ntypes;
+}
+int h2_server_lcd_settings(H2LcdSettings *s)
+{
+    int b;
+    memset(s, 0, sizeof *s);
+    s->min_players = s_min_players; s->start_delay = s_start_delay; s->countdown = s_countdown;
+    s->bots = s_bots; s->bot_limit = s_bot_limit; s->shuffle = s_shuffle; s->host_bot = !_stricmp(s_host_default, "bot");
+    s->score = s_score_default; s->time = s_minutes_default;
+    s->web_on = GetPrivateProfileIntA("web", "enabled", 1, s_ini);
+    s->web_port = GetPrivateProfileIntA("web", "port", 8080, s_ini);
+    srv_name_get("name", s->name, sizeof s->name);
+    for (b = 0; b < 3; b++) {
+        char key[8];
+        snprintf(key, sizeof key, "bot%d", b + 1);
+        srv_name_get(key, s->bot_name[b], sizeof s->bot_name[b]);
+    }
+    return 1;
+}
+int h2_server_ini_str(const char *sec, const char *key, const char *def, char *out, int n)
+{
+    GetPrivateProfileStringA(sec, key, def, out, n, s_ini);
+    return out[0] != 0;
+}
+int h2_server_ini_set(const char *sec, const char *key, const char *val)
+{
+    if (!WritePrivateProfileStringA(sec, key, val, s_ini)) return 0;
+    srv_log("LCD: [%s] %s = %s\n", sec, key, val);
+    load_config();
+    return 1;
+}
+/* the web page's address with a one-time sign-in code, as a QR code (the tray menu's QR window does the same), with
+ * this machine's address as other machines reach it (ip, from the LCD) in place of 127.0.0.1 */
+#include "h2_qr.inc"
+int h2_server_web_url(char *out, int n);
+int h2_server_lcd_qr(const char *ip, uint8_t *dark, int max, char *url, int url_n)
+{
+    QrCode q;
+    int x, y;
+    const char *p;
+    if (!h2_server_web_url(url, url_n)) return 0;
+    if ((p = strstr(url, "127.0.0.1")) != NULL && ip && ip[0]) {
+        char rest[160];
+        snprintf(rest, sizeof rest, "%s", p + 9);
+        snprintf(url + (p - url), url_n - (int)(p - url), "%s%s", ip, rest);
+    }
+    if (!qr_encode(url, &q) || q.size * q.size > max) return 0;
+    for (y = 0; y < q.size; y++)
+        for (x = 0; x < q.size; x++) dark[y * q.size + x] = q.m[y][x];
+    return q.size;
 }
 
 /* tray_linux.c: the web page's address, signed in with a one-time code; 0 when the page is off (no password) */

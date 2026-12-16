@@ -52,8 +52,22 @@ typedef struct { const char *name; int value, lo, hi, step; } Setting;
 /* show_fps: the frame rate in the top left corner (MainActivity's text over the game, from nativeFrameCount).
  * bot: the companion bot drives this device's player (h2_bot.c, bot_allowed reads g_app_bot); on writes
  * data/bot.txt with the order "auto" when there is none. env.txt's H2_BOT sets it at the start (a test). */
-enum { S_RES, S_FPS, S_SHOWFPS, S_HIRES, S_FOV, S_CROSS, S_BLUR, S_CUT, S_BOT, S_SHARE, S_COUNT, S_ASKED = S_COUNT,
-       S_ALL };
+/* touch_controls (the user, 2026-12-15): the on-screen controls (MainActivity's TouchPad, app_touch.c) on or off;
+ * on, they still step aside while a controller is used and come back at the next touch. touch_opacity 10-100 %,
+ * touch_size 60-160 %, touch_look: how far a look finger turns the view (100 = 0.25 degrees per dp). Android only:
+ * the desktop's menu (linux_menu.c) stops at S_TOUCH. */
+/* touch_gear, settings_hint (the user, 2026-12-15; the Linux game, linux_menu.c, kept but not rows here): a tap on a
+ * touchscreen shows a gear that opens the menu (its own row in the Linux menu when there is a touchscreen); the
+ * "how to open the settings" hint was shown once. */
+enum { S_RES, S_FPS, S_SHOWFPS, S_HIRES, S_FOV, S_CROSS, S_BLUR, S_CUT, S_BOT, S_SHARE,
+       S_TOUCH, S_TOUCH_ALPHA, S_TOUCH_SIZE, S_TOUCH_LOOK, S_COUNT, S_ASKED = S_COUNT, S_GEAR, S_HINT,
+       S_MOUSE, S_MSENS, S_MINV, S_DRAW, S_PROMPTS, S_SMOOTH, S_ANISO, S_ALL };
+/* The Linux game's rows of the PC's F1 menu (the user, 2026-12-15: "match the Windows version"; kept but not
+ * Android rows, linux_menu.c lists them by name): mouse_aim, mouse_sens (percent), mouse_invert (linux_mouse.c, as
+ * h2_mouse.c), draw_distance (percent, h2_draw_distance.c), button_prompts (h2_buttons.c: 0 match device, 1 Xbox,
+ * 2 PS4, 5 PS5, 3 Switch Pro, 6 Joy-Con, 4 keyboard), smooth_motion (h2_interp.c), anisotropy (1 off, 2-16x: the
+ * renderer's mip chains, set between frames). Mouse aim is on by default here: the Windows key map's fire button
+ * is the left mouse button, which counts only while mouse aim is on. */
 static Setting s_set[S_ALL] = {
 #ifdef __ANDROID__
     { "resolution", 0, 0, 1, 1 },
@@ -69,11 +83,32 @@ static Setting s_set[S_ALL] = {
     { "cutscene_fill", 1, 0, 1, 1 },
     { "bot", 0, 0, 1, 1 },
     { "share_shaders", 0, 0, 1, 1 },
+    { "touch_controls", 1, 0, 1, 1 },
+    { "touch_opacity", 50, 10, 100, 10 },
+    { "touch_size", 100, 60, 160, 10 },
+    { "touch_look", 100, 25, 300, 25 },
     { "share_asked", 0, 0, 1, 1 },
+    { "touch_gear", 1, 0, 1, 1 },
+    { "settings_hint", 0, 0, 1, 1 },
+    { "mouse_aim", 1, 0, 1, 1 },
+    { "mouse_sens", 100, 25, 500, 25 },
+    { "mouse_invert", 0, 0, 1, 1 },
+    { "draw_distance", 100, 100, 300, 50 },
+    { "button_prompts", 0, 0, 6, 1 },
+    { "smooth_motion", 1, 0, 1, 1 },
+    { "anisotropy", 1, 1, 16, 1 },
 };
 static volatile int s_res_pending;              /* scale x100, 0 = none: made by app_menu_frame */
 static volatile int s_hires_pending;            /* 1 off, 2 on: made by app_menu_frame */
+static volatile int s_aniso_pending;            /* the anisotropic filter to set, 1 off .. 16 (app_menu_flip) */
+#ifndef __ANDROID__
+extern int g_h2_draw_distance, g_h2_button_prompts;    /* h2_draw_distance.c, h2_buttons.c */
+void h2_interp_set_enabled(int on);             /* h2_interp.c */
+void halo2_gpu_set_aniso(int level);            /* gpu/vk port part2.c: render thread */
+void linux_mouse_apply(int on, int sens, int invert);  /* linux-game/linux_mouse.c */
+#endif
 static volatile int s_open, s_paused;
+static volatile int s_hold;                     /* the first-start shader build holds the game (app_menu_hold) */
 
 /* The Bot row is for testing (the user, 2026-12-14): in the menu only when env.txt has H2_BOT (any value) or
  * H2_TEST_MENU=1. Otherwise the bot stays off, also when an earlier test build saved bot=1. */
@@ -193,6 +228,23 @@ static void apply(int id, int boot)
         g_app_bot = v;
         if (!boot) fprintf(stderr, "[MENU] bot %s\n", v ? "on (drives this player)" : "off");
         break;
+#ifndef __ANDROID__
+    case S_MOUSE: case S_MSENS: case S_MINV:
+        linux_mouse_apply(s_set[S_MOUSE].value, s_set[S_MSENS].value, s_set[S_MINV].value);
+        break;
+    case S_DRAW: g_h2_draw_distance = v; break;
+    case S_PROMPTS: g_h2_button_prompts = v; break;
+    case S_SMOOTH: h2_interp_set_enabled(v); break;
+    case S_ANISO:
+        if (boot) {     /* the renderer reads it at its start (part6.c: RECOMP_GPU_ANISO, 0 off) */
+            char a[8];
+            snprintf(a, sizeof a, "%d", v >= 2 ? v : 0);
+            setenv("RECOMP_GPU_ANISO", a, 1);
+        } else {
+            s_aniso_pending = v;
+        }
+        break;
+#endif
     }
 }
 
@@ -212,6 +264,9 @@ void app_menu_boot(void)
                 if (!strcmp(line, s_set[i].name)) {
                     int v = atoi(eq + 1);
                     if (i == S_RES && v >= 100) v = v > 100;    /* an older build's scale x100 */
+#ifndef __ANDROID__
+                    if (i == S_RES && v >= 2 && !(v & 1)) v++;  /* an older build's half step (1.5x..4.5x): the next whole */
+#endif
                     s_set[i].value = clampi(v, s_set[i].lo, s_set[i].hi);
                 }
         }
@@ -233,7 +288,11 @@ void app_menu_boot(void)
         s_set[S_CROSS].value = getenv("RECOMP_HALO2_CENTER_CROSSHAIR")[0] != '0';
     if (getenv("RECOMP_HALO2_CUTSCENE_FILL"))
         s_set[S_CUT].value = getenv("RECOMP_HALO2_CUTSCENE_FILL")[0] != '0';
-    for (i = 0; i < S_COUNT; i++)
+    {   /* anisotropy: one of 1 (off), 2, 4, 8, 16 */
+        int a = s_set[S_ANISO].value;
+        s_set[S_ANISO].value = a >= 16 ? 16 : a >= 8 ? 8 : a >= 4 ? 4 : a >= 2 ? 2 : 1;
+    }
+    for (i = 0; i < S_ALL; i++)
         apply(i, 1);
     {   /* System Link over a VPN (nvnet_link.c): machines heard over one are remembered in data/vpn_peers.txt and
          * searched from the start; the "Server address" setting (data/server_address.txt) is searched too */
@@ -261,7 +320,16 @@ void app_menu_boot(void)
  * off, on and off). */
 void app_menu_flip(void)
 {
-    int hr = s_hires_pending;
+    int hr = s_hires_pending, an = s_aniso_pending;
+#ifndef __ANDROID__
+    if (an) {
+        s_aniso_pending = 0;
+        halo2_gpu_set_aniso(an >= 2 ? an : 0);
+        fprintf(stderr, "[MENU] anisotropic filter %s\n", an >= 2 ? "on" : "off");
+    }
+#else
+    (void)an;
+#endif
     if (hr) {
         s_hires_pending = 0;
         halo2_gpu_set_hires(hr == 2);
@@ -300,19 +368,23 @@ static int game_may_pause(void)
            !(*(const volatile int8_t *)(m + opt + 0x0C) >= 2 && *(const volatile int8_t *)(m + opt + 0x0C) <= 5);
 }
 
-int halo2_overlay_active(void) { return s_open; }
+int halo2_overlay_active(void) { return s_open || s_hold; }
 
 #ifndef __ANDROID__
 /* The Linux desktop game: the menu is drawn over the game by linux-game/linux_menu.c (app_menu_request there); these
  * give it the settings. While it is open (and until the press that closed it is let go) halo2_overlay_active()
  * answers 1, so the pads read neutral (overrides/xinput_device.c), and a single-player campaign is paused with its
  * sound muted, as the PC menu does. */
+#ifdef __ANDROID__
 int app_menu_setting_count(void) { return S_COUNT; }
+#else
+int app_menu_setting_count(void) { return S_TOUCH; }   /* no touch controls on the desktop */
+#endif
 
 /* row i's name (settings.txt's) and value range; NULL past the end */
 const char *app_menu_setting(int i, int *value, int *lo, int *hi, int *step)
 {
-    if (i < 0 || i >= S_COUNT) return NULL;
+    if (i < 0 || i >= S_ALL) return NULL;       /* past the rows: the kept settings (the Linux menu's own rows) */
     if (value) *value = s_set[i].value;
     if (lo) *lo = s_set[i].lo;
     if (hi) *hi = s_set[i].hi;
@@ -322,7 +394,7 @@ const char *app_menu_setting(int i, int *value, int *lo, int *hi, int *step)
 
 void app_menu_setting_set(int i, int value)
 {
-    if (i < 0 || i >= S_COUNT) return;
+    if (i < 0 || i >= S_ALL) return;
     s_set[i].value = clampi(value, s_set[i].lo, s_set[i].hi);
     apply(i, 0);
     settings_save();
@@ -344,14 +416,45 @@ void app_menu_set_value(const char *name, int value)
     for (i = 0; i < S_ALL; i++)
         if (!strcmp(name, s_set[i].name)) {
             s_set[i].value = clampi(value, s_set[i].lo, s_set[i].hi);
-            if (i < S_COUNT) apply(i, 0);
+            apply(i, 0);
             settings_save();
             fprintf(stderr, "[MENU] %s = %d\n", name, s_set[i].value);
         }
 }
 
+/* a setting's index by its settings.txt name (for app_menu_setting), -1 for none */
+int app_menu_setting_index(const char *name)
+{
+    int i;
+    for (i = 0; i < S_ALL; i++)
+        if (!strcmp(name, s_set[i].name)) return i;
+    return -1;
+}
+
 /* the scale "match display" means here (x100) */
 int app_menu_match_display_x100(void) { return match_display_x100(); }
+
+/* The first-start shader build (linux_menu.c, as the PC's overlay.c pause_on_if(1)): the game waits wherever it is,
+ * the intro videos too. Its clock stops, its sound is muted and the pads read neutral until the build is done or the
+ * player goes on. The clock's pause is one switch (kernel_hal.c), shared with the menu's: whichever ends last ends it. */
+void app_menu_hold(int on)
+{
+    if (on && !s_hold) {
+        s_hold = 1;
+        if (!s_paused) {
+            xbox_time_pause_begin();
+            g_audio_muted = 1;
+        }
+        fprintf(stderr, "[MENU] the game waits for the shader build\n");
+    } else if (!on && s_hold) {
+        s_hold = 0;
+        if (!s_paused) {
+            g_audio_muted = 0;
+            xbox_time_pause_end();
+        }
+        fprintf(stderr, "[MENU] the game goes on\n");
+    }
+}
 
 void app_menu_shown(int on)
 {
@@ -359,7 +462,7 @@ void app_menu_shown(int on)
         s_open = 1;
         if (game_may_pause()) {
             s_paused = 1;
-            xbox_time_pause_begin();
+            if (!s_hold) xbox_time_pause_begin();
             g_audio_muted = 1;
         }
         {
@@ -371,8 +474,10 @@ void app_menu_shown(int on)
     } else if (!on && s_open) {
         if (s_paused) {
             s_paused = 0;
-            g_audio_muted = 0;
-            xbox_time_pause_end();
+            if (!s_hold) {
+                g_audio_muted = 0;
+                xbox_time_pause_end();
+            }
         }
         s_open = 0;
         fprintf(stderr, "[MENU] closed\n");
@@ -410,13 +515,62 @@ JNIEXPORT void JNICALL Java_org_halo2recomp_game_MainActivity_nativeMenuShown(JN
     } else {
         if (s_paused) {
             s_paused = 0;
-            g_audio_muted = 0;
-            xbox_time_pause_end();
+            if (!s_hold) {              /* the shader build's hold keeps the clock stopped */
+                g_audio_muted = 0;
+                xbox_time_pause_end();
+            }
         }
-        xbox_input_hold = 2;            /* neutral until the pad is let go */
+        xbox_input_hold = s_hold ? 1 : 2;   /* neutral until the pad is let go */
         s_open = 0;
         fprintf(stderr, "[MENU] closed\n");
     }
+}
+
+/* The first-start shader build (as the PC's overlay.c and linux_menu.c): the game waits wherever it is, the intro
+ * videos too, behind MainActivity's PREPARING SHADERS panel, until the build is done or the player goes on (user,
+ * 2026-12-15: the Android build compiled them unseen while the game ran). Clock stopped, sound muted, pads neutral. */
+extern int halo2_shader_build_status(int *done, int *total);    /* vk_backend.c */
+extern void halo2_shader_build_background(void);
+static void build_hold(int on)
+{
+    if (on && !s_hold) {
+        s_hold = 1;
+        xbox_input_hold = 1;
+        if (!s_paused) {
+            xbox_time_pause_begin();
+            g_audio_muted = 1;
+        }
+        fprintf(stderr, "[MENU] the game waits for the shader build\n");
+    } else if (!on && s_hold) {
+        s_hold = 0;
+        if (!s_open) xbox_input_hold = 2;
+        if (!s_paused) {
+            g_audio_muted = 0;
+            xbox_time_pause_end();
+        }
+        fprintf(stderr, "[MENU] the game goes on\n");
+    }
+}
+
+/* MainActivity's panel, a few times a second: -1 when no build holds the game, else (built << 16) | total */
+JNIEXPORT jint JNICALL Java_org_halo2recomp_game_MainActivity_nativeShaderBuild(JNIEnv *env, jclass c)
+{
+    int done = 0, total = 0, running;
+    (void)env; (void)c;
+    running = halo2_shader_build_status(&done, &total);
+    build_hold(running);
+    if (!running) return -1;
+    if (total > 0xFFFF) { done = (int)((long long)done * 0xFFFF / total); total = 0xFFFF; }
+    return (jint)(((unsigned)done << 16) | (unsigned)total);
+}
+
+/* the panel's PLAY NOW (or B / Back / Start): the rest builds in the background */
+JNIEXPORT void JNICALL Java_org_halo2recomp_game_MainActivity_nativeShaderSkip(JNIEnv *env, jclass c)
+{
+    (void)env; (void)c;
+    halo2_shader_build_background();
+    fprintf(stderr, "[MENU] shader build sent to the background\n");
+    build_hold(0);
 }
 
 /* "name=value,lo,hi,step;..." in menu order */

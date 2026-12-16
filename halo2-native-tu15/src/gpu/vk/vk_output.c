@@ -15,6 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #ifdef __ANDROID__
 #define VK_USE_PLATFORM_ANDROID_KHR 1
 #include <android/native_window.h>
@@ -347,6 +348,7 @@ static int present_window(VkrImage *img, uint32_t w, uint32_t h)
     black.float32[3] = 1.0f;
     vkCmdClearColorImage(c, s_sc_img[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &all);
     sc_barrier(c, s_sc_img[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    if (!img) goto overlays;        /* vkr_output_idle: black with the app's pictures on it */
     /* fit, keeping the frame's shape */
     sx = (float)s_sc_extent.width / (float)w;
     sy = (float)s_sc_extent.height / (float)h;
@@ -380,6 +382,7 @@ static int present_window(VkrImage *img, uint32_t w, uint32_t h)
                    VK_FILTER_LINEAR);
     img->busy = vkr_serial();
     sc_barrier(c, s_sc_img[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+overlays:
     overlay_draw(c, s_sc_img[idx]);
     c = vkr_cmd();
     sc_barrier(c, s_sc_img[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
@@ -540,6 +543,34 @@ int vkr_output_size(uint32_t *width, uint32_t *height)
 
 int vkr_output_ready(void) { return 1; }
 
+static uint64_t s_last_frame_ms;
+
+static uint64_t now_ms(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000u + (uint64_t)t.tv_nsec / 1000000u;
+}
+
+#if defined(__linux__) && !defined(__ANDROID__)
+/* The Linux game (the toolkit's GPU-command thread, after each pass): while the game is held (the first-start shader
+ * build, android/app_menu.c app_menu_hold) or its menu is open, and the game has sent no frame for 100 ms, the window
+ * gets black with the app's pictures (the "PREPARING SHADERS" panel) about 20 times a second: a held game presents
+ * nothing, and the panel would freeze (2026-12-15). */
+int halo2_overlay_active(void);
+void xbox_render_idle_tick(void)
+{
+    static uint64_t last;
+    uint64_t now;
+    if (!halo2_overlay_active() || !window_ready()) return;
+    now = now_ms();
+    if (now - s_last_frame_ms < 100 || now - last < 50) return;
+    last = now;
+    present_window(NULL, 0, 0);
+    if (vkr_recorded()) vkr_submit();
+}
+#endif
+
 int vkr_output_frame(VkrImage *img, uint32_t w, uint32_t h, uint64_t frame_id)
 {
     (void)frame_id;
@@ -547,6 +578,7 @@ int vkr_output_frame(VkrImage *img, uint32_t w, uint32_t h, uint64_t frame_id)
     if (w > img->w) w = img->w;
     if (h > img->h) h = img->h;
     s_frames++;
+    s_last_frame_ms = now_ms();
     if (window_ready()) {
         if (present_window(img, w, h)) return 1;
     }

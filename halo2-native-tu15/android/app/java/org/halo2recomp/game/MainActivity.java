@@ -26,6 +26,7 @@ public class MainActivity extends SDLActivity {
     private static MainActivity sSelf;
     private SettingsMenu mMenu;
     private TextView mFps;
+    private TouchPad mTouch;
     private int mFpsFrames;
     private long mFpsAt;
 
@@ -35,6 +36,8 @@ public class MainActivity extends SDLActivity {
     static native void nativeSettingSet(String name, int value);
     static native int nativeSettingValue(String name);
     static native int nativeFrameCount();
+    static native int nativeShaderBuild();
+    static native void nativeShaderSkip();
     static native void nativeQuitGame();
     static native String nativeServerAddress();
     static native void nativeServerAddressSet(String addr);
@@ -70,8 +73,143 @@ public class MainActivity extends SDLActivity {
         super.onCreate(state);
         sSelf = this;
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);   /* no screen-off mid-match */
-        ShaderShare.start();
+        mTouch = new TouchPad(this);    /* the on-screen controls, under the FPS text */
+        addContentView(mTouch, new android.widget.FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
         fpsStart();
+        buildStart();
+    }
+
+    /* PREPARING SHADERS (the PC's and Linux's first-start panel): while the starter list's shaders are built the
+     * game waits behind this (app_menu.c nativeShaderBuild holds it); PLAY NOW, or B / Back / Start on a pad, lets
+     * it go on and the rest builds in the background. Checked a few times a second for the first minutes. */
+    private android.widget.FrameLayout mBuild;
+    private android.widget.ProgressBar mBuildBar;
+    private TextView mBuildCount;
+    private long mBuildUntil;
+
+    private void buildSkip() {
+        try { nativeShaderSkip(); } catch (Throwable t) { }
+        if (mBuild != null) mBuild.setVisibility(android.view.View.GONE);
+    }
+
+    private void buildStart() {
+        final float dp = getResources().getDisplayMetrics().density;
+        mBuild = new android.widget.FrameLayout(this);
+        mBuild.setBackgroundColor(0xFF000000);
+        mBuild.setClickable(true);                  /* the touch controls under it get nothing */
+        mBuild.setVisibility(android.view.View.GONE);
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setGravity(Gravity.CENTER_HORIZONTAL);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(0xFF0A1836);
+        bg.setStroke((int) (2 * dp), 0xFF4A8FE0);
+        bg.setCornerRadius(6 * dp);
+        box.setBackground(bg);
+        int pad = (int) (22 * dp);
+        box.setPadding(pad, pad, pad, pad);
+        TextView title = new TextView(this);
+        title.setText("PREPARING SHADERS");
+        title.setTextColor(0xFFF0F4FA);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        title.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 24);
+        box.addView(title);
+        TextView sub = new TextView(this);
+        sub.setText("Building shaders so the game plays smoothly.");
+        sub.setTextColor(0xFFC8D4E6);
+        sub.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15);
+        sub.setPadding(0, (int) (6 * dp), 0, (int) (14 * dp));
+        box.addView(sub);
+        mBuildBar = new android.widget.ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        mBuildBar.setMax(1000);
+        mBuildBar.setProgressTintList(android.content.res.ColorStateList.valueOf(0xFF7CC8FF));
+        mBuildBar.setProgressBackgroundTintList(android.content.res.ColorStateList.valueOf(0xFF1C3566));
+        box.addView(mBuildBar, new LinearLayout.LayoutParams((int) (360 * dp), (int) (14 * dp)));
+        mBuildCount = new TextView(this);
+        mBuildCount.setTextColor(0xFFF0F4FA);
+        mBuildCount.setTypeface(Typeface.DEFAULT_BOLD);
+        mBuildCount.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15);
+        mBuildCount.setPadding(0, (int) (8 * dp), 0, (int) (16 * dp));
+        box.addView(mBuildCount);
+        TextView play = new TextView(this);
+        play.setText("PLAY NOW");
+        play.setTextColor(0xFF0A1836);
+        play.setTypeface(Typeface.DEFAULT_BOLD);
+        play.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 16);
+        GradientDrawable pb = new GradientDrawable();
+        pb.setColor(0xFF7CC8FF);
+        pb.setCornerRadius(4 * dp);
+        play.setBackground(pb);
+        play.setPadding((int) (26 * dp), (int) (10 * dp), (int) (26 * dp), (int) (10 * dp));
+        play.setOnClickListener(new android.view.View.OnClickListener() {
+            @Override public void onClick(android.view.View v) { buildSkip(); }
+        });
+        box.addView(play);
+        TextView hint = new TextView(this);
+        hint.setText("First start only. PLAY NOW (or B on a controller): the rest builds while you play.");
+        hint.setTextColor(0xFF8FA4C4);
+        hint.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12);
+        hint.setGravity(Gravity.CENTER);
+        hint.setPadding(0, (int) (14 * dp), 0, 0);
+        box.addView(hint);
+        mBuild.addView(box, new android.widget.FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER));
+        addContentView(mBuild, new android.widget.FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        mBuildUntil = android.os.SystemClock.uptimeMillis() + 180000;   /* the build starts within seconds of launch */
+        mBuild.postDelayed(new Runnable() {
+            @Override public void run() {
+                int st;
+                try { st = nativeShaderBuild(); } catch (Throwable t) { st = -1; }
+                if (st >= 0) {
+                    int done = st >>> 16, total = st & 0xFFFF;
+                    mBuildBar.setProgress(total > 0 ? (int) (done * 1000L / total) : 0);
+                    mBuildCount.setText(done + " of " + total);
+                    if (mBuild.getVisibility() != android.view.View.VISIBLE) {
+                        mBuild.setVisibility(android.view.View.VISIBLE);
+                        mBuild.bringToFront();
+                    }
+                    mBuildUntil = android.os.SystemClock.uptimeMillis() + 5000;   /* until it ends, and a little more */
+                } else if (mBuild.getVisibility() != android.view.View.GONE)
+                    mBuild.setVisibility(android.view.View.GONE);
+                if (android.os.SystemClock.uptimeMillis() < mBuildUntil) mBuild.postDelayed(this, 250);
+            }
+        }, 250);
+    }
+
+    /* A controller in use puts the touch controls away (TouchPad.padUsed) until the screen is touched again. */
+    private static boolean padSource(int src) {
+        return (src & InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD ||
+               (src & InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK;
+    }
+
+    @Override
+    public boolean dispatchKeyEvent(KeyEvent ev) {
+        if (mBuild != null && mBuild.getVisibility() == android.view.View.VISIBLE) {
+            int k = ev.getKeyCode();
+            if (k == KeyEvent.KEYCODE_BACK || k == KeyEvent.KEYCODE_BUTTON_B || k == KeyEvent.KEYCODE_BUTTON_START ||
+                k == KeyEvent.KEYCODE_ESCAPE) {
+                if (ev.getAction() == KeyEvent.ACTION_UP) buildSkip();
+                return true;
+            }
+        }
+        if (mTouch != null && padSource(ev.getSource()) && ev.getAction() == KeyEvent.ACTION_DOWN &&
+            ev.getKeyCode() != KeyEvent.KEYCODE_BACK)
+            mTouch.padUsed();
+        return super.dispatchKeyEvent(ev);
+    }
+
+    @Override
+    public boolean dispatchGenericMotionEvent(MotionEvent ev) {
+        if (mTouch != null && padSource(ev.getSource())) {
+            /* a stick pushed (not a resting stick's small noise) */
+            int[] axes = { MotionEvent.AXIS_X, MotionEvent.AXIS_Y, MotionEvent.AXIS_Z, MotionEvent.AXIS_RZ,
+                           MotionEvent.AXIS_HAT_X, MotionEvent.AXIS_HAT_Y, MotionEvent.AXIS_LTRIGGER, MotionEvent.AXIS_RTRIGGER };
+            for (int axis : axes)
+                if (Math.abs(ev.getAxisValue(axis)) > 0.5f) { mTouch.padUsed(); break; }
+        }
+        return super.dispatchGenericMotionEvent(ev);
     }
 
     /* The menu's Display FPS: frames shown per second (the renderer's presents, nativeFrameCount), in the top left
@@ -121,23 +259,15 @@ public class MainActivity extends SDLActivity {
 
     /* from the game's SDL thread (app_menu.c app_menu_request) */
     public static void openMenu() {
-        show(false);
+        show();
     }
 
-    /* ShaderShare's question, once: false while another menu is open (it asks again later) */
-    static boolean askShareShaders() {
-        MainActivity a = sSelf;
-        if (a == null || (a.mMenu != null && a.mMenu.isShowing())) return false;
-        show(true);
-        return true;
-    }
-
-    private static void show(final boolean ask) {
+    private static void show() {
         final MainActivity a = sSelf;
         if (a == null) return;
         a.runOnUiThread(() -> {
             if (a.mMenu != null && a.mMenu.isShowing()) return;
-            a.mMenu = new SettingsMenu(a, ask);
+            a.mMenu = new SettingsMenu(a);
             Window w = a.mMenu.getWindow();
             /* added without focus so the system bars stay hidden, given the game's full-screen look, then focus */
             if (w != null) w.addFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE);
@@ -157,6 +287,7 @@ public class MainActivity extends SDLActivity {
         String key, label, help;
         int value, lo, hi, step;
         TextView view;
+        android.widget.SeekBar bar;     /* number settings with several steps: a slider under the row (touch) */
         boolean action;
     }
 
@@ -166,18 +297,20 @@ public class MainActivity extends SDLActivity {
         private final MainActivity mAct;
         private final java.util.ArrayList<Row> mRows = new java.util.ArrayList<>();
         private int mSel;
+        /* scroll the chosen row into view at the next refresh: only when the selection was moved with a controller or
+         * keys (or the menu opened with one connected); otherwise the 500 ms refresh pulled a touch user's scrolling
+         * back to the chosen row (Resume, at the bottom) every half second (the user, 2026-12-15) */
+        private boolean mScrollTo;
         private boolean mQuitAsk;
         private TextView mHelp;
         private ScrollView mScroll;
         private long mStickAt;
         private Runnable mTick;
         private boolean mPackAsk;
-        private final boolean mShareAsk;        /* the one-time "share new shaders?" question, not the settings */
 
-        SettingsMenu(MainActivity a, boolean shareAsk) {
+        SettingsMenu(MainActivity a) {
             super(a);
             mAct = a;
-            mShareAsk = shareAsk;
             requestWindowFeature(Window.FEATURE_NO_TITLE);
             setCanceledOnTouchOutside(true);
         }
@@ -195,9 +328,12 @@ public class MainActivity extends SDLActivity {
             case "center_crosshair": return "Centred crosshair";
             case "motion_blur": return "Motion blur";
             case "cutscene_fill": return "Full-screen cutscenes";
-            case "share_shaders": return "Share new shaders";
             case "show_fps": return "Display FPS";
             case "bot": return "Bot";
+            case "touch_controls": return "Touch controls";
+            case "touch_opacity": return "Touch opacity";
+            case "touch_size": return "Touch size";
+            case "touch_look": return "Touch aim sensitivity";
             default: return key;
             }
         }
@@ -215,17 +351,18 @@ public class MainActivity extends SDLActivity {
                     + "Off: the game's own, a little below the middle.";
             case "motion_blur": return "Blurs the world as the camera turns. The HUD and your weapon stay sharp.";
             case "cutscene_fill": return "On: cutscenes fill the screen (their black bars fall outside it). Off: the game's own bars.";
-            case "share_shaders": return SHARE_HELP;
             case "show_fps": return "Shows the frame rate (frames per second) in the top left corner while you play.";
+            case "touch_controls": return "On-screen controls for playing without a controller. They step aside by "
+                    + "themselves while a controller is used, and come back when you touch the screen.";
+            case "touch_opacity": return "How see-through the on-screen controls are: lower shows more of the game.";
+            case "touch_size": return "How big the on-screen controls are.";
+            case "touch_look": return "How far the view turns as you drag on the right side of the screen. "
+                    + "Double tap there to fire once; double tap and hold to keep firing.";
             case "bot": return "Yes: the bot plays as you (moves, aims and fights by itself; your controls are ignored). "
                     + "No: you play. Changes right away.";
             default: return "";
             }
         }
-
-        private static final String SHARE_HELP = "On: shaders this device builds that the game does not ship with are sent "
-                + "to the project in the background, so a later version builds them at the start instead of mid-game. "
-                + "Only the shader's settings are sent: nothing about you or this device.";
 
         private static String valueText(Row r) {
             switch (r.key) {
@@ -233,6 +370,7 @@ public class MainActivity extends SDLActivity {
             case "frame_rate": return r.value != 0 ? "60 fps" : "30 fps";
             case "bot": return r.value != 0 ? "Yes" : "No";
             case "fov": return r.value + "°" + (r.value == 70 ? " (game's own)" : "");
+            case "touch_opacity": case "touch_size": case "touch_look": return r.value + "%";
             default: return r.value != 0 ? "On" : "Off";
             }
         }
@@ -245,18 +383,12 @@ public class MainActivity extends SDLActivity {
             w.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
             w.setDimAmount(0.45f);
 
-            if (mShareAsk) {
-                Row yes = new Row();
-                yes.key = "share_yes"; yes.label = "Yes, share them"; yes.action = true; yes.help = SHARE_HELP;
-                Row no = new Row();
-                no.key = "share_no"; no.label = "No";  no.action = true;
-                no.help = "Nothing is sent. You can change this later in the settings (Share new shaders).";
-                mRows.add(yes);
-                mRows.add(no);
-            }
-            for (String part : mShareAsk ? new String[0] : nativeSettingsGet().split(";")) {
+            for (String part : nativeSettingsGet().split(";")) {
                 int eq = part.indexOf('=');
                 if (eq <= 0) continue;
+                /* the desktop's shader sharing (linux-game/shader_share.c): Android ships the converted desktop list
+                 * (android/shader_keys_android.bin) and sends nothing */
+                if (part.startsWith("share_shaders=")) continue;
                 String[] v = part.substring(eq + 1).split(",");
                 if (v.length < 4) continue;
                 Row r = new Row();
@@ -269,7 +401,7 @@ public class MainActivity extends SDLActivity {
                 r.step = Integer.parseInt(v[3]);
                 mRows.add(r);
             }
-            if (!mShareAsk) {
+            {
                 Row srv = new Row();
                 srv.key = "server_address"; srv.label = "Server address"; srv.action = true;
                 srv.help = "Games on this Wi-Fi are found by themselves, and over Tailscale once a PC or server in your "
@@ -300,7 +432,7 @@ public class MainActivity extends SDLActivity {
             panel.setBackground(bg);
 
             TextView title = new TextView(getContext());
-            title.setText(mShareAsk ? "SHARE NEW SHADERS?" : "SETTINGS");
+            title.setText("SETTINGS");
             title.setTextColor(C_TITLE);
             title.setTypeface(Typeface.DEFAULT_BOLD);
             title.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 22);
@@ -348,6 +480,30 @@ public class MainActivity extends SDLActivity {
                 });
                 r.view = t;
                 rowsBox.addView(t);
+                if (!r.action && r.step > 0 && (r.hi - r.lo) / r.step >= 4) {
+                    /* a slider for the number settings (the user, 2026-12-15: stepping by taps was hard to set) */
+                    android.widget.SeekBar bar = new android.widget.SeekBar(getContext());
+                    bar.setMax((r.hi - r.lo) / r.step);
+                    bar.setProgress((r.value - r.lo) / r.step);
+                    bar.setFocusable(false);
+                    bar.setPadding((int) dp(24), (int) dp(2), (int) dp(24), (int) dp(8));
+                    bar.setProgressTintList(android.content.res.ColorStateList.valueOf(C_EDGE));
+                    bar.setThumbTintList(android.content.res.ColorStateList.valueOf(C_TITLE));
+                    bar.setOnSeekBarChangeListener(new android.widget.SeekBar.OnSeekBarChangeListener() {
+                        @Override public void onProgressChanged(android.widget.SeekBar sb, int p, boolean user) {
+                            if (!user) return;
+                            int v = r.lo + p * r.step;
+                            if (mSel != idx) { mQuitAsk = false; mPackAsk = false; }
+                            mSel = idx;
+                            if (v != r.value) { r.value = v; nativeSettingSet(r.key, v); }
+                            refresh();
+                        }
+                        @Override public void onStartTrackingTouch(android.widget.SeekBar sb) { }
+                        @Override public void onStopTrackingTouch(android.widget.SeekBar sb) { }
+                    });
+                    r.bar = bar;
+                    rowsBox.addView(bar);
+                }
             }
             mHelp = new TextView(getContext());
             mHelp.setTextColor(C_HELP);
@@ -367,7 +523,8 @@ public class MainActivity extends SDLActivity {
             setContentView(panel);
             int width = (int) Math.min(dp(560), mAct.getResources().getDisplayMetrics().widthPixels * 0.9f);
             w.setLayout(width, ViewGroup.LayoutParams.WRAP_CONTENT);
-            mSel = mShareAsk ? 0 : mRows.size() - 2;   /* Yes, or Resume */
+            mSel = mRows.size() - 2;            /* Resume */
+            mScrollTo = padConnected();         /* touch only: open at the top */
             mTick = new Runnable() {    /* the pack's progress, while the menu is open */
                 @Override public void run() {
                     if (!isShowing()) return;
@@ -406,12 +563,15 @@ public class MainActivity extends SDLActivity {
                 else if (r.action) text = r.key.equals("quit") && mQuitAsk ? "Quit game?  Choose again to quit" : r.label;
                 else text = r.label + "    " + (sel ? "◀ " : "") + valueText(r) + (sel ? " ▶" : "");
                 r.view.setText(text);
+                if (r.bar != null && r.step > 0) r.bar.setProgress((r.value - r.lo) / r.step);
                 r.view.setTextColor(sel ? C_SEL_TEXT : C_TEXT);
                 r.view.setBackgroundColor(sel ? C_SEL_BG : Color.TRANSPARENT);
             }
             mHelp.setText(mRows.get(mSel).help);
             final TextView sv = mRows.get(mSel).view;
-            if (mScroll != null && sv != null)
+            boolean scroll = mScrollTo;
+            mScrollTo = false;
+            if (scroll && mScroll != null && sv != null)
                 mScroll.post(() -> {    /* keep the chosen row in view */
                     int top = sv.getTop(), bottom = sv.getBottom(), y = mScroll.getScrollY(), h = mScroll.getHeight();
                     if (top < y) mScroll.smoothScrollTo(0, top);
@@ -434,12 +594,6 @@ public class MainActivity extends SDLActivity {
             Row r = mRows.get(mSel);
             if (!r.action) { change(1); return; }
             if (r.key.equals("resume")) { dismiss(); return; }
-            if (r.key.equals("share_yes") || r.key.equals("share_no")) {
-                nativeSettingSet("share_shaders", r.key.equals("share_yes") ? 1 : 0);
-                nativeSettingSet("share_asked", 1);
-                dismiss();
-                return;
-            }
             if (r.key.equals("server_address")) { askServerAddress(); return; }
             if (r.key.equals("texture_pack")) {
                 if (TexturePackJob.state == TexturePackJob.RUNNING) {
@@ -479,6 +633,7 @@ public class MainActivity extends SDLActivity {
 
         private void move(int d) {
             mSel = (mSel + d + mRows.size()) % mRows.size();
+            mScrollTo = true;
             mQuitAsk = false;
             mPackAsk = false;
         }
@@ -486,6 +641,14 @@ public class MainActivity extends SDLActivity {
         /* The controller also goes on to SDL while the menu has the focus, so the game's controller state stays true:
          * the game reads a neutral pad until everything is let go (app_menu.c); a button let go here and never seen
          * by SDL would stay pressed for it. */
+        private static boolean padConnected() {
+            for (int id : InputDevice.getDeviceIds()) {
+                InputDevice d = InputDevice.getDevice(id);
+                if (d != null && !d.isVirtual() && fromPad(d.getSources())) return true;
+            }
+            return false;
+        }
+
         private static boolean fromPad(int src) {
             return (src & InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD ||
                    (src & InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK;
@@ -537,7 +700,6 @@ public class MainActivity extends SDLActivity {
             case KeyEvent.KEYCODE_BUTTON_B: case KeyEvent.KEYCODE_BACK: case KeyEvent.KEYCODE_BUTTON_START:
             case KeyEvent.KEYCODE_ESCAPE: case KeyEvent.KEYCODE_X:
                 if (ev.getRepeatCount() == 0) {
-                    if (mShareAsk) nativeSettingSet("share_asked", 1);     /* closed: a no */
                     dismiss();
                 }
                 return true;

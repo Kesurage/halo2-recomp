@@ -3,7 +3,7 @@
 #ifndef VK_OVERLAY_H
 #define VK_OVERLAY_H
 #include <stdint.h>
-#define VKR_OVERLAY_MAX 2
+#define VKR_OVERLAY_MAX 4     /* the menu or shader build, the FPS counter, the touch gear, the settings hint */
 #define VKR_OVERLAY_RECTS 40
 /* RGBA8, copied 1:1 into the window image at (x, y) after the frame, in up to VKR_OVERLAY_RECTS rectangles of the
  * picture (none: all of it; a menu's cut corners are left out this way, as a copy cannot blend). dirty: px changed
