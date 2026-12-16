@@ -904,7 +904,9 @@ int main(void)
          * the bots' alone (overrides/xinput_device.c reads no host controller and sends no rumble). */
         extern int h2_server_on(void);
         extern int xbox_audio_off;              /* toolkit apu_core.c */
+        extern int g_h2_no_public_servers;      /* settings.c: a server never lists the public servers */
         if (h2_server_on()) {
+            g_h2_no_public_servers = 1;
             xbox_audio_off = 1;
             _putenv_s("RECOMP_XBLC_MIC", "0");
         }

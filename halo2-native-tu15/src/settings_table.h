@@ -3,7 +3,7 @@
 #define H2_SETTINGS_TABLE_H
 
 enum { SU_TAB_DISPLAY, SU_TAB_GRAPHICS, SU_TAB_GAMEPLAY, SU_TAB_NETWORK, SU_TAB_CONTROLS, SU_TAB_COUNT };
-enum { SU_SCALE, SU_FULLSCREEN, SU_VSYNC, SU_FRAME_RATE, SU_WIDESCREEN, SU_AA, SU_ANISOTROPY, SU_HIRES, SU_SMOOTH, SU_MOTION_BLUR, SU_DRAW_DISTANCE, SU_FOV, SU_CROSSHAIR, SU_BUTTON_PROMPTS, SU_LANGUAGE, SU_XLINKKAI, SU_SYSLINK, SU_MOUSE_AIM, SU_MOUSE_SENS, SU_MOUSE_INVERT, SU_COUNT };
+enum { SU_SCALE, SU_FULLSCREEN, SU_VSYNC, SU_FRAME_RATE, SU_WIDESCREEN, SU_AA, SU_ANISOTROPY, SU_HIRES, SU_SMOOTH, SU_MOTION_BLUR, SU_DRAW_DISTANCE, SU_FOV, SU_CROSSHAIR, SU_BUTTON_PROMPTS, SU_LANGUAGE, SU_XLINKKAI, SU_PUBLIC_SERVER, SU_SYSLINK, SU_MOUSE_AIM, SU_MOUSE_SENS, SU_MOUSE_INVERT, SU_COUNT };
 
 #endif
 
@@ -40,6 +40,8 @@ static const char *const su_txt_button_prompts[] = { "Match device", "Xbox", "Pl
 static const int su_val_button_prompts[] = { 0, 1, 2, 5, 3, 6, 4 };
 static const char *const su_txt_xlinkkai[] = { "Off", "On" };
 static const int su_val_xlinkkai[] = { 0, 1 };
+static const char *const su_txt_public_server[] = { "Off", "On" };
+static const int su_val_public_server[] = { 0, 1 };
 static const char *const su_txt_syslink[] = { "Recomp players", "Xbox and xemu" };
 static const int su_val_syslink[] = { 0, 1 };
 static const char *const su_txt_mouse_aim[] = { "Off", "On" };
@@ -82,6 +84,8 @@ const SuRow su_rows[SU_COUNT] = {
       "The game's text and these menus. The menus change at once, the game at its next start." },
     { SU_TAB_NETWORK, "XLink Kai", "network", "xlinkkai", 2, su_txt_xlinkkai, su_val_xlinkkai, 1, 0, 1,
       "System Link over the internet through XLink Kai, while it runs on this PC. Kai games follow Xbox Live's rules." },
+    { SU_TAB_NETWORK, "Public server", "network", "public_server", 2, su_txt_public_server, su_val_public_server, 1, 0, 1,
+      "Lists USA West Slayer, the public online server, in System Link's Available Games." },
     { SU_TAB_NETWORK, "System Link", "network", "syslink_consoles", 2, su_txt_syslink, su_val_syslink, 0, 1, 1,
       "Who System Link plays with: other Halo 2 Recomp players, or Xbox consoles and xemu." },
     { SU_TAB_CONTROLS, "Mouse aim (off in Xbox Live)", "input", "mouse_aim", 2, su_txt_mouse_aim, su_val_mouse_aim, 0, 0, 1,

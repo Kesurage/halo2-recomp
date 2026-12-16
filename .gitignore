@@ -81,3 +81,6 @@ __pycache__/
 
 # The shader starter list (recorded in play, scripts/merge_shader_keys.py): shipped in the release Setup and ZIP, never committed
 shader_keys.bin
+
+# The public servers' addresses and their decoder (private/encode_public_servers.py, private/h2_public_servers_private.h): never published
+halo2-native-tu15/private/

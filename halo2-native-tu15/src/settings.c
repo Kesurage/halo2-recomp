@@ -4,6 +4,20 @@
 #include "version.h"
 
 extern void nvlink_kai_enable(int on);   /* the toolkit's XLink Kai client (nvnet_link.c) */
+extern void nvlink_set_public_peers(const char *peers);   /* nvnet_link.c */
+#include "h2_public_servers.h"
+
+/* 1 on a dedicated server (main.c, from h2_server_on): it never lists the public servers itself */
+int g_h2_no_public_servers;
+static void public_servers_apply(int on)
+{
+    char list[256];
+    if (on && !g_h2_no_public_servers && h2_public_servers_get(list, sizeof list)) {
+        nvlink_set_public_peers(list);          /* it keeps its own copy */
+        h2_public_servers_wipe(list, sizeof list);
+    } else
+        nvlink_set_public_peers(NULL);
+}
 
 #include <shlobj.h>
 #include <stdio.h>
@@ -83,6 +97,7 @@ void halo2_settings_defaults(Halo2Settings *s)
     s->draw_distance = 100;    /* the game's own */
     s->language = H2_LANG_EN;
     s->xlinkkai = 1;           /* used only while XLink Kai runs on this PC */
+    s->public_server = 1;      /* the public online servers in Available Games */
     s->motion_blur = 0;
 }
 
@@ -178,6 +193,7 @@ int halo2_settings_load(Halo2Settings *s)
     s->smooth_motion = cfg_get("smooth_motion", 1, path) != 0;
     s->syslink_consoles = (int)GetPrivateProfileIntA("network", "syslink_consoles", 0, path) != 0;
     s->xlinkkai = (int)GetPrivateProfileIntA("network", "xlinkkai", 1, path) != 0;
+    s->public_server = (int)GetPrivateProfileIntA("network", "public_server", 1, path) != 0;
     s->fov = clamp_fov(cfg_get("fov", 70, path));
     s->center_crosshair = cfg_get("center_crosshair", 0, path) != 0;
     s->button_prompts = cfg_get("button_prompts", 0, path);
@@ -229,6 +245,7 @@ int halo2_settings_save(const Halo2Settings *s)
     h2_lang_save(path, s->language);
     cfg_put_in("network", "syslink_consoles", s->syslink_consoles ? 1 : 0, path);
     cfg_put_in("network", "xlinkkai", s->xlinkkai ? 1 : 0, path);
+    cfg_put_in("network", "public_server", s->public_server ? 1 : 0, path);
     cfg_put_in("input", "mouse_aim", s->mouse_aim ? 1 : 0, path);
     cfg_put_in("input", "mouse_sens", clamp_sens(s->mouse_sens), path);
     cfg_put_in("input", "mouse_invert", s->mouse_invert ? 1 : 0, path);
@@ -451,6 +468,7 @@ void halo2_settings_boot(void)
     h2_interp_set_enabled(s_cur.smooth_motion);   /* RECOMP_HALO2_INTERP=0/1 overrides it (test builds) */
     view_settings(&s_cur);
     widescreen_boot(s_cur.widescreen);
+    public_servers_apply(s_cur.public_server);
     s_loaded = 1;
     fprintf(stderr,
             "[SETTINGS] display scale=%s fullscreen=%d vsync=%d aniso=%d aa=%s hires_textures=%d"
@@ -542,6 +560,7 @@ int halo2_settings_apply(const Halo2Settings *s, int save)
     t.draw_distance = clamp_draw(t.draw_distance);
     if (t.language < 0 || t.language >= H2_LANG_COUNT) t.language = H2_LANG_EN;
     t.xlinkkai = t.xlinkkai ? 1 : 0;
+    t.public_server = t.public_server ? 1 : 0;
     t.motion_blur = t.motion_blur ? 1 : 0;
     pending_init();
     EnterCriticalSection(&s_pending_lock);
@@ -554,6 +573,7 @@ int halo2_settings_apply(const Halo2Settings *s, int save)
     h2_interp_set_enabled(t.smooth_motion);   /* smooth motion: from the next frame */
     view_settings(&t);                        /* field of view: from the next frame */
     nvlink_kai_enable(t.xlinkkai);            /* XLink Kai: connect or leave at once */
+    public_servers_apply(t.public_server);    /* the public servers: listed or not from the next rescan */
     if (save) {
         int ok = halo2_settings_save(&s_cur);
         h2_diag_video("changed in the F1 menu");

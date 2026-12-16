@@ -91,6 +91,7 @@ static int *field(struct Halo2Settings *s, int id)
     case SU_BUTTON_PROMPTS: return &s->button_prompts;
     case SU_LANGUAGE: return &s->language;
     case SU_XLINKKAI: return &s->xlinkkai;
+    case SU_PUBLIC_SERVER: return &s->public_server;
     case SU_SYSLINK: return &s->syslink_consoles;
     case SU_MOUSE_AIM: return &s->mouse_aim;
     case SU_MOUSE_SENS: return &s->mouse_sens;

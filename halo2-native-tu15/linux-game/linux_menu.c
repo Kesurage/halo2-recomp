@@ -105,6 +105,8 @@ static const Text TEXTS[] = {
       "games (controller only there)." },
     { "mouse_sens", "Mouse sensitivity", "How far the view turns for each movement of the mouse." },
     { "mouse_invert", "Invert mouse", "Moving the mouse up looks down." },
+    { "public_server", "Public server",
+      "Lists USA West Slayer, the public online server, in System Link's Available Games." },
     { "language", "Language",
       "The game's text and this menu. The menu changes at once, the game's text the next time the game starts. "
       "The voices are your disc's own." },
@@ -113,7 +115,7 @@ static const Text TEXTS[] = {
 static const char *const TAB_ROWS[TAB_COUNT][8] = {
     { "resolution", "*fullscreen", "frame_rate", "show_fps", "cutscene_fill" },
     { "hires_textures", "anisotropy", "smooth_motion", "motion_blur", "draw_distance" },
-    { "fov", "center_crosshair", "button_prompts", "language", "*gear" },
+    { "fov", "center_crosshair", "button_prompts", "language", "public_server", "*gear" },
     { "mouse_aim", "mouse_sens", "mouse_invert" },
 };
 static const int PROMPT_ORDER[] = { 0, 1, 2, 5, 3, 6, 4 };

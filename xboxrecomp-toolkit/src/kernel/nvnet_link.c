@@ -123,6 +123,19 @@ static int s_ndest;
 static CRITICAL_SECTION s_dest_lock;           /* s_dest while scan_dests rebuilds it (the hello reads it elsewhere) */
 static volatile LONG s_dest_ready;
 static char *volatile s_extra_peers;           /* nvlink_set_extra_peers (host[:port],...) */
+static char *volatile s_public_peers;          /* nvlink_set_public_peers: the game's public servers (host[:port],...) */
+/* their addresses once looked up: kept private (the user, 2026-12-16, against leaks and DDoS): never logged, listed
+ * or remembered in the peers file; "public server" instead */
+#define PUB_MAX 8
+static volatile uint32_t s_pub_ip[PUB_MAX];
+static volatile LONG s_pub_n;
+static int is_public_ip(uint32_t ip)
+{
+    LONG i, n = s_pub_n;
+    for (i = 0; i < n && i < PUB_MAX; i++)
+        if (s_pub_ip[i] == ip) return 1;
+    return 0;
+}
 /* Machines heard over a routed VPN, remembered in s_seen_path (RECOMP_NET_PEERS_FILE), newest first; under s_peer_lock */
 static uint32_t s_seen_ip[SEEN_MAX];
 static unsigned short s_seen_port[SEEN_MAX];
@@ -595,7 +608,7 @@ static void add_dest_uni(uint32_t addr_be, unsigned short port, int uni)
 static void add_dest(uint32_t addr_be, unsigned short port) { add_dest_uni(addr_be, port, 0); }
 
 /* "host[:port],..." (the peers setting, the app's server address): each one a destination */
-static void add_peer_list(const char *peers)
+static void add_peer_list_pub(const char *peers, int pub)
 {
     char buf[1024], *tok, *ctx = NULL;
     if (!peers || !*peers) return;
@@ -608,11 +621,18 @@ static void add_peer_list(const char *peers)
         memset(&hints, 0, sizeof hints);
         hints.ai_family = AF_INET; hints.ai_socktype = SOCK_DGRAM;
         if (getaddrinfo(tok, NULL, &hints, &res) == 0 && res) {
-            add_dest_uni(((struct sockaddr_in *)res->ai_addr)->sin_addr.s_addr, port, 1);
+            uint32_t ip = ((struct sockaddr_in *)res->ai_addr)->sin_addr.s_addr;
+            add_dest_uni(ip, port, 1);
+            if (pub && !is_public_ip(ip) && s_pub_n < PUB_MAX) {
+                s_pub_ip[s_pub_n] = ip;
+                InterlockedIncrement(&s_pub_n);
+            }
             freeaddrinfo(res);
         }
     }
 }
+
+static void add_peer_list(const char *peers) { add_peer_list_pub(peers, 0); }
 
 void nvlink_set_extra_peers(const char *peers)
 {
@@ -620,6 +640,16 @@ void nvlink_set_extra_peers(const char *peers)
     /* the old string is kept (a few bytes, once per change): scan_dests on another thread may be reading it */
     s_extra_peers = n;
     s_last_scan = GetTickCount() - 20000;      /* rescan at the next frame sent */
+}
+
+/* The public online servers the game lists (its "Public server" setting; NULL: none). Kept apart from the
+ * app's server address and the peers setting, so turning one off never drops the others. */
+void nvlink_set_public_peers(const char *peers)
+{
+    char *n = peers && *peers ? strdup(peers) : NULL;
+    s_public_peers = n;                        /* the old string is kept, as in nvlink_set_extra_peers */
+    fprintf(stderr, "  [NVNET] public servers: %s\n", n ? "on" : "off");    /* never the addresses */
+    s_last_scan = GetTickCount() - 20000;
 }
 
 /* ---- remembered machines (RECOMP_NET_PEERS_FILE): "a.b.c.d:port" a line, newest first ---- */
@@ -651,7 +681,7 @@ static void seen_load(void)
 static int seen_add(uint32_t ip, unsigned short port)
 {
     int i;
-    if (!s_seen_path[0] || !ip) return 0;
+    if (!s_seen_path[0] || !ip || is_public_ip(ip)) return 0;
     for (i = 0; i < s_seen_n; i++)
         if (s_seen_ip[i] == ip && s_seen_port[i] == port) return 0;
     if (s_seen_n < SEEN_MAX) s_seen_n++;
@@ -793,6 +823,7 @@ static void scan_dests(void)
     }
     add_peer_list(peers);
     add_peer_list(s_extra_peers);
+    add_peer_list_pub(s_public_peers, 1);
     {
         int i;
         EnterCriticalSection(&s_ts_lock);
@@ -999,7 +1030,10 @@ static unsigned long long s_tx, s_tx_bytes;
 static const char *peer_via(char v) { return v == 'k' ? "XLink Kai" : v == 'x' ? "xemu" : "LAN"; }
 static void peer_line(const LinkPeer *p, const char *what, DWORD now)
 {
-    if (p->via == 'k')
+    if (p->via != 'k' && is_public_ip(p->ip))
+        fprintf(stderr, "  [NVNET] peer %02X:%02X:%02X:%02X:%02X:%02X %s (public server)", p->mac[0], p->mac[1], p->mac[2],
+                p->mac[3], p->mac[4], p->mac[5], what);
+    else if (p->via == 'k')
         fprintf(stderr, "  [NVNET] peer %02X:%02X:%02X:%02X:%02X:%02X %s (through XLink Kai)", p->mac[0], p->mac[1], p->mac[2],
                 p->mac[3], p->mac[4], p->mac[5], what);
     else
@@ -1145,7 +1179,9 @@ int nvlink_peers(char *out, int n)
         k++;
         o += snprintf(out + o, n - o, "  %02X:%02X:%02X:%02X:%02X:%02X  %-9s ", p->mac[0], p->mac[1], p->mac[2], p->mac[3], p->mac[4],
                       p->mac[5], peer_via(p->via));
-        if (p->via != 'k')
+        if (p->via != 'k' && is_public_ip(p->ip))
+            o += snprintf(out + o, n - o, "public server  ");
+        else if (p->via != 'k')
             o += snprintf(out + o, n - o, "%u.%u.%u.%u:%u  ", p->ip & 255, (p->ip >> 8) & 255, (p->ip >> 16) & 255, p->ip >> 24, ntohs(p->port));
         o += snprintf(out + o, n - o, "%s, %llu frames (%llu KB), last %lu s ago\n", p->quiet ? "quiet" : "active", p->rx,
                       p->rx_bytes / 1024, (unsigned long)((now - p->last) / 1000));
@@ -1323,7 +1359,10 @@ int nvlink_open(const uint8_t mac[6])
     fprintf(stderr, "  [NVNET] link: UDP port %u, %d destination(s):", s_port + s_inst, s_ndest);
     for (i = 0; i < s_ndest; i++) {
         uint32_t a = ntohl(s_dest[i].sin_addr.s_addr);
-        fprintf(stderr, " %u.%u.%u.%u", a >> 24, (a >> 16) & 255, (a >> 8) & 255, a & 255);
+        if (is_public_ip(s_dest[i].sin_addr.s_addr))
+            fprintf(stderr, " (public server)");
+        else
+            fprintf(stderr, " %u.%u.%u.%u", a >> 24, (a >> 16) & 255, (a >> 8) & 255, a & 255);
     }
     fprintf(stderr, "\n");
     if (s_ts_allowed)
@@ -1459,4 +1498,5 @@ int  nvlink_kai_status(char *arena, int n) { if (arena && n > 0) arena[0] = 0; r
 void nvlink_kai_enable(int on) { (void)on; }
 void nvlink_close(void) { }
 void nvlink_set_extra_peers(const char *peers) { (void)peers; }
+void nvlink_set_public_peers(const char *peers) { (void)peers; }
 #endif

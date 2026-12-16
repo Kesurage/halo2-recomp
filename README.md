@@ -123,7 +123,7 @@ the same `data\settings.ini` and `data\keymap.ini`:
   screen's own resolution, or 1x to 5x; fullscreen, VSync, frame rate, widescreen),
   **GRAPHICS** (anti-aliasing, anisotropic filtering, hi-res textures, smooth motion, motion
   blur), **GAMEPLAY** (field of view, centered crosshair, HUD at screen edges, language),
-  **NETWORK** (XLink Kai, System Link), **CONTROLS** and **EXTRAS**. In the F1 menu, Page Up /
+  **NETWORK** (XLink Kai, Public server, System Link), **CONTROLS** and **EXTRAS**. In the F1 menu, Page Up /
   Page Down or LB / RB switch tabs.
   - A help box explains the selected setting; a small clock after a name marks the ones that
     take effect at the next start.
@@ -468,6 +468,17 @@ the server use it).
 
 The pictures are the server's own drawing code, rendered at twice the HAT's size with sample
 lobby data.
+
+## Public online server
+
+From the next release (after 1.2.2), the game lists **USA West Slayer**, a public dedicated server
+on Oracle Cloud (San Jose, California), in **System Link** > Available Games, on Windows, Linux,
+Steam Deck and Android. No VPN, no port forwarding and no address to type: choose it and join.
+
+- It runs the Linux dedicated server with every Xbox Map Pack map (11), a Slayer playlist and bots
+  that fill empty slots. One System Link game holds up to 16 players.
+- **Public server** (F1 > NETWORK, `config.exe` > NETWORK; Linux and Android: the settings menu)
+  turns it on or off. It is on by default, and the game only sends to the server while it is on.
 
 ## System Link over a VPN
 

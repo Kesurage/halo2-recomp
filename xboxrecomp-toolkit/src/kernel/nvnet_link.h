@@ -36,5 +36,6 @@ void nvlink_close(void);
 /* More peers (host[:port],...), besides RECOMP_NET_PEERS: the Android app's "Server address"; NULL or "" = none.
  * Taken at the next rescan (the next frame sent). */
 void nvlink_set_extra_peers(const char *peers);
+void nvlink_set_public_peers(const char *peers);   /* the game's public servers; NULL: none */
 
 #endif

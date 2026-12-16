@@ -13,6 +13,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include "h2_lang.h"      /* h2_tr_set: the menus' text follows the Language setting */
+#include "h2_public_servers.h"   /* public_server: the public online servers in Available Games */
 #ifdef __ANDROID__
 #include <SDL.h>
 #else
@@ -64,7 +65,7 @@ typedef struct { const char *name; int value, lo, hi, step; } Setting;
 /* touch_gear, settings_hint (the user, 2026-12-15; the Linux game, linux_menu.c, kept but not rows here): a tap on a
  * touchscreen shows a gear that opens the menu (its own row in the Linux menu when there is a touchscreen); the
  * "how to open the settings" hint was shown once. */
-enum { S_RES, S_FPS, S_SHOWFPS, S_HIRES, S_FOV, S_CROSS, S_BLUR, S_CUT, S_BOT, S_SHARE, S_LANG,
+enum { S_RES, S_FPS, S_SHOWFPS, S_HIRES, S_FOV, S_CROSS, S_BLUR, S_CUT, S_BOT, S_SHARE, S_LANG, S_PUBLIC,
        S_TOUCH, S_TOUCH_ALPHA, S_TOUCH_SIZE, S_TOUCH_LOOK, S_COUNT, S_ASKED = S_COUNT, S_GEAR, S_HINT,
        S_MOUSE, S_MSENS, S_MINV, S_DRAW, S_PROMPTS, S_SMOOTH, S_ANISO, S_ALL };
 /* The Linux game's rows of the PC's F1 menu (the user, 2026-12-15: "match the Windows version"; kept but not
@@ -89,6 +90,7 @@ static Setting s_set[S_ALL] = {
     { "bot", 0, 0, 1, 1 },
     { "share_shaders", 0, 0, 1, 1 },
     { "language", 0, 0, 7, 1 },
+    { "public_server", 1, 0, 1, 1 },
     { "touch_controls", 1, 0, 1, 1 },
     { "touch_opacity", 50, 10, 100, 10 },
     { "touch_size", 100, 60, 160, 10 },
@@ -151,6 +153,7 @@ static int clampi(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v
 
 /* The "Server address" setting: one line in <H2_DIR>/data/server_address.txt (host[:port], several with commas) */
 void nvlink_set_extra_peers(const char *peers);  /* toolkit nvnet_link.c */
+void nvlink_set_public_peers(const char *peers); /* toolkit nvnet_link.c */
 static int server_address_path(char *out, size_t n)
 {
     const char *d = getenv("H2_DIR");
@@ -229,6 +232,16 @@ static void apply(int id, int boot)
             fprintf(stderr, "[MENU] language %d (console language %s)\n", v, getenv("RECOMP_XC_LANGUAGE"));
         } else {
             fprintf(stderr, "[MENU] language %d: the menu now, the game's text from the next start\n", v);
+        }
+        break;
+    case S_PUBLIC:      /* h2_public_servers.h: listed from the next rescan (nvnet_link.c); the app is never a server */
+        {
+            char list[256];
+            if (v && h2_public_servers_get(list, sizeof list)) {
+                nvlink_set_public_peers(list);  /* it keeps its own copy */
+                h2_public_servers_wipe(list, sizeof list);
+            } else
+                nvlink_set_public_peers(NULL);
         }
         break;
     case S_BOT:

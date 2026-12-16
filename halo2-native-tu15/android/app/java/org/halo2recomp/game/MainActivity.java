@@ -336,6 +336,7 @@ public class MainActivity extends SDLActivity {
             case "show_fps": return "Display FPS";
             case "bot": return "Bot";
             case "language": return "Language";
+            case "public_server": return "Public server";
             case "touch_controls": return "Touch controls";
             case "touch_opacity": return "Touch opacity";
             case "touch_size": return "Touch size";
@@ -366,6 +367,7 @@ public class MainActivity extends SDLActivity {
                     + "Double tap there to fire once; double tap and hold to keep firing.";
             case "language": return "The game's text and this menu. The menu changes at once, the game's text the next "
                     + "time the game starts. The voices are your disc's own.";
+            case "public_server": return "Lists USA West Slayer, the public online server, in System Link's Available Games.";
             case "bot": return "Yes: the bot plays as you (moves, aims and fights by itself; your controls are ignored). "
                     + "No: you play. Changes right away.";
             default: return "";
