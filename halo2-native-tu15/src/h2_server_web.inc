@@ -1085,7 +1085,9 @@ static void handle(SOCKET c, WebReq *q)
             fclose(f);
             reply(c, 200, "text/html; charset=utf-8", b.p, b.n,
                   "Content-Security-Policy: default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'\r\n");
-        } else reply(c, 404, "text/plain", "webui\\index.html is missing", 26, NULL);
+        } else   /* the file is gone: the copy built into the program */
+            reply(c, 200, "text/html; charset=utf-8", (const char *)h2_embed_webui, sizeof h2_embed_webui,
+                  "Content-Security-Policy: default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'\r\n");
         sb_free(&b);
         return;
     }

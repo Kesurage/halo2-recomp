@@ -141,6 +141,20 @@ add_executable(${PROJECT_NAME}
 
 # Link against the xboxrecomp umbrella target (all 6 runtime libraries)
 target_link_libraries(${PROJECT_NAME} PRIVATE xboxrecomp winhttp)
+
+# the server's web page and profile template, built in (h2_server.c writes them back when they are missing)
+set(H2_EMBED_DIR ${CMAKE_BINARY_DIR}/embed)
+add_custom_command(OUTPUT ${H2_EMBED_DIR}/h2_embed_webui.h
+    COMMAND ${CMAKE_COMMAND} -DIN=${CMAKE_CURRENT_SOURCE_DIR}/src/webui/index.html -DOUT=${H2_EMBED_DIR}/h2_embed_webui.h -DNAME=h2_embed_webui
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_file.cmake
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/webui/index.html ${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_file.cmake)
+add_custom_command(OUTPUT ${H2_EMBED_DIR}/h2_embed_profile.h
+    COMMAND ${CMAKE_COMMAND} -DIN=${CMAKE_CURRENT_SOURCE_DIR}/linux-server/docker/profile-template/profile -DOUT=${H2_EMBED_DIR}/h2_embed_profile.h
+            -DNAME=h2_embed_profile -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_file.cmake
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/linux-server/docker/profile-template/profile ${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_file.cmake)
+file(MAKE_DIRECTORY ${H2_EMBED_DIR})
+target_sources(${PROJECT_NAME} PRIVATE ${H2_EMBED_DIR}/h2_embed_webui.h ${H2_EMBED_DIR}/h2_embed_profile.h)
+target_include_directories(${PROJECT_NAME} PRIVATE ${H2_EMBED_DIR})
 # The F1 menu's EXTRAS page (src/overlay.c): config.exe's page and video player, not in the downloader.
 target_sources(${PROJECT_NAME} PRIVATE native/config/extras.c native/config/media.c)
 target_link_libraries(${PROJECT_NAME} PRIVATE comdlg32 mfplat mfreadwrite mfuuid ole32)

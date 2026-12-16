@@ -43,6 +43,10 @@
 #define SRV_DIR_TXT "server\\"
 #endif
 #include "gen/recomp_types.h"
+/* built in by cmake/embed_file.cmake: the web page (src/webui/index.html) and the profile template
+ * (linux-server/docker/profile-template/profile), written back when the server folder lost them (srv_restore_files) */
+#include "h2_embed_webui.h"
+#include "h2_embed_profile.h"
 
 extern volatile LONG g_h2_screen_id, g_h2_screen_seq;   /* h2_diag.c */
 extern void (*g_usb_gamepad_report_filter)(int pad, uint8_t *report);
@@ -643,6 +647,70 @@ static int profile_write(const char *fold, const char *tmpl, const char *nm)
     /* no auxilary.bin: that is the template's campaign save (a player's), and the game takes a profile without one */
     return 1;
 }
+/* The game's profile list (seen whole on hpvictus, 2026-12-15): Create New Profile, then every saved profile in the
+ * order its folder is read -- folder name order on Windows and on Linux (the kernel sorts the listing like NTFS) --
+ * then the game's own built-in "Default", and Down from the last wraps round to Create New Profile. The list opens on
+ * the profile preferences.dat remembers, else on Create New Profile. srv_list_pos: where the profile named nm is
+ * (0 = Create New Profile; "Default" and an unknown name are the last), and *count the list's length. The profile
+ * names do not decide the order: an A-Z count picked a bot (2026-12-15). */
+static int srv_list_pos(const char *nm, int *count)
+{
+    char dir[MAX_PATH], pat[MAX_PATH], fold[MAX_PATH], have[20];
+    char names[64][16];
+    WIN32_FIND_DATAA fd;
+    HANDLE fh;
+    int n = 0, i, j, pos = -1;
+    srv_udata(dir, sizeof dir);
+    snprintf(pat, sizeof pat, "%s\\*", dir);
+    if ((fh = FindFirstFileA(pat, &fd)) != INVALID_HANDLE_VALUE) {
+        do {
+            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || fd.cFileName[0] == '.' || strlen(fd.cFileName) > 15) continue;
+            snprintf(fold, sizeof fold, "%s\\%s", dir, fd.cFileName);
+            if (!profile_name(fold, have, sizeof have) || n >= 64) continue;
+            snprintf(names[n++], sizeof names[0], "%s", fd.cFileName);
+        } while (FindNextFileA(fh, &fd));
+        FindClose(fh);
+    }
+    for (i = 1; i < n; i++)                       /* folder name order, case ignored (FindFirstFile's is not promised) */
+        for (j = i; j > 0 && _stricmp(names[j - 1], names[j]) > 0; j--) {
+            char t[16]; memcpy(t, names[j], 16); memcpy(names[j], names[j - 1], 16); memcpy(names[j - 1], t, 16);
+        }
+    for (i = 0; i < n && pos < 0; i++) {
+        snprintf(fold, sizeof fold, "%s\\%s", dir, names[i]);
+        if (profile_name(fold, have, sizeof have) && !_stricmp(have, nm)) pos = 1 + i;
+    }
+    if (count) *count = n + 2;
+    return pos < 0 ? n + 1 : pos;
+}
+/* the frame's look at preferences.dat, for the game process: the game holds that file while it runs (read there it
+ * came back empty, so the walk took "nothing remembered" and pressed from the wrong place, 2026-12-15 hpvictus) */
+static void srv_start_note(const char *remembered)
+{
+    char p[MAX_PATH];
+    FILE *f;
+    snprintf(p, sizeof p, "%s\\%s\\Cache\\server_list_start.txt", s_dir, h2_data_name());
+    if ((f = fopen(p, "wb")) != NULL) { fputs(remembered, f); fclose(f); }
+}
+/* the files the server needs beside its data, written back from the copies built into the exe when missing: a
+ * deleted server folder (2026-12-15 hpvictus) left "webui\\index.html is missing" and no profile template */
+static void srv_restore_one(const char *rel, const unsigned char *data, size_t n)
+{
+    char p[MAX_PATH], d[MAX_PATH], *slash;
+    FILE *f;
+    snprintf(p, sizeof p, "%s\\%s\\%s", s_dir, h2_data_name(), rel);
+    if (GetFileAttributesA(p) != INVALID_FILE_ATTRIBUTES) return;
+    snprintf(d, sizeof d, "%s", p);
+    if ((slash = strrchr(d, '\\')) != NULL) { *slash = 0; mkdirs(d); }
+    if ((f = fopen(p, "wb")) == NULL) { srv_log("files: could not write %s\n", rel); return; }
+    if (fwrite(data, 1, n, f) != n) srv_log("files: could not write %s\n", rel);
+    else srv_log("files: %s was missing: written from the copy in the program\n", rel);
+    fclose(f);
+}
+static void srv_restore_files(void)
+{
+    srv_restore_one("webui\\index.html", h2_embed_webui, sizeof h2_embed_webui);
+    srv_restore_one("profile-template\\profile", h2_embed_profile, sizeof h2_embed_profile);
+}
 static char s_srv_old_name[20];   /* the server profile's name before a rename at this start */
 /* the frame process, before it starts the game: the server's profile and the named bots' profiles carry their names */
 void h2_server_profiles_apply(void)
@@ -653,6 +721,7 @@ void h2_server_profiles_apply(void)
     int k;
     if (!h2_server_on()) return;
     log_init();
+    srv_restore_files();
     srv_udata(dir, sizeof dir);
     mkdirs(dir);
     {   /* the server's and the bots' profiles from before (in the player's data\UDATA) move to the server's own folder */
@@ -717,6 +786,7 @@ void h2_server_profiles_apply(void)
      * kept as preferences.dat.before-server); the game writes a new one remembering the server's profile. */
     srv_name_get("name", nm, sizeof nm);
     snprintf(fold, sizeof fold, "%s\\" SRV_PROFILE, dir);
+    srv_start_note("");
     if (nm[0] && profile_name(fold, cur, sizeof cur)) {
         char pf[MAX_PATH], bak[MAX_PATH], was[20];
         uint8_t pd[0x4C];
@@ -732,7 +802,10 @@ void h2_server_profiles_apply(void)
             was[o] = 0;
             if (s_srv_old_name[0] && !strcmp(was, s_srv_old_name)) {
                 srv_log("names: the game remembers the server's profile by its old name \"%s\" (now \"%s\")\n", was, nm);
-            } else if (strcmp(was, nm)) {
+                srv_start_note(was);
+            } else if (!strcmp(was, nm)) {
+                srv_start_note(was);
+            } else {
                 int ok = GetFileAttributesA(bak) == INVALID_FILE_ATTRIBUTES ? MoveFileA(pf, bak) : DeleteFileA(pf);
                 srv_log("names: the game remembered \"%s\" for the server's controller: %s, so it signs in as \"%s\"\n", was,
                         ok ? "preferences.dat moved aside" : "could not move preferences.dat", nm);
@@ -1064,6 +1137,13 @@ static DWORD WINAPI srv_thread(void *arg)
      * A takes the first saved profile, the server's (its folder 00005E7... comes first). The game remembers it from then
      * on. The main menu logs who signed in (2026-12-07 hpvictus). */
     int name_done = 0, pick = 0, ever_menu = 0;
+    /* signed in as another profile (the list's order is not the folders' or the names': a bot's sorted first and a
+     * "Default" sat after the server's, 2026-12-15 hpvictus): B back to the list and one Down more, up to 4 tries.
+     * Once it signs in as itself the game remembers that in preferences.dat, and the next start opens the list on
+     * it: A alone. (Deleting the server's checkpoint files made the game write a blank preferences.dat at boot, so
+     * nothing was remembered: not done.) */
+    int pick_used = 0, name_tries = 0, name_fixing = 0;
+    DWORD name_fix_t = 0;
     uint32_t last_players = 0;
     /* bots make room for people (bot_limit): lobby_add while a bot joins from the lobby (its profile list is over it) */
     int lobby_add = 0, add_had = 0, add_fails = 0, bal_people = -1;
@@ -1078,31 +1158,28 @@ static DWORD WINAPI srv_thread(void *arg)
         snprintf(pf, sizeof pf, "%s\\%s\\Cache\\preferences.dat", s_dir, h2_data_name());
         srv_name_get("name", nm, sizeof nm);
         char was[20] = "";
-        uint8_t pd[0x4C];
         FILE *f;
-        int i;
-        if ((f = fopen(pf, "rb")) != NULL) {
-            if (fread(pd, 1, sizeof pd, f) == sizeof pd) {
-                for (i = 0; i < 16 && i < 19; i++) { uint16_t c = (uint16_t)(pd[0x2C + i * 2] | pd[0x2D + i * 2] << 8); if (!c) break; was[i] = (char)c; }
-                was[i] = 0;
-            }
+        snprintf(pf, sizeof pf, "%s\\%s\\Cache\\server_list_start.txt", s_dir, h2_data_name());
+        if ((f = fopen(pf, "rb")) != NULL) {       /* what the frame found in preferences.dat before the game started */
+            if (!fgets(was, sizeof was, f)) was[0] = 0;
             fclose(f);
         }
         if (nm[0] && !was[0]) {
             /* no file, or the one the game makes at boot when there is none (no names in it): nothing remembered.
              * A profile new here: its main menu starts on Campaign (cursor 0) */
-            pick = 1;
-            srv_log("names: no remembered profile: the profile list starts on Create New Profile, so Down, then A\n");
+            pick = srv_list_pos(nm, NULL);
+            srv_log("names: no remembered profile: the profile list starts on Create New Profile, so %d Down(s), then A\n", pick);
         } else if (nm[0] && was[0] && strcmp(was, nm)) {
             /* it remembers the server's profile by an old name (a rename): no profile has that name now, so the list
              * starts on Create New Profile too (2026-12-07 hpvictus); the main menu still remembers System Link */
-            pick = 1; cursor = 3;
-            srv_log("names: the game remembers \"%s\", not \"%s\": the profile list starts on Create New Profile, so Down, then A\n", was, nm);
-        } else if (GetFileAttributesA(pf) != INVALID_FILE_ATTRIBUTES) {
+            pick = srv_list_pos(nm, NULL); cursor = 3;
+            srv_log("names: the game remembers \"%s\", not \"%s\": the profile list starts on Create New Profile, so %d Down(s), then A\n", was, nm, pick);
+        } else if (nm[0] && was[0]) {
             /* a profile the game remembers has been here before: its main menu starts on the item it took last,
              * System Link (3 Downs from there wrapped round to Xbox Live, 2026-12-07 hpvictus). A wrong guess is
              * caught below by the screen that opens. */
             cursor = 3;
+            srv_log("names: the game remembers \"%s\": the profile list starts on it, so A\n", nm);
         }
     }
     Sleep(3000);
@@ -1206,10 +1283,11 @@ static DWORD WINAPI srv_thread(void *arg)
                 if (on > 1500) {
                     if (pick > 0) {
                         int k;
-                        for (k = 0; k < pick && k < 4; k++) press(D_DOWN, 0, (DWORD)k * 1200);
+                        for (k = 0; k < pick && k < 12; k++) press(D_DOWN, 0, (DWORD)k * 1200);
                         press(0, B_A, (DWORD)k * 1200);
                         last_press = now + (DWORD)k * 1200 + 4000;
                         srv_log("names: profile list: %d down, then A\n", pick);
+                        pick_used = pick;
                     } else { press(0, B_A, 0); last_press = now + 4000; }
                 }
                 break;
@@ -1230,9 +1308,26 @@ static DWORD WINAPI srv_thread(void *arg)
                     srv_udata(fold, sizeof fold);
                     strncat(fold, "\\" SRV_PROFILE, sizeof fold - strlen(fold) - 1);
                     name_done = 1; pick = 0;
-                    if (want[0] && _stricmp(have, want) && GetFileAttributesA(fold) != INVALID_FILE_ATTRIBUTES)
-                        srv_log("names: signed in as \"%s\", not the server's profile \"%s\": it plays as \"%s\" this time\n", have, want, have);
-                    else srv_log("names: signed in as \"%s\"\n", have);
+                    if (want[0] && _stricmp(have, want) && GetFileAttributesA(fold) != INVALID_FILE_ATTRIBUTES) {
+                        if (name_fixing && (LONG)(name_fix_t - screen_since) >= 0) {   /* the same main menu as the B: it stayed */
+                            name_fixing = 0;            /* B left nothing: the main menu stayed */
+                            srv_log("names: B did not leave the main menu: it plays as \"%s\" this time\n", have);
+                        } else if (name_tries < 4) {
+                            name_tries++;
+                            {   /* after B and the sign-out the list opens on the profile it signed in with */
+                                int cnt, from = srv_list_pos(have, &cnt), to = srv_list_pos(want, NULL);
+                                pick = ((to - from) % cnt + cnt) % cnt;
+                                if (!pick) pick = pick_used % 4 + 1;   /* the same place: the guess was off, try the next */
+                            }
+                            name_done = 0; name_fixing = 1; name_fix_t = now;
+                            press(0, B_B, 0); last_press = now + 4000;
+                            srv_log("names: signed in as \"%s\", not the server's profile \"%s\": B, then %d Down(s) (try %d)\n",
+                                    have, want, pick, name_tries + 1);
+                            break;
+                        } else
+                            srv_log("names: signed in as \"%s\", not the server's profile \"%s\": it plays as \"%s\" this time\n", have, want, have);
+                    } else srv_log("names: signed in as \"%s\"\n", have);
+                    if (name_done) name_fixing = 0;
                 }
                 if (on > (cursor == 3 ? 2500u : 4000u)) {
                     /* System Link is the 4th item. Not sooner: at 2.5 s the moves were dropped, and the first time
@@ -1306,9 +1401,19 @@ static DWORD WINAPI srv_thread(void *arg)
                 /* on the four boxes while a bot picks its profile: its list, the name keyboard (167) or a sign-out
                  * question; the screen id stays on the last one opened. B here left the boxes (2026-12-07 hpvictus) */
                 if (on_boxes) goto four_boxes;
+                /* "Sign out?" after B on the main menu (a wrong profile, above): Up to the sign-out choice, A */
+                if (name_fixing && !ever_lobby && cur == 7 && on > 1500) {
+                    press(D_UP, 0, 0); press(0, B_A, 1200); last_press = now + 5000;
+                    srv_log("names: sign-out question: Up, A\n");
+                    break;
+                }
                 /* the name keyboard from the profile list at the start: A was on Create New Profile (names above) */
                 if (cur == 167 && !name_done && !ever_lobby && on > 2000) {
-                    if (pick < 4) pick++;
+                    {   /* back on the list, on Create New Profile: the server's place in it */
+                        char want[20];
+                        srv_name_get("name", want, sizeof want);
+                        pick = srv_list_pos(want, NULL);
+                    }
                     press(0, B_B, 0); last_press = now + 4000;
                     srv_log("names: Create New Profile was selected: back, then %d down\n", pick);
                     cur = 10; prev = -1; screen_since = now + 3000;

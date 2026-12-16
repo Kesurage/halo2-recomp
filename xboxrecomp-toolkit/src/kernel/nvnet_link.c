@@ -131,7 +131,8 @@ static char s_seen_path[1024];
 static CRITICAL_SECTION s_peer_lock;           /* (defined with the machines heard, below) */
 static volatile LONG s_peer_ready;
 static uint8_t s_mac[6];
-static unsigned short s_port = 30740;
+static unsigned short s_port = 30740;         /* the System Link port others send to (destinations) */
+static int s_inst = -1;                        /* nvlink_instance: this copy binds s_port + s_inst */
 static DWORD s_last_scan;
 static struct sockaddr_in s_xemu;      /* RECOMP_NET_XEMU; sin_port 0: none */
 static int s_last_xemu;                /* the last frame returned came from it */
@@ -164,6 +165,7 @@ static int addr_on_lan(uint32_t addr_be)
 {
     uint32_t ip = ntohl(addr_be);
     int i, on = 0;
+    if ((ip >> 24) == 127) return 1;           /* another copy on this PC (loopback): as near as the LAN */
     if (!s_net_ready) return 0;
     EnterCriticalSection(&s_net_lock);
     for (i = 0; i < s_nnet; i++)
@@ -784,6 +786,11 @@ static void scan_dests(void)
     ts_seen(ts_up);
     if (s_ndest == 0)
         add_dest(htonl(INADDR_BROADCAST), s_port);
+    {   /* a second copy on this PC: the copies before it, over loopback (they learn our port from what we send) */
+        int j;
+        for (j = 0; j < s_inst; j++)
+            add_dest_uni(htonl(INADDR_LOOPBACK), (unsigned short)(s_port + j), 1);
+    }
     add_peer_list(peers);
     add_peer_list(s_extra_peers);
     {
@@ -1092,7 +1099,9 @@ static int peer_direct(struct sockaddr_in *out, int max)
     EnterCriticalSection(&s_peer_lock);
     for (i = 0; i < PEER_MAX && n < max; i++) {
         const LinkPeer *p = &s_peer[i];
-        if (!p->first || p->quiet || p->via != 'l' || p->lan || !p->ip || now - p->last > PEER_QUIET_MS)
+        /* a LAN machine is reached by our broadcasts, unless it listens on another port (a second copy on its PC) */
+        if (!p->first || p->quiet || p->via != 'l' || (p->lan && p->port == htons(s_port)) || !p->ip ||
+            now - p->last > PEER_QUIET_MS)
             continue;
         for (j = 0; j < s_ndest; j++)
             if (s_dest[j].sin_addr.s_addr == p->ip && s_dest[j].sin_port == p->port) break;
@@ -1129,7 +1138,7 @@ int nvlink_peers(char *out, int n)
     out[0] = 0;
     if (!s_peer_ready) return 0;
     EnterCriticalSection(&s_peer_lock);
-    o += snprintf(out + o, n - o, "link: UDP port %u, sent %llu frames (%llu KB)\n", s_port, s_tx, s_tx_bytes / 1024);
+    o += snprintf(out + o, n - o, "link: UDP port %u, sent %llu frames (%llu KB)\n", s_port + (s_inst > 0 ? s_inst : 0), s_tx, s_tx_bytes / 1024);
     for (i = 0; i < PEER_MAX && o < n - 200; i++) {
         const LinkPeer *p = &s_peer[i];
         if (!p->first) continue;
@@ -1168,6 +1177,52 @@ static int lan_fresh(const uint8_t *src)
     return 0;
 }
 
+/* A free UDP port, s_port + k (k = 0..INST_MAX-1), bound without SO_REUSEADDR: with it two copies on one PC (a
+ * server and a game, 2026-12-15) both bound 30740, and Windows hands each unicast datagram (the replies over a VPN, a
+ * peer's direct frames) to one of them only. The probe socket is closed again; nvlink_open binds the same port. */
+#define INST_MAX 8
+static void port_from_env(void)
+{
+    const char *p = getenv("RECOMP_NET_PORT");
+    if (p && atoi(p) > 0 && atoi(p) < 65536 - INST_MAX)
+        s_port = (unsigned short)atoi(p);
+}
+static int port_free(unsigned short port)
+{
+    struct sockaddr_in me;
+    SOCKET t = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    int ok;
+    if (t == INVALID_SOCKET) return 0;
+#if defined(_WIN32)
+    {   BOOL on = TRUE;                         /* no stealing from a socket bound with SO_REUSEADDR either */
+        setsockopt(t, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (const char *)&on, sizeof on); }
+#endif
+    memset(&me, 0, sizeof me);
+    me.sin_family = AF_INET;
+    me.sin_addr.s_addr = htonl(INADDR_ANY);
+    me.sin_port = htons(port);
+    ok = bind(t, (struct sockaddr *)&me, sizeof me) == 0;
+    closesocket(t);
+    return ok;
+}
+int nvlink_instance(void)
+{
+    if (s_inst < 0) {
+        int k;
+#if defined(_WIN32)
+        WSADATA wd;
+        if (WSAStartup(MAKEWORD(2, 2), &wd) != 0) { s_inst = 0; return 0; }
+#endif
+        port_from_env();
+        for (k = 0; k < INST_MAX && !port_free((unsigned short)(s_port + k)); k++) {}
+        s_inst = k < INST_MAX ? k : 0;
+        if (s_inst > 0)
+            fprintf(stderr, "  [NVNET] another copy on this PC has UDP port %u: this one is copy %d (port %u, its own MAC)\n",
+                    s_port, s_inst + 1, s_port + s_inst);
+    }
+    return s_inst;
+}
+
 int nvlink_open(const uint8_t mac[6])
 {
 #if defined(_WIN32)
@@ -1185,8 +1240,8 @@ int nvlink_open(const uint8_t mac[6])
     int i;
 
     memcpy(s_mac, mac, 6);
-    if (p && atoi(p) > 0 && atoi(p) < 65536)
-        s_port = (unsigned short)atoi(p);
+    (void)p;
+    port_from_env();
 #if defined(_WIN32)
     if (WSAStartup(MAKEWORD(2, 2), &wd) != 0)
         return -1;
@@ -1205,7 +1260,9 @@ int nvlink_open(const uint8_t mac[6])
         return -1;
     SetHandleInformation((HANDLE)s_sock, HANDLE_FLAG_INHERIT, 0);
 #endif
-    setsockopt(s_sock, SOL_SOCKET, SO_REUSEADDR, (const char *)&on, sizeof on);
+#if defined(_WIN32)
+    setsockopt(s_sock, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (const char *)&on, sizeof on);   /* one copy per port */
+#endif
     setsockopt(s_sock, SOL_SOCKET, SO_BROADCAST, (const char *)&on, sizeof on);
     {   /* A datagram to a closed port (a peer not started yet, xemu between
          * restarts) makes Windows fail the socket's next receive with
@@ -1220,11 +1277,16 @@ int nvlink_open(const uint8_t mac[6])
     memset(&me, 0, sizeof me);
     me.sin_family = AF_INET;
     me.sin_addr.s_addr = htonl(INADDR_ANY);
-    me.sin_port = htons(s_port);
-    if (bind(s_sock, (struct sockaddr *)&me, sizeof me) != 0) {
-        fprintf(stderr, "  [NVNET] cannot bind UDP port %u (error %d)\n", s_port, WSAGetLastError());
-        closesocket(s_sock); s_sock = INVALID_SOCKET;
-        return -1;
+    nvlink_instance();
+    for (;;) {
+        me.sin_port = htons((unsigned short)(s_port + s_inst));
+        if (bind(s_sock, (struct sockaddr *)&me, sizeof me) == 0) break;
+        if (s_inst + 1 >= INST_MAX) {
+            fprintf(stderr, "  [NVNET] cannot bind UDP port %u (error %d)\n", s_port + s_inst, WSAGetLastError());
+            closesocket(s_sock); s_sock = INVALID_SOCKET;
+            return -1;
+        }
+        s_inst++;                               /* taken since the probe: the next one */
     }
     static int ts_init;
     if (!ts_init) {
@@ -1258,7 +1320,7 @@ int nvlink_open(const uint8_t mac[6])
                                                                         : "RECOMP_NET_XEMU is not host:port, ignored");
         }
     }
-    fprintf(stderr, "  [NVNET] link: UDP port %u, %d destination(s):", s_port, s_ndest);
+    fprintf(stderr, "  [NVNET] link: UDP port %u, %d destination(s):", s_port + s_inst, s_ndest);
     for (i = 0; i < s_ndest; i++) {
         uint32_t a = ntohl(s_dest[i].sin_addr.s_addr);
         fprintf(stderr, " %u.%u.%u.%u", a >> 24, (a >> 16) & 255, (a >> 8) & 255, a & 255);
@@ -1387,6 +1449,7 @@ int nvlink_recv(uint8_t *frame, int max, int timeout_ms)
 #include <stdint.h>
 #include "nvnet_link.h"
 int  nvlink_open(const uint8_t mac[6]) { (void)mac; return -1; }
+int  nvlink_instance(void) { return 0; }
 void nvlink_send(const uint8_t *frame, int len) { (void)frame; (void)len; }
 int  nvlink_recv(uint8_t *frame, int max, int timeout_ms) { (void)frame; (void)max; (void)timeout_ms; return 0; }
 int  nvlink_last_from_xemu(void) { return 0; }

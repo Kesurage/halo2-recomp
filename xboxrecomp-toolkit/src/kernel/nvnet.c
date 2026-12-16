@@ -239,7 +239,7 @@ static uint8_t *guest(uint32_t phys, uint32_t bytes)
 }
 
 /* ---- identity ------------------------------------------------------------ */
-void xbox_ConsoleMac(uint8_t mac[6])
+static void console_mac_base(uint8_t mac[6])
 {
     const char *e = getenv("RECOMP_XBOX_MAC");
     unsigned v[6];
@@ -300,6 +300,22 @@ void xbox_ConsoleMac(uint8_t mac[6])
         for (i = 0; i < n; i++) h = (h ^ (uint8_t)name[i]) * 16777619u;
         mac[0] = 0x00; mac[1] = 0x50; mac[2] = 0xF2;
         mac[3] = (uint8_t)(h >> 16); mac[4] = (uint8_t)(h >> 8); mac[5] = (uint8_t)h;
+    }
+}
+
+/* A second copy on this PC (a server and a game, two games: nvlink_instance() > 0, its port 30740 was taken)
+ * gets its own MAC: the same PC name, EEPROM or MAC file would give both the same one, and each would drop the
+ * other's frames as its own coming back. RECOMP_XBOX_MAC is taken as given. */
+void xbox_ConsoleMac(uint8_t mac[6])
+{
+    int k;
+    console_mac_base(mac);
+    if (getenv("RECOMP_XBOX_MAC")) return;
+    k = nvlink_instance();
+    if (k > 0) {
+        mac[3] ^= 0xA5;
+        mac[4] ^= (uint8_t)(k * 0x3B);
+        mac[5] ^= (uint8_t)k;
     }
 }
 

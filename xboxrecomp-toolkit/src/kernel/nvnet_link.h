@@ -9,6 +9,9 @@
 /* Bind the UDP port and find where to send; mac is this console's, to drop
  * our own frames when they come back. 0 on success. */
 int  nvlink_open(const uint8_t mac[6]);
+/* Which copy of the game on this PC: 0 = the first (UDP port 30740, or RECOMP_NET_PORT), k = port + k, the first
+ * free one when another copy (a server and a game on one PC) holds the port. Probed once; nvlink_open binds it. */
+int  nvlink_instance(void);
 /* One frame, Ethernet header first, no FCS. */
 void nvlink_send(const uint8_t *frame, int len);
 /* Wait up to timeout_ms for one frame; its length, or 0. */

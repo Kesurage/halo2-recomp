@@ -86,6 +86,20 @@ target_compile_options(h2server PRIVATE -Wno-deprecated-declarations -Wno-int-co
 find_package(OpenSSL REQUIRED)
 target_link_libraries(h2server PRIVATE xboxrecomp OpenSSL::Crypto m pthread dl)
 
+# the server's web page and profile template, built in (h2_server.c writes them back when they are missing)
+set(H2_EMBED_DIR ${CMAKE_BINARY_DIR}/embed)
+add_custom_command(OUTPUT ${H2_EMBED_DIR}/h2_embed_webui.h
+    COMMAND ${CMAKE_COMMAND} -DIN=${H2_ROOT}/src/webui/index.html -DOUT=${H2_EMBED_DIR}/h2_embed_webui.h -DNAME=h2_embed_webui
+            -P ${H2_ROOT}/cmake/embed_file.cmake
+    DEPENDS ${H2_ROOT}/src/webui/index.html ${H2_ROOT}/cmake/embed_file.cmake)
+add_custom_command(OUTPUT ${H2_EMBED_DIR}/h2_embed_profile.h
+    COMMAND ${CMAKE_COMMAND} -DIN=${H2_ROOT}/linux-server/docker/profile-template/profile -DOUT=${H2_EMBED_DIR}/h2_embed_profile.h
+            -DNAME=h2_embed_profile -P ${H2_ROOT}/cmake/embed_file.cmake
+    DEPENDS ${H2_ROOT}/linux-server/docker/profile-template/profile ${H2_ROOT}/cmake/embed_file.cmake)
+file(MAKE_DIRECTORY ${H2_EMBED_DIR})
+target_sources(h2server PRIVATE ${H2_EMBED_DIR}/h2_embed_webui.h ${H2_EMBED_DIR}/h2_embed_profile.h)
+target_include_directories(h2server PRIVATE ${H2_EMBED_DIR})
+
 # H2_VULKAN: the PC renderer (src/gpu, unchanged) on Vulkan through a Direct3D 11 shim (src/gpu/vk), drawn when the
 # server runs with H2_GPU=1. Needs Vulkan headers/loader and glslang (HLSL front end). The Android experiment.
 option(H2_VULKAN "build the Vulkan renderer into h2server" OFF)
