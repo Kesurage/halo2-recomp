@@ -1,16 +1,24 @@
-﻿# Halo 2 static recompilation (Xbox to native Windows x64)
+﻿# Halo 2 static recompilation (Xbox to native Windows, Linux and Android)
 
 <a href="https://recomplauncher.com/game/halo2-recomp"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a>
 [![Install With Decomp Buddy](https://decompbuddy.com/install-button.svg)](https://decompbuddy.com/games/halo-2-halo-2-recomp-xbox?install)
 
-A static recompilation of the original Xbox Halo 2 into a native Windows x64 program,
-built on the xboxrecomp toolkit. The x86 game code is lifted to C, and a reimplemented
-Xbox kernel, NV2A GPU (Direct3D 11 backend), APU and USB stack run it on a PC.
+A static recompilation of the original Xbox Halo 2 into native programs for Windows x64,
+Linux (including the Steam Deck) and Android, built on the xboxrecomp toolkit. The x86 game
+code is lifted to C, and a reimplemented Xbox kernel, NV2A GPU (Direct3D 11 on Windows, Vulkan
+on Linux and Android), APU and USB stack run it.
 
-**Version 1.2.0** is out: get `Halo2-Recomp-Setup-1.2.0.exe` (an installer) or
-`Halo2-Recomp-v1.2.0-Windows-x64.zip` (unpack and play) from
-[Releases](https://github.com/dalves408/halo2-recomp/releases/latest), or install it with
-RecompLauncher or Decomp Buddy (badges above). The optional
+**Version 1.2.2** is out, from
+[Releases](https://github.com/dalves408/halo2-recomp/releases/latest):
+
+| Platform | Download |
+| --- | --- |
+| Windows | `Halo2-Recomp-Setup-1.2.2.exe` (installer) or `Halo2-Recomp-v1.2.2-Windows-x64.zip` (unpack and play), or RecompLauncher / Decomp Buddy (badges above) |
+| Linux, Steam Deck | `Halo2-Recomp-1.2.2-x86_64.AppImage` ([below](#linux-and-steam-deck)) |
+| Android | `Halo2-Recomp-1.2.2-Android-arm64.apk` ([below](#android)) |
+| Dedicated server | Windows: `h2server.exe` in the game; Linux and Raspberry Pi AppImages, Docker and Unraid ([below](#dedicated-server)) |
+
+The optional
 [hi-res texture pack v3](https://github.com/dalves408/halo2-recomp/releases/tag/textures-3) is a
 separate download (below).
 
@@ -65,6 +73,46 @@ difference between the disc's executables and the update's.
   needs no disc again. RecompLauncher installs every update itself: started by it, or in a folder
   it installed, the game's own update check is off. Its Big Picture mode always starts the game
   fullscreen.
+
+## Linux and Steam Deck
+
+`Halo2-Recomp-1.2.2-x86_64.AppImage` is Setup and the game in one file (64-bit Linux with
+Vulkan; from 1.2.2). Make it executable (`chmod +x`, or Properties > Permissions) and start it.
+
+- **Setup window:** it sets the game up from your Halo 2 disc image (and the Map Pack disc image,
+  if you have it) into a folder you choose. Disc images beside the AppImage are found by
+  themselves. It can also add Halo 2 to the application menu and to Steam (Library >
+  Non-Steam, with its artwork), and install the hi-res texture pack. With no desktop it installs
+  into its own folder with no questions; `--help` lists the options.
+- **Settings:** **F1**, or **View + Menu** (BACK + START) on a controller and the Steam Deck. The
+  menu matches the Windows one: render scale, mouse aim and sensitivity, key bindings, button
+  prompts, draw distance and the rest. The keyboard layout is the same as on Windows, and **ESC**
+  asks before quitting (a campaign is saved first).
+- **Steam Deck:** it plays in Game Mode and in Desktop Mode. In Desktop Mode, Steam's desktop
+  layout also turns controller presses into keys; the game drops those copies, so menus don't
+  skip. A gear in the corner of the touch screen opens the settings.
+- **System Link over the internet or a VPN:** put the server's or the other PC's address, one
+  line, in `data/server_address.txt` in the game folder.
+
+<p>
+<img src="docs/screenshots/linux-setup.png" alt="The Linux Setup window's options page" width="49%">
+<img src="docs/screenshots/linux-settings.png" alt="The settings menu on Linux, Controls tab" width="49%">
+</p>
+
+## Android
+
+`Halo2-Recomp-1.2.2-Android-arm64.apk`, for 64-bit Android with Vulkan (from 1.2.2). A controller
+is recommended; on-screen touch controls are there too (double-tap the screen to fire).
+
+- **First start:** choose your Halo 2 disc image, and the Map Pack disc image if you have it (put
+  them in Downloads). The game is set up on the device, or on a removable SD card where the game
+  files are.
+- **Settings:** **Back**, or **Back + Start** on a controller: resolution, 60 fps, the FPS
+  display, the hi-res texture pack (installed from the menu) and a **Server address** for System
+  Link over the internet or a VPN.
+- System Link plays with the PC builds and the dedicated server.
+
+<img src="docs/screenshots/android-touch.png" alt="Android: the title screen with the on-screen touch controls" width="60%">
 
 ## Settings
 
@@ -393,9 +441,33 @@ playlist. Players join it from **System Link** like any game, including xemu, Xb
   `min_players`, `start_delay`, `countdown`, `shuffle`, `bots` (0-3 bots that fill the lobby
   and leave to make room, up to `bot_limit`) and a `[playlist]` of
   `<n>=<game type> | <map> [| score=N] [| time=M]` lines.
-- A web page (`[web]` `port`, default 8080, and a `password`, required) shows the lobby and
-  players, edits the playlist, kicks or bans players and restarts the server. A device signs in
-  once and stays signed in.
+- A web page (`[web]` `port`, default 8080) shows the lobby and players, edits the playlist,
+  kicks or bans players and restarts the server. With no password set yet, the first visit
+  from your own network asks you to create one. A device signs in once and stays signed in.
+- The server and a game copy can run on the same PC and play together (from 1.2.2).
+
+### Raspberry Pi LCD screen (optional)
+
+A Raspberry Pi with the [Waveshare 1.3inch LCD HAT](https://www.waveshare.com/wiki/1.3inch_LCD_HAT)
+(240x240, a joystick and three keys) can show the server's status and run it without a
+computer (from 1.2.2). It is **off unless you ask for it**: install with
+`--install-service --lcd`, or run that line again on an installed server (it turns SPI on and lets
+the server use it).
+
+- **Dashboard:** the map and game type, what's next, players, bots and matches played, the
+  countdown, and the address of the web page. Joystick up/down shows the scores (or the lobby)
+  and the machine: CPU, temperature, memory, disk, uptime, LAN and Tailscale addresses.
+- **Menus (KEY1):** a quick map change, the match, the playlist, players and bans, bots, server
+  settings, the screen, restart and shutdown. Viewing is open to anyone; every change asks for an
+  admin PIN (four joystick directions), set the first time.
+- **KEY2** goes back, **KEY3** goes home and locks the admin menus; on the dashboard it turns the
+  screen off. Settings: `server.ini` `[lcd]` (`rotate=180` for a HAT mounted upside down,
+  `timeout=` seconds before the screen turns off).
+
+<img src="docs/screenshots/lcd-hat.png" alt="The LCD HAT screens: lobby status, scores, the machine, and the menu" width="100%">
+
+The pictures are the server's own drawing code, rendered at twice the HAT's size with sample
+lobby data.
 
 ## System Link over a VPN
 
