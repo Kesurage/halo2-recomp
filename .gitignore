@@ -54,6 +54,7 @@ pkg-*/
 backup-*/
 shots*/
 screenshots/
+!docs/screenshots/
 scratch-*/
 *.log
 *.rdc
