@@ -32,6 +32,7 @@
 #include "../src/gpu/vk/vk_overlay.h"
 #include "menu_font.h"
 #include "keybinds.h"
+#include "../src/h2_lang.h"     /* T(): the menu's text in the Language setting's language (h2_lang.c) */
 #include <dirent.h>
 #include <stddef.h>
 #include <sys/stat.h>
@@ -104,18 +105,23 @@ static const Text TEXTS[] = {
       "games (controller only there)." },
     { "mouse_sens", "Mouse sensitivity", "How far the view turns for each movement of the mouse." },
     { "mouse_invert", "Invert mouse", "Moving the mouse up looks down." },
+    { "language", "Language",
+      "The game's text and this menu. The menu changes at once, the game's text the next time the game starts. "
+      "The voices are your disc's own." },
 };
 /* each tab's settings, in order (names: settings.txt's); "*fullscreen" and "*gear" are the window and touch rows */
 static const char *const TAB_ROWS[TAB_COUNT][8] = {
     { "resolution", "*fullscreen", "frame_rate", "show_fps", "cutscene_fill" },
     { "hires_textures", "anisotropy", "smooth_motion", "motion_blur", "draw_distance" },
-    { "fov", "center_crosshair", "button_prompts", "*gear" },
+    { "fov", "center_crosshair", "button_prompts", "language", "*gear" },
     { "mouse_aim", "mouse_sens", "mouse_invert" },
 };
 static const int PROMPT_ORDER[] = { 0, 1, 2, 5, 3, 6, 4 };
 static const char *const PROMPT_NAMES[] = { "Match device", "Xbox", "PlayStation 4", "Switch Pro", "Keyboard",
                                             "PlayStation 5", "Joy-Con" };
-static const int SENS_ORDER[] = { 25, 50, 75, 100, 125, 150, 200, 250, 300, 400, 500 };
+/* settings.txt's language: h2_lang.h's order */
+#define LANG_NAMES h2_lang_name          /* each language's own name (h2_lang.c) */
+static const int SENS_ORDER[] ={ 25, 50, 75, 100, 125, 150, 200, 250, 300, 400, 500 };
 static const int ANISO_ORDER[] = { 1, 2, 4, 8, 16 };
 /* the one-time firewall question (firewall_linux.c) */
 int h2_fw_blocked(void);
@@ -184,7 +190,7 @@ static void rows_build(void)
     s_rows[s_nrows++].kind = R_QUIT;
 }
 
-static const Text *row_text(int r)
+static const Text *row_text_en(int r)
 {
     static Text key;
     static char help[200];
@@ -194,20 +200,32 @@ static const Text *row_text(int r)
     if (s_rows[r].kind == R_KEYS_RESET) return &T_KEYS_RESET;
     if (s_rows[r].kind == R_KEY) {
         const KbAction *a = &kb_actions[s_rows[r].setting];
-        key.label = a->label;
+        key.label = T(a->label);
         if (s_listen)
-            snprintf(help, sizeof help, "Press a key, a mouse button or the wheel for \"%s\". Esc cancels, Delete "
-                     "clears the key.", a->label);
+            snprintf(help, sizeof help, T("Press a key, a mouse button or the wheel for \"%s\". Esc cancels, Delete "
+                     "clears the key."), T(a->label));
         else if (s_key_note[0])
             snprintf(help, sizeof help, "%s", s_key_note);
         else
-            snprintf(help, sizeof help, "%s%s%s. Enter or A sets the chosen key (left and right choose one of the "
-                     "three), Delete clears it. Mouse buttons and the wheel count while Mouse aim is on.",
-                     a->section ? a->section : "Keys", a->dual ? ": " : "", a->dual ? a->dual : "");
+            snprintf(help, sizeof help, T("%s%s%s. Enter or A sets the chosen key (left and right choose one of the "
+                     "three), Delete clears it. Mouse buttons and the wheel count while Mouse aim is on."),
+                     T(a->section ? a->section : "Keys"), a->dual ? ": " : "", a->dual ? T(a->dual) : "");
         key.help = help;
         return &key;
     }
     return s_rows[r].kind == R_CLOSE ? &T_CLOSE : &T_QUIT;
+}
+
+/* row r's name and help in the menu's language */
+static const Text *row_text(int r)
+{
+    static Text t;
+    const Text *e = row_text_en(r);
+    if (!e) return NULL;
+    t.name = e->name;
+    t.label = T(e->label);
+    t.help = T(e->help);
+    return &t;
 }
 
 static void value_text(int r, char *out, size_t n)
@@ -215,20 +233,21 @@ static void value_text(int r, char *out, size_t n)
     int v, lo, hi, step;
     const char *name;
     out[0] = 0;
-    if (s_rows[r].kind == R_FULLSCREEN) { snprintf(out, n, "%s", app_linux_fullscreen(-1) > 0 ? "On" : "Off"); return; }
-    if (s_rows[r].kind == R_GEAR) { snprintf(out, n, "%s", app_menu_value("touch_gear") ? "On" : "Off"); return; }
+    if (s_rows[r].kind == R_FULLSCREEN) { snprintf(out, n, "%s", app_linux_fullscreen(-1) > 0 ? T("On") : T("Off")); return; }
+    if (s_rows[r].kind == R_GEAR) { snprintf(out, n, "%s", app_menu_value("touch_gear") ? T("On") : T("Off")); return; }
     if (s_rows[r].kind != R_SETTING) return;
     name = app_menu_setting(s_rows[r].setting, &v, &lo, &hi, &step);
     if (!strcmp(name, "resolution")) {
-        if (v == 1) snprintf(out, n, "Match display (%.2fx)", app_menu_match_display_x100() / 100.0);
+        if (v == 1) snprintf(out, n, T("Match display (%.2fx)"), app_menu_match_display_x100() / 100.0);
         else if (v >= 2 && !(v & 1)) snprintf(out, n, "%d.5x", v / 2);     /* 2 = 1.5x, 4 = 2.5x ... */
         else snprintf(out, n, "%dx", v >= 2 ? (v + 1) / 2 : 1);          /* 0 = 1x, 3 = 2x ... 9 = 5x */
     } else if (!strcmp(name, "frame_rate")) snprintf(out, n, "%d fps", v ? 60 : 30);
-    else if (!strcmp(name, "fov")) snprintf(out, n, "%d\xB0", v);
-    else if (!strcmp(name, "anisotropy")) { if (v < 2) snprintf(out, n, "Off"); else snprintf(out, n, "%dx", v); }
+    else if (!strcmp(name, "fov")) snprintf(out, n, "%d\xC2\xB0", v);
+    else if (!strcmp(name, "anisotropy")) { if (v < 2) snprintf(out, n, "%s", T("Off")); else snprintf(out, n, "%dx", v); }
     else if (!strcmp(name, "draw_distance") || !strcmp(name, "mouse_sens")) snprintf(out, n, "%d%%", v);
-    else if (!strcmp(name, "button_prompts")) snprintf(out, n, "%s", v >= 0 && v <= 6 ? PROMPT_NAMES[v] : "?");
-    else if (lo == 0 && hi == 1) snprintf(out, n, "%s", v ? "On" : "Off");
+    else if (!strcmp(name, "button_prompts")) snprintf(out, n, "%s", v >= 0 && v <= 6 ? T(PROMPT_NAMES[v]) : "?");
+    else if (!strcmp(name, "language")) snprintf(out, n, "%s", v >= 0 && v <= 7 ? LANG_NAMES[v] : "?");
+    else if (lo == 0 && hi == 1) snprintf(out, n, "%s", v ? T("On") : T("Off"));
     else snprintf(out, n, "%d", v);
 }
 
@@ -311,37 +330,65 @@ static void chamfer(int x0, int y0, int x1, int y1, int cut, uint32_t inside, ui
         }
 }
 
+/* the glyph for code point c (mf_glyphs is sorted by code: Latin-1, then the letters the translations use) */
 static const MfGlyph *glyph(unsigned c)
 {
-    if (c >= 32 && c <= 126) return &mf_glyphs[c - 32];
-    if (c >= 160 && c <= 255) return &mf_glyphs[95 + c - 160];
+    int lo = 0, hi = (int)(sizeof mf_glyphs / sizeof mf_glyphs[0]) - 1;
+    while (lo <= hi) {
+        int mid = (lo + hi) / 2;
+        if (mf_glyphs[mid].code == c) return &mf_glyphs[mid];
+        if (mf_glyphs[mid].code < c) lo = mid + 1;
+        else hi = mid - 1;
+    }
     return &mf_glyphs['?' - 32];
 }
+
+/* the next code point of UTF-8 text (the menu's text and the translations, h2_lang.c, are UTF-8); a stray byte
+ * counts as itself */
+static unsigned utf8_next(const char **ps)
+{
+    const unsigned char *s = (const unsigned char *)*ps;
+    unsigned c = s[0];
+    int n = c >= 0xF0 ? 3 : c >= 0xE0 ? 2 : c >= 0xC0 ? 1 : 0, i;
+    for (i = 1; i <= n; i++)
+        if ((s[i] & 0xC0) != 0x80) { n = 0; break; }
+    if (n) {
+        c &= 0x3F >> n;
+        for (i = 1; i <= n; i++) c = (c << 6) | (s[i] & 0x3F);
+    }
+    *ps += n + 1;
+    return c;
+}
+
+/* Chinese, Japanese and Korean letters: a line may break before any of them (they use no spaces) */
+static int cjk(unsigned c) { return c >= 0x2E80 && !(c >= 0xFF01 && c <= 0xFF0F); }
 
 /* the text's width at size px (the line's height) */
 static float text_w(const char *s, float px)
 {
     float w = 0, k = px / MF_PX;
-    for (; *s; s++) w += glyph((unsigned char)*s)->adv4 * 0.25f * k;
+    while (*s) w += glyph(utf8_next(&s))->adv4 * 0.25f * k;
     return w;
 }
 
-/* the glyphs scaled from 48 px: each target pixel averages the source area it covers (a box filter) */
+/* the glyphs scaled from 48 px (CJK: from 32 px, a bitmap pixel is g->q / 2 units): each target pixel averages the
+ * source area it covers (a box filter) */
 static float text(float x, int top, const char *s, float px, uint32_t c)
 {
     float k = px / MF_PX;
-    for (; *s; s++) {
-        const MfGlyph *g = glyph((unsigned char)*s);
+    while (*s) {
+        const MfGlyph *g = glyph(utf8_next(&s));
         if (g->w && g->h) {
+            float kb = k * g->q * 0.5f;                 /* target pixels per bitmap pixel */
             float gx = x + g->x * k, gy = top + g->y * k;
             int tx0 = (int)floorf(gx), ty0 = (int)floorf(gy);
-            int tx1 = (int)ceilf(gx + g->w * k), ty1 = (int)ceilf(gy + g->h * k);
+            int tx1 = (int)ceilf(gx + g->w * kb), ty1 = (int)ceilf(gy + g->h * kb);
             int tx, ty;
             const uint8_t *bits = mf_bits + g->off;
             for (ty = ty0; ty < ty1; ty++)
                 for (tx = tx0; tx < tx1; tx++) {
                     /* source rectangle of this target pixel */
-                    float sx0 = (tx - gx) / k, sy0 = (ty - gy) / k, sx1 = (tx + 1 - gx) / k, sy1 = (ty + 1 - gy) / k;
+                    float sx0 = (tx - gx) / kb, sy0 = (ty - gy) / kb, sx1 = (tx + 1 - gx) / kb, sy1 = (ty + 1 - gy) / kb;
                     int ix0 = (int)floorf(sx0), iy0 = (int)floorf(sy0), ix1 = (int)ceilf(sx1), iy1 = (int)ceilf(sy1);
                     float sum = 0, area = 0;
                     int ix, iy;
@@ -366,16 +413,23 @@ static float text(float x, int top, const char *s, float px, uint32_t c)
 /* words wrapped into the width; returns the lines drawn */
 static int text_wrap(int x, int top, int width, const char *s, float px, uint32_t c, int line_h, int max_lines)
 {
-    char line[256];
+    char line[512];
     int lines = 0;
     while (*s && lines < max_lines) {
-        size_t n = 0, last_space = 0;
-        while (s[n] && n < sizeof line - 1) {
-            memcpy(line, s, n + 1);
-            line[n + 1] = 0;
-            if (s[n] == ' ') last_space = n;
-            if (text_w(line, px) > width && last_space) { n = last_space; break; }
-            n++;
+        /* whole letters (UTF-8) until the line is too wide; it breaks at the last space, or before the last CJK
+         * letter (those use no spaces) */
+        size_t n = 0, brk = 0;
+        while (s[n]) {
+            const char *p = s + n;
+            unsigned cp = utf8_next(&p);
+            size_t next = (size_t)(p - s);
+            if (next >= sizeof line) break;
+            if (cp == ' ') brk = n;
+            else if (cjk(cp) && n) brk = n;
+            memcpy(line, s, next);
+            line[next] = 0;
+            if (text_w(line, px) > width && brk) { n = brk; break; }
+            n = next;
         }
         memcpy(line, s, n);
         line[n] = 0;
@@ -425,20 +479,20 @@ static volatile int s_quitting; /* yes was said: saving the campaign, then the g
 static void draw_prompt_box(int bx, int by, int bw, int bh)
 {
     int fw = s_quit == 3, big = fw, i;
-    const char *q = fw ? "Allow System Link through the firewall?" : "Quit Halo 2?";
+    const char *q = fw ? T("Allow System Link through the firewall?") : T("Quit Halo 2?");
     chamfer(bx, by, bx + bw, by + bh, U(18), C_PANEL, C_LIT_EDGE, U(2) > 0 ? U(2) : 1);
     text(bx + (bw - text_w(q, (float)U(26))) / 2, by + U(22), q, (float)U(26), C_WHITE);
     if (fw) {
         char m[240];
-        snprintf(m, sizeof m, "This PC's firewall (%s) blocks the answers of other machines, so their System Link "
-                 "games and servers do not show here. Yes opens UDP port 30740 for the game.", h2_fw_tool());
+        snprintf(m, sizeof m, T("This PC's firewall (%s) blocks the answers of other machines, so their System Link "
+                 "games and servers do not show here. Yes opens UDP port 30740 for the game."), h2_fw_tool());
         text_wrap(bx + U(30), by + U(66), bw - U(60), m, (float)U(17), C_TEXT, U(23), 3);
     } else if (s_quit_only) {
-        const char *m = "A campaign saves first.";
+        const char *m = T("A campaign saves first.");
         text(bx + (bw - text_w(m, (float)U(16))) / 2, by + U(58), m, (float)U(16), C_DIM);
     }
     for (i = 0; i < 2; i++) {
-        const char *s = i ? (fw ? "YES, ALLOW" : "YES") : "NO";
+        const char *s = i ? (fw ? T("YES, ALLOW") : T("YES")) : T("NO");
         int w = U(big ? 180 : 140), x0 = bx + bw / 2 + (i ? U(20) : -U(20) - w);
         int y0 = by + bh - U(78), on = s_quit_yes == i;
         chamfer(x0, y0, x0 + w, y0 + U(44), U(8), on ? C_LIT : C_HELP_BG, on ? C_LIT_EDGE : C_EDGE,
@@ -501,7 +555,7 @@ static void draw_menu(void)
     }
 
     /* title */
-    text((float)U(40), U(22), "SETTINGS", (float)U(36), C_WHITE);
+    text((float)U(40), U(22), T("SETTINGS"), (float)U(36), C_WHITE);
     {
         const char *s = "HALO 2 RECOMP";
         text(pw - U(40) - text_w(s, (float)U(18)), U(34), s, (float)U(18), C_DIM);
@@ -516,8 +570,8 @@ static void draw_menu(void)
             float px = (float)U(18);
             chamfer(x0, tab_top, x1, tab_top + tab_h, U(8), on ? C_LIT : C_HELP_BG, on ? C_LIT_EDGE : C_EDGE,
                     U(1.5f) > 0 ? U(1.5f) : 1);
-            text(x0 + (x1 - x0 - text_w(TAB_NAMES[i], px)) / 2, tab_top + (tab_h - (int)(px * 1.17f)) / 2,
-                 TAB_NAMES[i], px, on ? C_YELLOW : C_TEXT);
+            text(x0 + (x1 - x0 - text_w(T(TAB_NAMES[i]), px)) / 2, tab_top + (tab_h - (int)(px * 1.17f)) / 2,
+                 T(TAB_NAMES[i]), px, on ? C_YELLOW : C_TEXT);
             s_hit_tab[i][0] = x0; s_hit_tab[i][1] = tab_top; s_hit_tab[i][2] = x1; s_hit_tab[i][3] = tab_top + tab_h;
         }
     }
@@ -544,7 +598,7 @@ static void draw_menu(void)
                 int a = x0 + k * (sw + gap), on = sel && k == s_col;
                 char name[48];
                 const char *key = kb_slot(&s_km, s_rows[r].setting, k);
-                if (on && s_listen) snprintf(name, sizeof name, "press a key");
+                if (on && s_listen) snprintf(name, sizeof name, "%s", T("press a key"));
                 else if (key) kb_display(key, name, sizeof name);
                 else snprintf(name, sizeof name, "-");
                 chamfer(a, top + U(3), a + sw, top + row_h - U(7), U(5), on ? RGB(30, 96, 170) : C_HELP_BG,
@@ -583,8 +637,8 @@ static void draw_menu(void)
         chamfer(U(32), top, pw - U(32), bot, U(8), C_HELP_BG, C_HELP_EDGE, U(1.5f) > 0 ? U(1.5f) : 1);
         t = s_quit ? NULL : row_text(s_sel);
         text_wrap(U(46), top + U(10), pw - U(92),
-                  t ? t->help : s_quit == 3 ? (s_quit_yes ? "Your system asks for your password (a window may open behind the "
-                                   "game), then System Link games from other machines show up." : s_fw_no_help)
+                  t ? t->help : s_quit == 3 ? (s_quit_yes ? T("Your system asks for your password (a window may open behind the "
+                                   "game), then System Link games from other machines show up.") : s_fw_no_help)
                   : "",
                   (float)U(17), C_DIM, U(23), 2);
     }
@@ -592,11 +646,11 @@ static void draw_menu(void)
     /* the prompts */
     {
         int top = ph - U(44), size = U(26), x = U(40);
-        x = prompt(x, top, size, "A", RGB(60, 160, 60), "Enter", s_quit ? "Select" : "Change");
-        x = prompt(x, top, size, "B", RGB(190, 50, 40), "Esc", s_quit ? "Back" : "Close");
+        x = prompt(x, top, size, "A", RGB(60, 160, 60), "Enter", s_quit ? T("Select") : T("Change"));
+        x = prompt(x, top, size, "B", RGB(190, 50, 40), "Esc", s_quit ? T("Back") : T("Close"));
         if (!s_quit) {
-            text((float)x, top + (int)(size * 0.14f), s_keyboard_style ? "Arrows: move and change   Tab: tabs" :
-                 "D-pad: move and change   LB/RB: tabs", size * 0.66f, C_DIM);
+            text((float)x, top + (int)(size * 0.14f), s_keyboard_style ? T("Arrows: move and change   Tab: tabs") :
+                 T("D-pad: move and change   LB/RB: tabs"), size * 0.66f, C_DIM);
         }
     }
 
@@ -725,19 +779,19 @@ static int build_overlay(uint32_t sw, uint32_t sh, VkrOverlay *o)
         memset(s_px, 0, (size_t)w * h * 4);
         chamfer(0, 0, (int)w, (int)h, U(22), C_PANEL, C_BAND_EDGE, U(2) > 1 ? U(2) : 2);
         {
-            const char *t = "PREPARING SHADERS";
+            const char *t = T("PREPARING SHADERS");
             text((w - text_w(t, (float)U(28))) / 2, U(18), t, (float)U(28), C_WHITE);
-            t = "Building shaders so the game plays smoothly.";
+            t = T("Building shaders so the game plays smoothly.");
             text((w - text_w(t, (float)U(17))) / 2, U(62), t, (float)U(17), C_TEXT);
         }
         bx0 = U(40); bx1 = (int)w - U(40); by = U(96);
         fill(bx0, by, bx1, by + U(22), RGB(16, 44, 86));
         fillx = total > 0 ? bx0 + (int)((double)(bx1 - bx0) * done / total) : bx0;
         fill(bx0, by, fillx, by + U(22), C_CYAN);
-        snprintf(line, sizeof line, "%d of %d", done, total);
+        snprintf(line, sizeof line, T("%d of %d"), done, total);
         text((w - text_w(line, (float)U(17))) / 2, U(126), line, (float)U(17), C_WHITE);
         {
-            const char *t = "First start only. B or Esc: play now, the rest builds behind.";
+            const char *t = T("First start only. B or Esc: play now, the rest builds behind.");
             text((w - text_w(t, (float)U(14))) / 2, (int)h - U(40), t, (float)U(14), C_DIM);
         }
         s_px = keep; s_w = kw; s_h = kh; s_u = ku;
@@ -832,10 +886,10 @@ static int hint_overlay(uint32_t sw, uint32_t sh, VkrOverlay *o)
         SDL_JoystickID *ids = SDL_GetGamepads(&pads);
         SDL_free(ids);
         snprintf(s_hint_line[0], sizeof s_hint_line[0], "%s", pads > 0 || s_has_touch == 1 ?
-                 "SETTINGS: press VIEW + MENU together (BACK + START)" : "SETTINGS: press F1");
+                 T("SETTINGS: press VIEW + MENU together (BACK + START)") : T("SETTINGS: press F1"));
         snprintf(s_hint_line[1], sizeof s_hint_line[1], "%s", s_has_touch == 1 && app_menu_value("touch_gear") ?
-                 "or tap the screen, then the gear in the top right corner" :
-                 pads > 0 ? "or F1 on the keyboard" : "");
+                 T("or tap the screen, then the gear in the top right corner") :
+                 pads > 0 ? T("or F1 on the keyboard") : "");
         dirty = 1;
     }
     {   /* as wide as its text */
@@ -926,7 +980,7 @@ static void keys_save(void)
     char root[2048];
     install_root(root, sizeof root);
     if (!kb_save(root, &s_km))
-        snprintf(s_key_note, sizeof s_key_note, "The keys could not be saved (data/keymap.ini).");
+        snprintf(s_key_note, sizeof s_key_note, "%s", T("The keys could not be saved (data/keymap.ini)."));
     linux_keys_changed();
 }
 
@@ -938,8 +992,8 @@ static void key_bind_vk(int vk)
     s_listen = 0;
     s_dirty = 1;
     if (!name) {
-        snprintf(s_key_note, sizeof s_key_note, "That key cannot be set (F1 opens this menu; Esc is the quit "
-                 "prompt). Choose another.");
+        snprintf(s_key_note, sizeof s_key_note, "%s", T("That key cannot be set (F1 opens this menu; Esc is the quit "
+                 "prompt). Choose another."));
         return;
     }
     s_key_note[0] = 0;
@@ -947,7 +1001,7 @@ static void key_bind_vk(int vk)
     if (from >= 0 && from != action) {
         char shown[48];
         kb_display(name, shown, sizeof shown);
-        snprintf(s_key_note, sizeof s_key_note, "%s was taken off \"%s\".", shown, kb_actions[from].label);
+        snprintf(s_key_note, sizeof s_key_note, T("%s was taken off \"%s\"."), shown, T(kb_actions[from].label));
     }
     keys_save();
     fprintf(stderr, "[MENU] key %s for \"%s\"\n", name, kb_actions[action].label);
@@ -970,7 +1024,7 @@ static void keys_reset(void)
     unlink(p);
     keys_load();
     linux_keys_changed();
-    snprintf(s_key_note, sizeof s_key_note, "Every key is back to the defaults.");
+    snprintf(s_key_note, sizeof s_key_note, "%s", T("Every key is back to the defaults."));
     fprintf(stderr, "[MENU] keys reset to the defaults\n");
     s_dirty = 1;
 }
@@ -1239,8 +1293,8 @@ static int linux_menu_ask_firewall(void)
     int shown = 0;
     pthread_mutex_lock(&s_lock);
     if (!s_open && !s_releasing && !s_bld_showing && !s_quitting) {
-        snprintf(s_fw_no_help, sizeof s_fw_no_help, "Other machines' games will not show. To allow it later, in a "
-                 "terminal: %s", h2_fw_command());
+        snprintf(s_fw_no_help, sizeof s_fw_no_help, T("Other machines' games will not show. To allow it later, in a "
+                 "terminal: %s"), h2_fw_command());
         open_menu();
         s_quit = 3;
         s_quit_yes = 1;

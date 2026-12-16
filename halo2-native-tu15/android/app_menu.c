@@ -12,6 +12,7 @@
 #include <string.h>
 #include <stdint.h>
 #include <stddef.h>
+#include "h2_lang.h"      /* h2_tr_set: the menus' text follows the Language setting */
 #ifdef __ANDROID__
 #include <SDL.h>
 #else
@@ -52,6 +53,10 @@ typedef struct { const char *name; int value, lo, hi, step; } Setting;
 /* show_fps: the frame rate in the top left corner (MainActivity's text over the game, from nativeFrameCount).
  * bot: the companion bot drives this device's player (h2_bot.c, bot_allowed reads g_app_bot); on writes
  * data/bot.txt with the order "auto" when there is none. env.txt's H2_BOT sets it at the start (a test). */
+/* language (issue #31): the game's text, as the PC's Language setting (h2_lang.h's order: 0 English, 1 Japanese,
+ * 2 German, 3 French, 4 Spanish, 5 Italian, 6 Korean, 7 Chinese). Halo 2 reads the console's language at its start,
+ * which the toolkit answers from RECOMP_XC_LANGUAGE (the Xbox number, the index + 1), so a change applies at the
+ * next start. A RECOMP_XC_LANGUAGE in env.txt (a test) wins. The voices are the disc's own. */
 /* touch_controls (the user, 2026-12-15): the on-screen controls (MainActivity's TouchPad, app_touch.c) on or off;
  * on, they still step aside while a controller is used and come back at the next touch. touch_opacity 10-100 %,
  * touch_size 60-160 %, touch_look: how far a look finger turns the view (100 = 0.25 degrees per dp). Android only:
@@ -59,7 +64,7 @@ typedef struct { const char *name; int value, lo, hi, step; } Setting;
 /* touch_gear, settings_hint (the user, 2026-12-15; the Linux game, linux_menu.c, kept but not rows here): a tap on a
  * touchscreen shows a gear that opens the menu (its own row in the Linux menu when there is a touchscreen); the
  * "how to open the settings" hint was shown once. */
-enum { S_RES, S_FPS, S_SHOWFPS, S_HIRES, S_FOV, S_CROSS, S_BLUR, S_CUT, S_BOT, S_SHARE,
+enum { S_RES, S_FPS, S_SHOWFPS, S_HIRES, S_FOV, S_CROSS, S_BLUR, S_CUT, S_BOT, S_SHARE, S_LANG,
        S_TOUCH, S_TOUCH_ALPHA, S_TOUCH_SIZE, S_TOUCH_LOOK, S_COUNT, S_ASKED = S_COUNT, S_GEAR, S_HINT,
        S_MOUSE, S_MSENS, S_MINV, S_DRAW, S_PROMPTS, S_SMOOTH, S_ANISO, S_ALL };
 /* The Linux game's rows of the PC's F1 menu (the user, 2026-12-15: "match the Windows version"; kept but not
@@ -83,6 +88,7 @@ static Setting s_set[S_ALL] = {
     { "cutscene_fill", 1, 0, 1, 1 },
     { "bot", 0, 0, 1, 1 },
     { "share_shaders", 0, 0, 1, 1 },
+    { "language", 0, 0, 7, 1 },
     { "touch_controls", 1, 0, 1, 1 },
     { "touch_opacity", 50, 10, 100, 10 },
     { "touch_size", 100, 60, 160, 10 },
@@ -214,6 +220,17 @@ static void apply(int id, int boot)
     case S_CROSS: g_h2_center_crosshair = v; break;
     case S_BLUR: halo2_gpu_set_motion_blur(v); break;
     case S_CUT: g_app_cutscene_fill = v; break;
+    case S_LANG:
+        h2_tr_set(v);                           /* the menu's own text: at once */
+        if (boot) {
+            char n[4];
+            snprintf(n, sizeof n, "%d", v + 1);
+            if (!getenv("RECOMP_XC_LANGUAGE")) setenv("RECOMP_XC_LANGUAGE", n, 1);
+            fprintf(stderr, "[MENU] language %d (console language %s)\n", v, getenv("RECOMP_XC_LANGUAGE"));
+        } else {
+            fprintf(stderr, "[MENU] language %d: the menu now, the game's text from the next start\n", v);
+        }
+        break;
     case S_BOT:
         if (v) {    /* the order file the bot reads (bot_path: <H2_DIR>/data/bot.txt); kept when there is one */
             char p[1100];
@@ -604,6 +621,20 @@ JNIEXPORT void JNICALL Java_org_halo2recomp_game_MainActivity_nativeSettingSet(J
             fprintf(stderr, "[MENU] %s = %d\n", k, s_set[i].value);
         }
     (*env)->ReleaseStringUTFChars(env, name, k);
+}
+
+/* the menu's text in the Language setting's language (h2_lang.c's table); NULL keeps the English */
+JNIEXPORT jstring JNICALL Java_org_halo2recomp_game_MainActivity_nativeTr(JNIEnv *env, jclass c, jstring en)
+{
+    const char *k = en ? (*env)->GetStringUTFChars(env, en, NULL) : NULL;
+    const char *t;
+    jstring out = NULL;
+    (void)c;
+    if (!k) return NULL;
+    t = h2_tr(k);
+    if (t != k) out = (*env)->NewStringUTF(env, t);
+    (*env)->ReleaseStringUTFChars(env, en, k);
+    return out;
 }
 
 JNIEXPORT void JNICALL Java_org_halo2recomp_game_MainActivity_nativeQuitGame(JNIEnv *env, jclass c)

@@ -41,6 +41,11 @@ public class MainActivity extends SDLActivity {
     static native void nativeQuitGame();
     static native String nativeServerAddress();
     static native void nativeServerAddressSet(String addr);
+    static native String nativeTr(String en);
+    /* the text in the Language setting's language (the game's table, h2_lang.c); the English when it has none */
+    static String tr(String en) {
+        try { String t = nativeTr(en); return t != null ? t : en; } catch (Throwable e) { return en; }
+    }
     /* app_texpack.c: the hi-res texture pack installer (TexturePackJob) */
     static native String nativeTexPackParts();
     static native String nativeInstallDir();
@@ -110,13 +115,13 @@ public class MainActivity extends SDLActivity {
         int pad = (int) (22 * dp);
         box.setPadding(pad, pad, pad, pad);
         TextView title = new TextView(this);
-        title.setText("PREPARING SHADERS");
+        title.setText(tr("PREPARING SHADERS"));
         title.setTextColor(0xFFF0F4FA);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         title.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 24);
         box.addView(title);
         TextView sub = new TextView(this);
-        sub.setText("Building shaders so the game plays smoothly.");
+        sub.setText(tr("Building shaders so the game plays smoothly."));
         sub.setTextColor(0xFFC8D4E6);
         sub.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15);
         sub.setPadding(0, (int) (6 * dp), 0, (int) (14 * dp));
@@ -133,7 +138,7 @@ public class MainActivity extends SDLActivity {
         mBuildCount.setPadding(0, (int) (8 * dp), 0, (int) (16 * dp));
         box.addView(mBuildCount);
         TextView play = new TextView(this);
-        play.setText("PLAY NOW");
+        play.setText(tr("PLAY NOW"));
         play.setTextColor(0xFF0A1836);
         play.setTypeface(Typeface.DEFAULT_BOLD);
         play.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 16);
@@ -147,7 +152,7 @@ public class MainActivity extends SDLActivity {
         });
         box.addView(play);
         TextView hint = new TextView(this);
-        hint.setText("First start only. PLAY NOW (or B on a controller): the rest builds while you play.");
+        hint.setText(tr("First start only. PLAY NOW (or B on a controller): the rest builds while you play."));
         hint.setTextColor(0xFF8FA4C4);
         hint.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12);
         hint.setGravity(Gravity.CENTER);
@@ -165,7 +170,7 @@ public class MainActivity extends SDLActivity {
                 if (st >= 0) {
                     int done = st >>> 16, total = st & 0xFFFF;
                     mBuildBar.setProgress(total > 0 ? (int) (done * 1000L / total) : 0);
-                    mBuildCount.setText(done + " of " + total);
+                    mBuildCount.setText(String.format(tr("%d of %d"), done, total));
                     if (mBuild.getVisibility() != android.view.View.VISIBLE) {
                         mBuild.setVisibility(android.view.View.VISIBLE);
                         mBuild.bringToFront();
@@ -330,6 +335,7 @@ public class MainActivity extends SDLActivity {
             case "cutscene_fill": return "Full-screen cutscenes";
             case "show_fps": return "Display FPS";
             case "bot": return "Bot";
+            case "language": return "Language";
             case "touch_controls": return "Touch controls";
             case "touch_opacity": return "Touch opacity";
             case "touch_size": return "Touch size";
@@ -358,6 +364,8 @@ public class MainActivity extends SDLActivity {
             case "touch_size": return "How big the on-screen controls are.";
             case "touch_look": return "How far the view turns as you drag on the right side of the screen. "
                     + "Double tap there to fire once; double tap and hold to keep firing.";
+            case "language": return "The game's text and this menu. The menu changes at once, the game's text the next "
+                    + "time the game starts. The voices are your disc's own.";
             case "bot": return "Yes: the bot plays as you (moves, aims and fights by itself; your controls are ignored). "
                     + "No: you play. Changes right away.";
             default: return "";
@@ -366,12 +374,16 @@ public class MainActivity extends SDLActivity {
 
         private static String valueText(Row r) {
             switch (r.key) {
-            case "resolution": return r.value != 0 ? "Match display" : "1x";
+            case "resolution": return r.value != 0 ? tr("Match display") : "1x";
             case "frame_rate": return r.value != 0 ? "60 fps" : "30 fps";
-            case "bot": return r.value != 0 ? "Yes" : "No";
-            case "fov": return r.value + "°" + (r.value == 70 ? " (game's own)" : "");
+            case "bot": return r.value != 0 ? tr("Yes") : tr("No");
+            case "language": {
+                final String[] names = { "English", "日本語", "Deutsch", "Français", "Español", "Italiano", "한국어", "繁體中文" };
+                return r.value >= 0 && r.value < names.length ? names[r.value] : "?";
+            }
+            case "fov": return r.value + "°" + (r.value == 70 ? tr(" (game's own)") : "");
             case "touch_opacity": case "touch_size": case "touch_look": return r.value + "%";
-            default: return r.value != 0 ? "On" : "Off";
+            default: return r.value != 0 ? tr("On") : tr("Off");
             }
         }
 
@@ -432,7 +444,7 @@ public class MainActivity extends SDLActivity {
             panel.setBackground(bg);
 
             TextView title = new TextView(getContext());
-            title.setText("SETTINGS");
+            title.setText(tr("SETTINGS"));
             title.setTextColor(C_TITLE);
             title.setTypeface(Typeface.DEFAULT_BOLD);
             title.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 22);
@@ -513,7 +525,7 @@ public class MainActivity extends SDLActivity {
             panel.addView(mHelp);
 
             TextView keys = new TextView(getContext());
-            keys.setText("↑↓ select    ←→ change    A choose    B close");
+            keys.setText(tr("↑↓ select    ←→ change    A choose    B close"));
             keys.setTextColor(C_HELP);
             keys.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13);
             keys.setGravity(Gravity.END);
@@ -554,20 +566,20 @@ public class MainActivity extends SDLActivity {
                 boolean sel = i == mSel;
                 String text;
                 if (r.key.equals("texture_pack"))
-                    text = r.label + "    " + (mPackAsk ? "Stop the download?  Choose again to stop" : TexturePackJob.status());
+                    text = tr(r.label) + "    " + (mPackAsk ? tr("Stop the download?  Choose again to stop") : TexturePackJob.status());
                 else if (r.key.equals("server_address")) {
                     String a = "";
                     try { a = nativeServerAddress(); } catch (Throwable t) { }
-                    text = r.label + "    " + (a == null || a.isEmpty() ? "Automatic" : a);
+                    text = tr(r.label) + "    " + (a == null || a.isEmpty() ? tr("Automatic") : a);
                 }
-                else if (r.action) text = r.key.equals("quit") && mQuitAsk ? "Quit game?  Choose again to quit" : r.label;
-                else text = r.label + "    " + (sel ? "◀ " : "") + valueText(r) + (sel ? " ▶" : "");
+                else if (r.action) text = r.key.equals("quit") && mQuitAsk ? tr("Quit game?  Choose again to quit") : tr(r.label);
+                else text = tr(r.label) + "    " + (sel ? "◀ " : "") + valueText(r) + (sel ? " ▶" : "");
                 r.view.setText(text);
                 if (r.bar != null && r.step > 0) r.bar.setProgress((r.value - r.lo) / r.step);
                 r.view.setTextColor(sel ? C_SEL_TEXT : C_TEXT);
                 r.view.setBackgroundColor(sel ? C_SEL_BG : Color.TRANSPARENT);
             }
-            mHelp.setText(mRows.get(mSel).help);
+            mHelp.setText(tr(mRows.get(mSel).help));
             final TextView sv = mRows.get(mSel).view;
             boolean scroll = mScrollTo;
             mScrollTo = false;
@@ -621,13 +633,13 @@ public class MainActivity extends SDLActivity {
             e.setHint("100.64.0.1 or myserver");
             e.setInputType(android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_VARIATION_URI);
             new android.app.AlertDialog.Builder(getContext())
-                    .setTitle("Server address")
-                    .setMessage("A server's or friend's address over Tailscale (or another VPN), or its name. "
-                            + "Several: separate them with commas.")
+                    .setTitle(tr("Server address"))
+                    .setMessage(tr("A server's or friend's address over Tailscale (or another VPN), or its name. "
+                            + "Several: separate them with commas."))
                     .setView(e)
                     .setPositiveButton("OK", (d, w) -> { nativeServerAddressSet(e.getText().toString().trim()); refresh(); })
-                    .setNeutralButton("Automatic", (d, w) -> { nativeServerAddressSet(""); refresh(); })
-                    .setNegativeButton("Cancel", null)
+                    .setNeutralButton(tr("Automatic"), (d, w) -> { nativeServerAddressSet(""); refresh(); })
+                    .setNegativeButton(tr("Cancel"), null)
                     .show();
         }
 

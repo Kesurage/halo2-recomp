@@ -100,6 +100,7 @@ set(H2_GAME_SOURCES
     ${H2_ROOT}/src/h2_buttons.c
     ${H2_ROOT}/src/h2_button_layout.c
     ${H2_ROOT}/src/h2_draw_distance.c
+    ${H2_ROOT}/src/h2_lang.c
     ${H2_ROOT}/src/gpu/vsh_hlsl.c
     ${H2_ROOT}/src/gpu/rc_hlsl.c
     ${H2_SERVER}/compat/win_shim.c

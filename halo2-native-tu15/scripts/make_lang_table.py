@@ -1,4 +1,4 @@
-"""Builds src/h2_lang_table.h, the F1 menu's and Config.exe's text in each language (src/h2_lang.c), from
+"""Builds src/h2_lang_table.h, the F1 menu's, Config.exe's and the Linux and Android menus' text in each language (src/h2_lang.c), from
 lang/ui_strings.json: a list of {"en": ..., "ja": ..., "de": ..., "fr": ..., "es": ..., "it": ..., "ko": ..., "zh": ...}.
 
     python scripts/make_lang_table.py
@@ -14,7 +14,8 @@ import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 LANGS = ['ja', 'de', 'fr', 'es', 'it', 'ko', 'zh']   # h2_lang.h's order after English
-SOURCES = ['src/overlay.c', 'src/settings_table.h', 'src/settings_ui.c', 'src/halo_ui.c', 'src/keybinds.c', 'native/config/config.c', 'native/config/extras.c']
+SOURCES = ['src/overlay.c', 'src/settings_table.h', 'src/settings_ui.c', 'src/halo_ui.c', 'src/keybinds.c', 'native/config/config.c', 'native/config/extras.c',
+           'linux-game/linux_menu.c', 'android/app/java/org/halo2recomp/game/MainActivity.java']   # the Linux and Android menus
 FMT = re.compile(r'%[-+ 0#]*\d*(?:\.\d+)?(?:ll|l|h)?[diuxXsc%]')
 
 
@@ -45,6 +46,8 @@ def source_text():
     for rel in SOURCES:
         src = (ROOT / rel).read_text(encoding='utf-8', errors='replace')
         src = re.sub(r'"\s*\n\s*"', '', src)          # "abc "\n   "def" -> "abc def"
+        if rel.endswith('.java'):
+            src = re.sub(r'"\s*\+\s*\n?\s*"', '', src)    # Java: "abc " + "def" -> "abc def"
         text += src
     return text
 
