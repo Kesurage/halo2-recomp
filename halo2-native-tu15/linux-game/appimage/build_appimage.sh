@@ -73,6 +73,11 @@ for f in halo2 halo2_import halo2_mappack; do "$PATCHELF" --set-rpath '$ORIGIN/.
 convert "$SRC/res/halo2.png" -resize 256x256 "$A/halo2-recomp.png"
 cp "$A/halo2-recomp.png" "$A/usr/bin/h2server.png"     # tray_linux.c's dialogs look beside the program
 cp "$HERE/AppRun" "$A/AppRun"
+# RecompLauncher reads /recomplauncher.json from the AppImage (the Linux download has no ZIP beside it): the same
+# file as the Windows ZIP's, from scripts/recomplauncher_manifest.py
+python3 "$SRC/scripts/recomplauncher_manifest.py" --version "$VER" --json-only > "$A/recomplauncher.json"
+python3 -c 'import json,sys; m=json.load(open(sys.argv[1])); assert m["start"]["program"][1].endswith(".AppImage")' \
+    "$A/recomplauncher.json" || { echo "recomplauncher.json: no AppImage in start"; exit 1; }
 sed -i 's/\r$//' "$A/AppRun"
 chmod 755 "$A/AppRun" "$A/usr/bin/"*
 cat > "$A/halo2-recomp.desktop" <<'DESK'

@@ -17,6 +17,8 @@
 
 HERE=$(dirname "$(readlink -f "$0")")
 BIN="$HERE/usr/bin"
+# RecompLauncher's setup step (recomplauncher.json "prepare"): the importer, no window, progress lines
+[ "$1" = --prepare ] && exec "$BIN/halo2_import" "$@"
 SHARE="$HERE/usr/share/halo2-recomp"
 PY="$HERE/usr/python/bin/python3"
 SELF=${APPIMAGE:-$HERE/AppRun}

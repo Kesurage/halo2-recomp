@@ -19,6 +19,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 DATA = '{install}/data'        # data beside the game: settings.ini, keymap.ini, saves, identity, logs (portable)
 
+LINUX_APPIMAGE = 'Halo2-Recomp-x86_64.AppImage'
+
 TU_PATCHES = ('default.xbe.tu15.h2p', 'downloader.xbe.tu15.h2p')
 
 # The files in the ZIP: name in the ZIP <- name in the build folder (or the source tree, for keymap.ini).
@@ -91,12 +93,15 @@ def manifest():
             'formats': [{'type': 'file', 'extensions': ['iso', 'xiso']}, {'type': 'folder'}],
             'check': {'file': 'default.xbe', 'xdvdfs': 'default.xbe'},
         }],
-        'start': {'program': ['halo2_recomp.exe']},
+        # Windows: the ZIP's program. Linux: the AppImage (the launcher unpacks it and starts its AppRun, which plays
+        # from {install}/game_files; an .AppImage entry is rebound to the downloaded file's real name). The AppImage
+        # carries this same file at its root (linux-game/appimage/build_appimage.sh).
+        'start': {'program': ['halo2_recomp.exe', LINUX_APPIMAGE]},
         # The game files are the same for every release, so the step run after an update finds them in place
         # ("progress 1 Already built") and needs no disc: keeps_copy leaves --game= out when no copy is picked, and
         # halo2_import then only checks game_files (its .halo2-prepared stamp, written last).
         'prepare': {
-            'program': ['halo2_import.exe'],
+            'program': ['halo2_import.exe', LINUX_APPIMAGE],     # AppRun --prepare runs usr/bin/halo2_import
             'args': ['--prepare', '--game={input:game}', '{install}/game_files', '--mappack={input:dlc1}'],
             'done': ['{install}/game_files/.halo2-prepared'],
             'keeps_copy': True,
