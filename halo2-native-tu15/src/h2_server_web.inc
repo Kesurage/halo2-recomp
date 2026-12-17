@@ -5,7 +5,9 @@
  * 2026-12-15): the page still runs and its first visit asks for a new one (POST /api/setup, from this machine or a
  * private network address only), which is saved in server.ini; nothing else answers until then.
  * Reachable from the LAN. Login sets an HttpOnly SameSite=Strict cookie; every POST also needs the header X-H2: 1.
- * Five wrong passwords from one address lock it out for a minute.
+ * Five wrong passwords from one address lock it out for a minute, then 2, 4, 8 ... 60; 30 wrong from all addresses
+ * within 10 minutes pause sign-in for 10 minutes (web_fail). Behind an HTTPS proxy on the same machine, the visitor's
+ * address comes from X-Forwarded-For (serve).
  *
  * The page itself is data\webui\index.html. The API (JSON out, form-encoded in):
  *   POST /api/login password=        POST /api/logout
@@ -673,8 +675,48 @@ typedef struct { char code[25]; DWORD t; } WebCode; /* one-time sign-in codes (Q
 static WebCode s_codes[8];
 static char s_code_used[8][25], s_code_used_by[8][48];
 static int s_code_used_at;
-typedef struct { uint32_t ip; int fails; DWORD until; } WebFail;
+typedef struct { uint32_t ip; int fails, locks; DWORD until; } WebFail;
 static WebFail s_fails[32];
+
+/* Wrong passwords and sign-in codes (the user, 2026-12-17: a server open to the internet). One address: 5 wrong ->
+ * locked 1 minute, and each further lock doubles (2, 4, 8 ... up to 60 minutes) until it gets one right. All
+ * addresses together (a botnet has many): 30 wrong within 10 minutes -> password and code sign-in paused for
+ * everyone for 10 minutes. Devices already signed in keep working. */
+#define WEB_FAIL_MAX 5
+#define WEB_GLOBAL_MAX 30
+#define WEB_GLOBAL_WINDOW 600000
+#define WEB_GLOBAL_PAUSE 600000
+static volatile LONG s_g_fails;
+static volatile DWORD s_g_start, s_g_until;
+static volatile int s_g_paused;
+
+static int web_locked(const WebFail *f)
+{
+    if (s_g_paused && (LONG)(GetTickCount() - s_g_until) < 0) return 1;
+    return f->fails >= WEB_FAIL_MAX && (LONG)(GetTickCount() - f->until) < 0;
+}
+static void web_fail(WebFail *f, const char *what)
+{
+    DWORD now = GetTickCount();
+    if (++f->fails >= WEB_FAIL_MAX) {
+        int sh = f->locks < 6 ? f->locks : 6;
+        DWORD ms = 60000u << sh;
+        if (ms > 3600000u) ms = 3600000u;
+        f->until = now + ms;
+        f->locks++;                      /* fails stays >= 5: the next wrong one after the lock locks again, longer */
+        srv_log("web: %s from %u.%u.%u.%u: locked for %lu minute(s)\n", what,
+                f->ip & 255, (f->ip >> 8) & 255, (f->ip >> 16) & 255, f->ip >> 24, (unsigned long)(ms / 60000));
+    }
+    if ((LONG)(now - s_g_start) > WEB_GLOBAL_WINDOW) { s_g_start = now; s_g_fails = 0; }
+    if (InterlockedIncrement(&s_g_fails) >= WEB_GLOBAL_MAX && !(s_g_paused && (LONG)(now - s_g_until) < 0)) {
+        s_g_until = now + WEB_GLOBAL_PAUSE;
+        s_g_paused = 1;
+        s_g_fails = 0;
+        srv_log("web: %d wrong passwords or codes within 10 minutes from all addresses: sign-in paused for 10 minutes "
+                "(signed-in devices still work)\n", WEB_GLOBAL_MAX);
+    }
+}
+static void web_ok(WebFail *f) { f->fails = 0; f->locks = 0; }
 
 static int pw_equal(const char *a, const char *b)
 {
@@ -841,7 +883,8 @@ static WebFail *fail_slot(uint32_t ip)
     int i, free_i = -1;
     for (i = 0; i < 32; i++) {
         if (s_fails[i].ip == ip) return &s_fails[i];
-        if (free_i < 0 && (!s_fails[i].ip || (LONG)(GetTickCount() - s_fails[i].until) > 600000)) free_i = i;
+        if (free_i < 0 && (!s_fails[i].ip
+                || (LONG)(GetTickCount() - s_fails[i].until) > (s_fails[i].locks ? 86400000 : 600000))) free_i = i;
     }
     if (free_i < 0) free_i = (int)(GetTickCount() % 32);
     memset(&s_fails[free_i], 0, sizeof s_fails[free_i]);
@@ -1095,14 +1138,13 @@ static void handle(SOCKET c, WebReq *q)
         /* a one-time sign-in link (the tray's QR code or Open UI): sign this browser in, then the page */
         WebFail *f = fail_slot(q->ip);
         char ck[160] = "", name[48], loc[256];
-        if (f->fails >= 5 && (LONG)(GetTickCount() - f->until) < 0) { reply(c, 429, "text/plain", "too many tries: wait a minute", 29, NULL); return; }
+        if (web_locked(f)) { reply(c, 429, "text/plain", "too many tries: wait and try again later", 40, NULL); return; }
         dev_name(q->ua, "QR code", name, sizeof name);
         if (code_use(path + 3, name)) {
-            f->fails = 0;
+            web_ok(f);
             dev_new(q->ip, q->ua, "QR code", ck, sizeof ck);
         } else {
-            f->fails++;
-            if (f->fails >= 5) f->until = GetTickCount() + 60000;
+            web_fail(f, "wrong sign-in codes");
             srv_log("web: an old or wrong sign-in code from %u.%u.%u.%u\n", q->ip & 255, (q->ip >> 8) & 255, (q->ip >> 16) & 255, q->ip >> 24);
         }
         /* to the page (it asks for the password if the code was no good) */
@@ -1140,18 +1182,16 @@ static void handle(SOCKET c, WebReq *q)
     if (!strcmp(path, "/api/login") && !strcmp(q->method, "POST")) {
         WebFail *f = fail_slot(q->ip);
         char pw[160], tok[40], ck[160];
-        if (f->fails >= 5 && (LONG)(GetTickCount() - f->until) < 0) { reply_json(c, 429, "{\"error\":\"too many tries: wait a minute\"}"); return; }
+        if (web_locked(f)) { reply_json(c, 429, "{\"error\":\"too many tries: wait and try again later\"}"); return; }
         form_get(q->body ? q->body : "", "password", pw, sizeof pw);
         if (!s_web_pw[0]) { reply_json(c, 401, web_login_hint()); return; }   /* none yet: create one (/api/setup) */
         if (!pw_equal(pw, s_web_pw)) {
-            f->fails++;
-            if (f->fails >= 5) { f->until = GetTickCount() + 60000; srv_log("web: 5 wrong passwords from %u.%u.%u.%u: locked for a minute\n",
-                q->ip & 255, (q->ip >> 8) & 255, (q->ip >> 16) & 255, q->ip >> 24); }
+            web_fail(f, "wrong passwords");
             Sleep(400);
             reply_json(c, 401, "{\"error\":\"wrong password\"}");
             return;
         }
-        f->fails = 0;
+        web_ok(f);
         (void)tok;
         dev_new(q->ip, q->ua, "password", ck, sizeof ck);
         reply(c, 200, "application/json", "{\"ok\":true}", 11, ck);
@@ -1370,6 +1410,19 @@ static void serve(SOCKET c, uint32_t ip)
             if (!_strnicmp(h, "Cookie:", 7)) snprintf(q.cookie, sizeof q.cookie, "%.*s", len - 7, h + 7);
             else if (!_strnicmp(h, "X-H2:", 5)) q.xh2 = 1;
             else if (!_strnicmp(h, "User-Agent:", 11)) snprintf(q.ua, sizeof q.ua, "%.*s", len - 11, h + 11);
+            else if (!_strnicmp(h, "X-Forwarded-For:", 16) && (ip & 255) == 127 && len > 16) {
+                /* an HTTPS proxy on this machine (Caddy, nginx: the user, 2026-12-17) connects from 127.0.0.1 and
+                 * names the real visitor last in X-Forwarded-For. Believed only from this machine (anyone else could
+                 * write the header), so the lockouts and /api/setup's network check see the real address. */
+                char xf[64], *last;
+                unsigned a, b, c4, d;
+                snprintf(xf, sizeof xf, "%.*s", len - 16 < 63 ? len - 16 : 63, h + 16);
+                last = strrchr(xf, ',');
+                last = last ? last + 1 : xf;
+                while (*last == ' ') last++;
+                if (sscanf(last, "%u.%u.%u.%u", &a, &b, &c4, &d) == 4 && a < 256 && b < 256 && c4 < 256 && d < 256)
+                    q.ip = a | (b << 8) | (c4 << 16) | ((uint32_t)d << 24);
+            }
         }
         buf[need] = 0;
         q.body = buf + hdr_end;
