@@ -97,6 +97,11 @@ static int s_col;               /* controls page: key slot 0..KB_SLOTS-1 */
 static volatile LONG s_listen;  /* waiting for a key for the selected slot */
 static int s_set_armed;         /* "Quit game" asks once more */
 static int s_quit_yes;          /* quit prompt: Yes selected (No is the default) */
+/* The same prompt asks to restart when the F1 menu closes with a new language (the game's own text takes it only
+ * at a start): YES quits as QUIT GAME does (saving a campaign first) and the frame starts the game again. */
+static int s_restart_prompt;    /* the prompt open is RESTART GAME, not QUIT GAME */
+static int s_lang_running = -1; /* the language the game started with (its text) */
+static int s_lang_asked = -1;   /* the language the player already said NO to */
 static char s_status[256];
 static Halo2Settings s_edit;
 static KbMap s_map;
@@ -786,10 +791,17 @@ static void layout_overlay(HWND owner)
                  SWP_NOACTIVATE | SWP_SHOWWINDOW);
 }
 
+static void open_restart(void);
+
 static void close_overlay(void)
 {
     if (s_mode == MODE_NONE)
         return;
+    if (s_mode == MODE_SET && s_lang_running >= 0 && s_edit.language != s_lang_running
+        && s_edit.language != s_lang_asked) {
+        open_restart();                  /* a new language: ask to restart before the menu goes */
+        return;
+    }
 #ifndef H2_DOWNLOADER
     extras_stop();                       /* a video playing stops with the menu */
 #endif
@@ -973,11 +985,62 @@ static void open_quit(void)
     if (s_mode == MODE_NONE)
         pause_on();
     s_quit_yes = 0;
+    s_restart_prompt = 0;
     InterlockedExchange(&s_listen, 0);
     InterlockedExchange(&s_mode, MODE_QUIT);
     pointer_to_menu();
     layout_overlay(s_game);
     fprintf(stderr, "[OVERLAY] quit prompt\n");
+}
+
+/* RESTART GAME: asked when the F1 menu closes after a language change (close_overlay). YES is the default here. */
+static void open_restart(void)
+{
+    s_quit_yes = 1;
+    s_restart_prompt = 1;
+    s_lang_asked = s_edit.language;     /* NO: not asked again for this language */
+    InterlockedExchange(&s_listen, 0);
+    InterlockedExchange(&s_mode, MODE_QUIT);
+    pointer_to_menu();
+    layout_overlay(s_game);
+    fprintf(stderr, "[OVERLAY] restart prompt (language %d, running %d)\n", s_edit.language, s_lang_running);
+}
+
+/* YES on either prompt. RESTART: the frame (h2_frame.c) is told to start the game again once this process has
+ * ended; without a frame (H2_NO_FRAME) a new copy is started now. */
+static void prompt_yes(void)
+{
+    if (s_restart_prompt) {
+        const char *fv = getenv("H2_FRAME_HWND");
+        HWND frame = fv && *fv ? (HWND)(ULONG_PTR)_strtoui64(fv, NULL, 10) : NULL;
+        if (frame && IsWindow(frame)) {
+            PostMessageA(frame, WM_APP + 0x48, 0, 0);     /* h2_frame.c WM_FRAME_RESTART */
+        } else {
+            char exe[MAX_PATH];
+            STARTUPINFOA si;
+            PROCESS_INFORMATION pi;
+            memset(&si, 0, sizeof si);
+            si.cb = sizeof si;
+            if (GetModuleFileNameA(NULL, exe, sizeof exe)
+                && CreateProcessA(exe, GetCommandLineA(), NULL, NULL, FALSE, CREATE_BREAKAWAY_FROM_JOB, NULL, NULL,
+                                  &si, &pi)) {
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+            }
+        }
+        fprintf(stderr, "[OVERLAY] restart confirmed (new language)\n");
+        fflush(stderr);
+        s_restart_prompt = 0;
+    }
+    quit_game_now();
+}
+
+/* NO on either prompt: QUIT GAME goes back to the game, RESTART GAME closes the menu (the language at the next
+ * start). */
+static void prompt_no(void)
+{
+    s_restart_prompt = 0;
+    close_overlay();
 }
 
 static int opt_page(void) { return s_page >= 0 && s_page < PAGE_CONTROLS; }
@@ -992,6 +1055,8 @@ static void open_settings(void)
     if (s_mode == MODE_NONE)
         pause_on();
     halo2_settings_copy(&s_edit);
+    if (s_lang_running < 0)
+        s_lang_running = s_edit.language;   /* the first open: what the game loaded at its start */
     halo2_install_root(root, sizeof root);
     kb_load(root, &s_map);
     s_sel = 0;
@@ -1342,10 +1407,17 @@ static void draw_quit(HDC hdc, int w, int h, RECT *box)
     ui_chamfer(hdc, box, ui_px(&f, 22), RGB(6, 24, 54), RGB(70, 140, 214));
     SetRect(&band, box->left + ui_px(&f, 10), box->top + ui_px(&f, 10),
             box->right - ui_px(&f, 10), box->top + ui_px(&f, 62));
-    ui_header(hdc, &f, &band, "QUIT GAME", NULL, 0, 0, 0, 0, NULL);
-    SetRect(&msg, box->left, band.bottom + ui_px(&f, 10), box->right, band.bottom + ui_px(&f, 54));
-    ui_text(hdc, f.body, RGB(242, 246, 251), &msg, "Do you want to quit Halo 2?",
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    ui_header(hdc, &f, &band, s_restart_prompt ? "RESTART GAME" : "QUIT GAME", NULL, 0, 0, 0, 0, NULL);
+    if (s_restart_prompt) {
+        SetRect(&msg, box->left + ui_px(&f, 20), band.bottom + ui_px(&f, 4), box->right - ui_px(&f, 20),
+                band.bottom + ui_px(&f, 72));
+        ui_text(hdc, f.body, RGB(242, 246, 251), &msg, "Restart Halo 2 now to use the new language?",
+                DT_CENTER | DT_WORDBREAK);
+    } else {
+        SetRect(&msg, box->left, band.bottom + ui_px(&f, 10), box->right, band.bottom + ui_px(&f, 54));
+        ui_text(hdc, f.body, RGB(242, 246, 251), &msg, "Do you want to quit Halo 2?",
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    }
     for (i = 0; i < 2; i++) {
         int cx = (box->left + box->right) / 2 + (i ? ui_px(&f, 12) : -ui_px(&f, 12) - ui_px(&f, 130));
         SetRect(&b, cx, box->bottom - ui_px(&f, 66), cx + ui_px(&f, 130), box->bottom - ui_px(&f, 26));
@@ -1572,15 +1644,15 @@ static void on_key(WPARAM w)
         if (w == VK_LEFT || w == VK_RIGHT || w == VK_TAB)
             s_quit_yes = !s_quit_yes;
         else if (w == 'Y')
-            quit_game_now();
+            prompt_yes();
         else if (w == 'N')
-            close_overlay();
+            prompt_no();
         else if (w == VK_RETURN || w == VK_SPACE) {
             if (s_quit_yes) {
-                quit_game_now();
+                prompt_yes();
                 return;
             }
-            close_overlay();
+            prompt_no();
         }
         return;
     }
@@ -1784,10 +1856,10 @@ static int on_mouse(UINT m, WPARAM w, LPARAM l)
                 s_quit_yes = i;
                 if (left) {
                     if (i) {
-                        quit_game_now();
+                        prompt_yes();
                         return 1;
                     }
-                    close_overlay();
+                    prompt_no();
                 }
             }
         return 1;

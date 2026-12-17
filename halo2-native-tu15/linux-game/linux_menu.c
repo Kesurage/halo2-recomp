@@ -262,6 +262,13 @@ static int s_quit;              /* a Yes/No prompt shows: 1 quit (No by default)
                                    through the firewall?" (Yes first); s_quit_yes: Yes selected. (2 was the "share
                                    new shaders?" question: the Linux game shares no shaders, the user, 2026-12-15) */
 static int s_quit_yes;
+/* 4: "RESTART GAME", asked when the menu closes with a new language (the game's own text takes it only at a start;
+ * overlay.c open_restart). YES quits as QUIT GAME does (a campaign saves first), then app_linux.c starts the game
+ * again in the same process (linux_menu_restart_wanted). */
+static int s_lang_running = -1; /* the language the game started with */
+static int s_lang_asked = -1;   /* the language the player already said NO to */
+static volatile int s_restart_wanted;
+int linux_menu_restart_wanted(void) { return s_restart_wanted; }
 static int s_dirty = 1;
 static int s_keyboard_style;    /* the prompts show keys (the last input was the keyboard) */
 static int s_hold_dir;          /* a held direction (1 up, 2 down, 3 left, 4 right) repeats */
@@ -480,8 +487,8 @@ static volatile int s_quitting; /* yes was said: saving the campaign, then the g
 /* the Yes/No box (the quit prompt, the firewall question) at bx, by */
 static void draw_prompt_box(int bx, int by, int bw, int bh)
 {
-    int fw = s_quit == 3, big = fw, i;
-    const char *q = fw ? T("Allow System Link through the firewall?") : T("Quit Halo 2?");
+    int fw = s_quit == 3, rs = s_quit == 4, big = fw || rs, i;
+    const char *q = fw ? T("Allow System Link through the firewall?") : rs ? T("RESTART GAME") : T("Quit Halo 2?");
     chamfer(bx, by, bx + bw, by + bh, U(18), C_PANEL, C_LIT_EDGE, U(2) > 0 ? U(2) : 1);
     text(bx + (bw - text_w(q, (float)U(26))) / 2, by + U(22), q, (float)U(26), C_WHITE);
     if (fw) {
@@ -489,6 +496,9 @@ static void draw_prompt_box(int bx, int by, int bw, int bh)
         snprintf(m, sizeof m, T("This PC's firewall (%s) blocks the answers of other machines, so their System Link "
                  "games and servers do not show here. Yes opens UDP port 30740 for the game."), h2_fw_tool());
         text_wrap(bx + U(30), by + U(66), bw - U(60), m, (float)U(17), C_TEXT, U(23), 3);
+    } else if (rs) {
+        text_wrap(bx + U(30), by + U(72), bw - U(60), T("Restart Halo 2 now to use the new language?"), (float)U(20),
+                  C_TEXT, U(27), 2);
     } else if (s_quit_only) {
         const char *m = T("A campaign saves first.");
         text(bx + (bw - text_w(m, (float)U(16))) / 2, by + U(58), m, (float)U(16), C_DIM);
@@ -658,7 +668,7 @@ static void draw_menu(void)
 
     /* the quit prompt over the list */
     if (s_quit) {
-        int big = s_quit == 3;
+        int big = s_quit == 3 || s_quit == 4;
         int bw = U(big ? 600 : 440), bh = U(big ? 250 : 170);
         draw_prompt_box((pw - bw) / 2, U(big ? 110 : 160), bw, bh);
     }
@@ -927,6 +937,23 @@ static int hint_overlay(uint32_t sw, uint32_t sh, VkrOverlay *o)
 }
 
 /* ---- input, on the main thread ---- */
+static void close_menu(void);
+
+/* the player closes the menu (Close, B/Esc, F1, a tap outside): with a new language, ask to restart first */
+static void close_menu_player(void)
+{
+    int lang = app_menu_value("language");
+    if (s_open && !s_quit && s_lang_running >= 0 && lang != s_lang_running && lang != s_lang_asked) {
+        s_quit = 4;
+        s_quit_yes = 1;
+        s_lang_asked = lang;            /* NO: not asked again for this language */
+        s_dirty = 1;
+        fprintf(stderr, "[MENU] restart prompt (language %d, running %d)\n", lang, s_lang_running);
+        return;
+    }
+    close_menu();
+}
+
 static void close_menu(void)
 {
     s_open = 0;
@@ -1194,6 +1221,17 @@ static void quit_game(void)
 static void press(void)
 {
     if (s_quit == 3) { fw_answer(s_quit_yes); return; }
+    if (s_quit == 4) {
+        if (s_quit_yes) {
+            s_restart_wanted = 1;
+            fprintf(stderr, "[MENU] restart confirmed (new language)\n");
+            s_quit = 0;
+            quit_game();
+            return;
+        }
+        close_menu();
+        return;
+    }
     if (s_quit) {
         if (s_quit_yes) { s_quit = 0; quit_game(); return; }
         if (s_quit_only) close_menu();
@@ -1202,7 +1240,7 @@ static void press(void)
         return;
     }
     switch (s_rows[s_sel].kind) {
-    case R_CLOSE: close_menu(); break;
+    case R_CLOSE: close_menu_player(); break;
     case R_QUIT: s_quit = 1; s_quit_yes = 0; s_dirty = 1; break;
     case R_KEY: s_listen = 1; s_key_note[0] = 0; s_dirty = 1; break;
     case R_KEYS_RESET: keys_reset(); break;
@@ -1214,9 +1252,10 @@ static void back(void)
 {
     if (s_listen) { s_listen = 0; s_dirty = 1; }
     else if (s_quit == 3) fw_answer(0);
+    else if (s_quit == 4) close_menu();
     else if (s_quit && s_quit_only) close_menu();
     else if (s_quit) { s_quit = 0; s_dirty = 1; }
-    else close_menu();
+    else close_menu_player();
 }
 
 /* dir: 1 up, 2 down, 3 left, 4 right */
@@ -1247,6 +1286,7 @@ static void open_menu(void)
     if (s_open) return;
     keys_load();
     rows_build();
+    if (s_lang_running < 0) s_lang_running = app_menu_value("language");   /* the first open: the game's start */
     s_open = 1;
     s_releasing = 0;
     s_quit = 0;
@@ -1380,7 +1420,7 @@ static void menu_mouse(const SDL_Event *e)
         if (s_quit_only && (x < 0 || y < 0 || x >= (int)s_w || y >= (int)s_h)) back();     /* outside the box */
         return;
     }
-    if (x < 0 || y < 0 || x >= (int)s_w || y >= (int)s_h) { close_menu(); return; }        /* outside the panel */
+    if (x < 0 || y < 0 || x >= (int)s_w || y >= (int)s_h) { close_menu_player(); return; } /* outside the panel */
     for (i = 0; i < TAB_COUNT; i++)
         if (in_box(x, y, s_hit_tab[i])) { if (i != s_tab) switch_tab(i); return; }
     r = row_at(x, y);
@@ -1430,7 +1470,7 @@ int linux_menu_event(const SDL_Event *e)
         uint64_t now = SDL_GetTicks();
         if (s_has_touch != 1) { s_has_touch = 1; s_hint_line[0][0] = 0; }
         if (s_open && !s_quit) {
-            if (x < s_panel_f[0] || x > s_panel_f[2] || y < s_panel_f[1] || y > s_panel_f[3]) close_menu();
+            if (x < s_panel_f[0] || x > s_panel_f[2] || y < s_panel_f[1] || y > s_panel_f[3]) close_menu_player();
         } else if (!s_open && !s_releasing && app_menu_value("touch_gear")) {
             if (now < s_gear_until && x >= s_gear_f[0] && x <= s_gear_f[2] && y >= s_gear_f[1] && y <= s_gear_f[3]) {
                 fprintf(stderr, "[MENU] opened by the touch gear\n");
@@ -1444,7 +1484,8 @@ int linux_menu_event(const SDL_Event *e)
         took = 1;
     } else if (e->type == SDL_EVENT_KEY_DOWN && e->key.key == SDLK_F1 && !e->key.repeat && !s_listen) {
         s_keyboard_style = 1;
-        if (s_open) close_menu(); else if (!s_quitting) open_menu_player();
+        if (s_open) { if (s_quit == 4) close_menu(); else close_menu_player(); }
+        else if (!s_quitting) open_menu_player();
         took = 1;
     } else if (e->type == SDL_EVENT_KEY_DOWN && e->key.key == SDLK_ESCAPE && !s_open) {
         /* the PC's ESC: "Quit Halo 2?" (not while a campaign is saving to quit) */

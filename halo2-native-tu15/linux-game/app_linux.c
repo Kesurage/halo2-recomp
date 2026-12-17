@@ -15,6 +15,8 @@
  * H2_WINDOWED=1 starts in a window; F11 or Alt+Enter toggles.
  */
 #define _GNU_SOURCE
+#include <dirent.h>
+#include <errno.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -159,6 +161,52 @@ int app_linux_fullscreen(int set)
     return fs;
 }
 
+/* The language restart (linux_menu.c, RESTART GAME): the game again in this process, so Steam (Game Mode) keeps
+ * seeing it run. The log's pipe is undone and every other file and socket closed first, so the new start can open
+ * System Link's port again. From an AppImage ($APPIMAGE) the AppImage file itself is started again: closing the
+ * files also closes the runtime's keep-alive pipe, which unmounts the image this program runs from (e6440,
+ * 2026-12-16: the game closed and never came back). Unpacked (RecompLauncher, --appimage-extract): this program. */
+static char **s_argv;
+static void restart_exec(void)
+{
+    extern int h2_diag_orig_fd(void);
+    int fd = h2_diag_orig_fd(), keep[1024], n = 0, i, argc = 0;
+    const char *img = getenv("APPIMAGE");
+    char self[4096], **av;
+    ssize_t sl;
+    DIR *d;
+    struct dirent *de;
+    sl = readlink("/proc/self/exe", self, sizeof self - 1);     /* before the mount can go */
+    self[sl > 0 ? sl : 0] = 0;
+    while (s_argv && s_argv[argc]) argc++;
+    av = calloc((size_t)argc + 2, sizeof *av);
+    if (!av) return;
+    for (i = 1; i < argc; i++) av[i] = s_argv[i];
+    /* the console language this run was given (app_menu.c apply, set only when unset): left set, the new start
+     * kept the old language (e6440, 2026-12-16). env.txt is read again at the start, so a test's own value returns. */
+    unsetenv("RECOMP_XC_LANGUAGE");
+    if (fd >= 0) { dup2(fd, 1); dup2(fd, 2); }
+    d = opendir("/proc/self/fd");
+    if (d) {
+        while ((de = readdir(d)) != NULL && n < 1024) {
+            int f = atoi(de->d_name);
+            if (f > 2 && de->d_name[0] >= '0' && de->d_name[0] <= '9') keep[n++] = f;
+        }
+        closedir(d);
+        for (i = 0; i < n; i++) close(keep[i]);
+    }
+    if (img && *img && access(img, X_OK) == 0) {
+        av[0] = (char *)img;
+        execv(img, av);
+        fprintf(stderr, "[APP] restart: %s: %s\n", img, strerror(errno));
+    }
+    if (self[0]) {
+        av[0] = s_argv && s_argv[0] ? s_argv[0] : self;
+        execv(self, av);
+        fprintf(stderr, "[APP] restart: %s: %s\n", self, strerror(errno));
+    }
+}
+
 static void quit_now(void)
 {
     /* _exit, not exit: exit()'s teardown ran while the game, renderer and driver threads were still going (a crash
@@ -171,6 +219,14 @@ static void quit_now(void)
     nvlink_close();
     xbox_PathQuitCleanup();
     fflush(NULL);
+    {
+        extern int linux_menu_restart_wanted(void);
+        if (linux_menu_restart_wanted()) {
+            fprintf(stderr, "[APP] restarting (new language)\n");
+            fflush(NULL);
+            restart_exec();
+        }
+    }
     _exit(0);
 }
 
@@ -293,6 +349,11 @@ int main(int argc, char **argv)
     SDL_Event e;
     SDL_WindowFlags flags = SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
     int fullscreen, dw = 0, dh = 0;
+    {   /* the arguments as given, for the language restart (restart_exec) */
+        int i;
+        s_argv = calloc((size_t)argc + 1, sizeof *s_argv);
+        for (i = 0; s_argv && i < argc; i++) s_argv[i] = strdup(argv[i]);
+    }
     h2_disc_args(&argc, argv);      /* --iso / --mappack-iso (disc_setup.c), before anything changes folder */
 
     setvbuf(stdout, NULL, _IONBF, 0);

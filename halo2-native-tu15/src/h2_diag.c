@@ -193,7 +193,7 @@ void h2_diag_start_log(void)
              st.wHour, st.wMinute, st.wSecond);
     { int i; for (i = 0; path[i]; i++) if (path[i] == '\\') path[i] = '/'; }
     s_log_fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-    s_orig_fd = dup(2);
+    s_orig_fd = dup(2);         /* also the Linux game's language restart (app_linux.c restart_exec) */
     if (pipe(pfd) == 0) {
         s_pipe_rd = pfd[0];
         dup2(pfd[1], 1);
@@ -210,6 +210,8 @@ void h2_diag_start_log(void)
     sigaction(SIGABRT, &sa, NULL);
     build_line();
 }
+/* the stderr the program was started with (before the log's pipe), -1 when there is none */
+int h2_diag_orig_fd(void) { return s_orig_fd; }
 #else
 
 static void put(const char *s) { DWORD n; WriteFile(GetStdHandle(STD_ERROR_HANDLE), s, (DWORD)strlen(s), &n, NULL); }

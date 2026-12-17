@@ -24,6 +24,9 @@ import org.libsdl.app.SDLControllerManager;
  * F1 menu): opened by the system Back button or a controller's Back held with Start (app_menu.c). */
 public class MainActivity extends SDLActivity {
     private static MainActivity sSelf;
+    /* the language the game started with (its text takes a new one only at a start), and the one the player already
+     * said NO to restarting for: the menu asks to restart when it closes with a new language (askRestart) */
+    private static int sLangStart = -1, sLangAsked = -1;
     private SettingsMenu mMenu;
     private TextView mFps;
     private TouchPad mTouch;
@@ -272,7 +275,11 @@ public class MainActivity extends SDLActivity {
         if (a == null) return;
         a.runOnUiThread(() -> {
             if (a.mMenu != null && a.mMenu.isShowing()) return;
+            if (sLangStart < 0) {
+                try { sLangStart = nativeSettingValue("language"); } catch (Throwable t) { }
+            }
             a.mMenu = new SettingsMenu(a);
+            a.mMenu.setOnDismissListener(d -> a.askRestart());
             Window w = a.mMenu.getWindow();
             /* added without focus so the system bars stay hidden, given the game's full-screen look, then focus */
             if (w != null) w.addFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE);
@@ -282,6 +289,30 @@ public class MainActivity extends SDLActivity {
                 w.clearFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE);
             }
         });
+    }
+
+    /* The menu closed with a new language: "RESTART GAME" (the PC's F1 menu asks the same, overlay.c open_restart).
+     * YES ends the game as Quit game does and RestartActivity (its own process) opens the app again. */
+    private void askRestart() {
+        int lang;
+        try { lang = nativeSettingValue("language"); } catch (Throwable t) { return; }
+        if (sLangStart < 0 || lang < 0 || lang == sLangStart || lang == sLangAsked) return;
+        sLangAsked = lang;
+        android.app.AlertDialog d = new android.app.AlertDialog.Builder(this)
+                .setTitle(tr("RESTART GAME"))
+                .setMessage(tr("Restart Halo 2 now to use the new language?"))
+                .setPositiveButton(tr("YES"), (x, w) -> {
+                    android.content.Intent i = new android.content.Intent(this, RestartActivity.class);
+                    i.putExtra(RestartActivity.EXTRA_PID, android.os.Process.myPid());
+                    i.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+                    startActivity(i);
+                    nativeQuitGame();
+                })
+                .setNegativeButton(tr("NO"), null)
+                .create();
+        d.show();
+        if (d.getButton(android.app.AlertDialog.BUTTON_POSITIVE) != null)
+            d.getButton(android.app.AlertDialog.BUTTON_POSITIVE).requestFocus();   /* YES first, as on the PC */
     }
 
     /* ======================================================================================================== */

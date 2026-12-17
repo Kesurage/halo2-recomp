@@ -41,6 +41,7 @@
 
 #define WM_FB_TOGGLE_FULLSCREEN (WM_APP + 0x46)   /* the toolkit's (fb_present.c) */
 #define WM_FRAME_CHAIN_DONE     (WM_APP + 0x47)
+#define WM_FRAME_RESTART        (WM_APP + 0x48)   /* the F1 menu (overlay.c): start the game again when it ends */
 #define TIMER_WATCH 1
 static int s_server;   /* dedicated server, headless (h2_server.c) */
 int h2_server_headless(void);
@@ -67,6 +68,7 @@ static HWND s_frame;
 static float s_frame_aspect = 4.0f / 3.0f;   /* the picture shape the frame opens at */
 static HANDLE s_job, s_port;
 static volatile LONG s_exit_code;
+static int s_restart;           /* WM_FRAME_RESTART came: the next end of the game starts it again */
 static int s_full, s_closing, s_children = -1;
 static RECT s_saved;
 static LONG_PTR s_saved_style;
@@ -148,6 +150,8 @@ static void paint(HWND h)
     }
     EndPaint(h, &ps);
 }
+
+static int start_game(void);
 
 static LRESULT CALLBACK frame_proc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
@@ -236,7 +240,20 @@ static LRESULT CALLBACK frame_proc(HWND h, UINT m, WPARAM w, LPARAM l)
         }
         return 0;
     }
+    case WM_FRAME_RESTART:
+        s_restart = 1;
+        fprintf(stderr, "[FRAME] restart asked (the game starts again when it ends)\n");
+        return 0;
     case WM_FRAME_CHAIN_DONE:
+        if (s_restart && !s_closing) {   /* the language restart: the same window, a new game */
+            s_restart = 0;
+            s_children = -1;
+            InvalidateRect(h, NULL, TRUE);
+            if (start_game()) {
+                fprintf(stderr, "[FRAME] game started again\n");
+                return 0;
+            }
+        }
         DestroyWindow(h);
         return 0;
     case WM_DESTROY:
@@ -279,6 +296,8 @@ static int start_game(void)
     JOBOBJECT_ASSOCIATE_COMPLETION_PORT acp;
     BOOL ok;
 
+    if (s_job) CloseHandle(s_job);                  /* a restart: the old job is empty */
+    if (s_port) CloseHandle(s_port);
     s_job = CreateJobObjectA(NULL, NULL);
     s_port = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 1);
     if (!s_job || !s_port) return 0;

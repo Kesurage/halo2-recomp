@@ -33,6 +33,8 @@ src/recomp/gen/
 
 # Game files (user must provide their own legally-owned copies)
 game/
+# (not the Android app's Java package, whose folder is also named game)
+!android/app/java/org/halo2recomp/game/
 *.xbe
 *.iso
 *.xiso
