@@ -123,7 +123,8 @@ static void put_texmode(Buf *b, const GpuRcKey *k, int st, uint32_t mode)
                " : float2(sg3(T[%d].b), sg3(T[%d].g));\n", st, in, in, in, in);
         put(b, "    ds = float2(bumpmat[%d].x * ds.x + bumpmat[%d].z * ds.y,"
                " bumpmat[%d].y * ds.x + bumpmat[%d].w * ds.y);\n", st, st, st, st);
-        put(b, "    float2 bev = tc[%d].xy + ds;\n", st);
+        /* tc.z 4096: the water grid's screen lookup, spread evenly (vsh_hlsl.c gpu_vsh_water_even, issue #32) */
+        put(b, "    float2 bev = (abs(tc[%d].z - 4096.0) < 0.5 ? tc[%d].xy / tc[%d].w : tc[%d].xy) + ds;\n", st, st, st, st);
         put_sample2d(b, k, st, "bev");
         if (mode == 7)
             put(b, "    T[%d] *= T[%d].r * bumplum[%d].x + bumplum[%d].y;\n", st, in, st, st);

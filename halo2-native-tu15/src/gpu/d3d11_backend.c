@@ -5581,6 +5581,34 @@ static uint8_t wide_kind_of(uint64_t h)
         0xd90e5da5cffe71ddull, 0xf0c1b8b373d7f582ull, 0xf37da4b5a75f478aull, 0xf477d8ae2ad54bdfull,
         0xf87b130de182afb2ull, 0xfc931595d8fce12cull };
 
+    /* the same textures loaded at a smaller size (the game streams a lower mip as level 0, so level 0 hashes
+     * differently): analysis/textures/mip_aliases.txt, every alias of the list above. GitHub issue #32: the
+     * Scarab's 64x64 glow (074344faf8fa6735 at 128x128) went to the screen edge with the HUD (hpvictus 2026-12-16). */
+    static const uint64_t marker_small[] = {
+        0x062477d562a4fa93ull, 0x07d7c199fcf33374ull, 0x0a94c1a96b160cccull, 0x0c7cb4ab2020aaacull,
+        0x11861fadd1c2ccd7ull, 0x131949e23202ac87ull, 0x17c9fb6378ab0d23ull, 0x182ef69b2f2c8e42ull,
+        0x1b00981ad86a72e9ull, 0x1de3bcf82b495d9cull, 0x2383762ef3b42610ull, 0x243ec35775389c74ull,
+        0x28d5f6d68da71354ull, 0x2930743d66e21dceull, 0x2f15554d0bac4012ull, 0x2f54970abbf50409ull,
+        0x3021ba450dd451a6ull, 0x3791cac27e6f0710ull, 0x389b020fca4fddc0ull, 0x50e315663328a698ull,
+        0x60944333e61e2c9dull, 0x6100aad0da700b97ull, 0x61452e4a6d70d765ull, 0x622fc6b4bf571e0aull,
+        0x6547b793ecde9128ull, 0x6a3365aace3ec8c9ull, 0x6a45929a251c3629ull, 0x6d71891c1f2c77bbull,
+        0x76694734d9b0b1feull, 0x773c4d30cea59db2ull, 0x7f196bd8fe437f4cull, 0x7f5c6d9df1e8e8b7ull,
+        0x800cb91d3c3eb308ull, 0x87a46c338931434aull, 0x8dcfaab3f4f9d017ull, 0x8e901761efdb1230ull,
+        0x8ed8c4e42dc43dc3ull, 0x91063e8d82f66164ull, 0x9215981e85a3a0a3ull, 0x95623418b349eba0ull,
+        0x98675eb0ed288d5full, 0xac0666f9bf6c9b9dull, 0xacfff4195623e12aull, 0xaf9fe6cdd3c08dcbull,
+        0xb0b202a9276d484cull, 0xb2c1e199137e6b62ull, 0xb6a49df653f1ee77ull, 0xb91fc7ca64ad1023ull,
+        0xbc1531331077eab9ull, 0xbd01c0c10146f2c1ull, 0xbe8982cab44e40d4ull, 0xc06fc0f4bfac27e1ull,
+        0xc22a78860c8e2c98ull, 0xc5fabc58a1b21a20ull, 0xc90854a83e4ec017ull, 0xcae5cb22903541c5ull,
+        0xcd9bdf1151e6adfaull, 0xce31391c1a73a8ccull, 0xce73452185141923ull, 0xce74862ecb05734eull,
+        0xce8793a9159ca7ecull, 0xcf0aecaba1556955ull, 0xcfff80c3cb217221ull, 0xd3ba9b9975b96484ull,
+        0xd3cffdc86547db25ull, 0xd3ebb08c10e0b64dull, 0xd64b4646cda8feb2ull, 0xd6cf3bfbb16d93fdull,
+        0xd8e90de41bedb956ull, 0xd9b396f5e8cd25b7ull, 0xdaaa957730c724b5ull, 0xdb653698b997d92cull,
+        0xde68c32af5d55460ull, 0xdf29dd6e1c487e4dull, 0xdf2b719a13e668ddull, 0xe061bb4e49263d82ull,
+        0xe0dd47ba93b76ff6ull, 0xe19d4e559a39c7dfull, 0xe24d256177d22177ull, 0xe329e1f5dcde7921ull,
+        0xe37cf1bdae7bcce0ull, 0xe5cfdb447e95fd74ull, 0xe9299f29feb3103full, 0xe969e51503eb6cb0ull,
+        0xeb3a7c8b7a8f7ee6ull, 0xeb6fa797fc99f9f1ull, 0xebd19543f9c419b7ull, 0xed99ebb3cc4b3920ull,
+        0xf55f054b04f2793cull, 0xf8ede6f83f301718ull };
+
     /* the box over a vehicle or object to go to: ui\hud\bitmaps\new_hud\icon_border (2x4),
      * stretched into 9 line pieces a frame around the object; seen only in frames showing the box */
     static const uint64_t keep = 0x6e730add30c05452ull;
@@ -5596,6 +5624,8 @@ static uint8_t wide_kind_of(uint64_t h)
     size_t i;
     for (i = 0; i < sizeof marker / sizeof marker[0]; i++)
         if (marker[i] == h) return WIDE_MARKER;
+    for (i = 0; i < sizeof marker_small / sizeof marker_small[0]; i++)
+        if (marker_small[i] == h) return WIDE_MARKER;
     for (i = 0; i < sizeof scope / sizeof scope[0]; i++)
         if (scope[i] == h) return WIDE_SCOPE;
     if (h == keep)
@@ -9521,7 +9551,12 @@ static float hud_anchor_pick(const Nv2aXVsBatch *b, const Vsh *v)
     if (hi - lo > (s_view_x1 - s_view_x0) * 0.6f) {   /* a wide piece (a bar, a fade, a menu's backdrop): stays centred */
         /* a menu over a moved HUD: the rest of the frame stays centred. Not for a split-screen player's own view (its
          * hit flash fills its quarter after its HUD; the pause menu is drawn over the whole screen) */
-        if (s_hud_moved && s_view_x1 - s_view_x0 >= 600.0f)
+        /* GitHub issue #32 (Fray482's Scarab, 2026-12-16): only a backdrop over nearly the whole screen counts. A big
+         * glow close to the camera (wider than 60%, drawn between HUD pieces) set this and the rest of the HUD went
+         * back to its 4:3 place in those frames only: the weapon panel jumped back and forth. */
+        float mtop = 0.0f, mbot = 0.0f;
+        if (s_hud_moved && s_view_x1 - s_view_x0 >= 600.0f && hi - lo >= (s_view_x1 - s_view_x0) * 0.9f &&
+            hud_axis_range(b, v, 1, &mtop, &mbot) && mbot - mtop >= (s_view_y1 - s_view_y0) * 0.9f)
             s_hud_menu = 1;
         s_hud_prev_side = 0.0f;
         return 1.0f;
@@ -10023,6 +10058,15 @@ static Vsh *get_vsh(const Nv2aXVsBatch *b)
                    && strstr(src, "K[50]") && strstr(src, "K[52]") && strstr(src, "K[21]") && strstr(src, "K[25]");
         if (v->water)
             fprintf(stderr, "[WATER] grid program %016llX%c", (unsigned long long)v->hash, 10);
+        if (v->water) {   /* even screen lookups (gpu_vsh_water_even, GitHub issue #32) */
+            size_t nl2;
+            char *ns = gpu_vsh_water_even(v->src, v->len, &nl2);
+            if (ns) {
+                free(v->src);
+                v->src = ns;
+                v->len = nl2;
+            }
+        }
         v->world_vp = strstr(src, "float4 b = K[0];") && strstr(src, "float4 b = K[3];") && strstr(src, "K[10]")
                       && strstr(src, "K[11]");
         {   /* "OP.x = c[n] . input 0" and "OP.w = c[m] . input 0" (the HUD's number and text programs) */

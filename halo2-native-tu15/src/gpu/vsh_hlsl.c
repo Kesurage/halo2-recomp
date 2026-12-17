@@ -541,3 +541,28 @@ size_t gpu_vsh_hlsl(const uint32_t (*prog)[4], uint32_t n, uint32_t input_mask,
         return 0;
     return b.n;
 }
+
+char *gpu_vsh_water_even(const char *src, size_t len, size_t *out_len)
+{
+    static const char at[] = "  o.tc0 = O9; o.tc1 = O10; o.tc2 = O11; o.tc3 = O12;\n";
+    static const char add[] = "  o.tc1 = float4(O10.xy * w, 4096.0, w); o.tc2 = float4(O11.xy * w, 4096.0, w);\n"
+        /* The reflection (stage 1) is drawn for the game's 4:3 view; with the wider 3D view (wideinfo.w, the
+         * water grid's widening, water_widen) it showed stretched out from the middle: the bridge's reflection
+         * missed the bridge (issue #32). Squeezed back toward the middle by the same factor. */
+        "  if (wideinfo.w > 0.0) o.tc1.x = ((O10.x - 0.5) * wideinfo.w + 0.5) * w;\n";
+    const char *q = strstr(src, at);
+    char *ns;
+    size_t pre;
+    /* both lookups' w is set to 1 (sge of a register with itself), so x and y were divided at the corner */
+    if (!q || !strstr(src, "PRECISE float4 m = vsge(a, b);\n    O10.w = (m).w;")
+           || !strstr(src, "PRECISE float4 m = vsge(a, b);\n    O11.w = (m).w;"))
+        return NULL;
+    if (!(ns = (char *)malloc(len + sizeof add)))
+        return NULL;
+    pre = (size_t)(q - src) + sizeof at - 1;
+    memcpy(ns, src, pre);
+    memcpy(ns + pre, add, sizeof add - 1);
+    memcpy(ns + pre + sizeof add - 1, src + pre, len - pre + 1);
+    *out_len = len + sizeof add - 1;
+    return ns;
+}

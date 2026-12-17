@@ -2189,6 +2189,14 @@ static int vehicle_camera_even(uint32_t va)
     for (k = 0; k < 3; k++)                         /* up, square to forward */
         s_cam_shown[6 + k] -= d * s_cam_shown[3 + k];
     normalize3(s_cam_shown + 6);
+    {   /* GitHub issue #32 (Outskirts, in a Warthog by the truck, 2026-12-16): the game looked up the view's cluster from
+         * its own camera before this; the evened one, half a frame behind, could sit across a portal from it, and the
+         * view drew from one side with the other side's visibility: part of the level missing for a frame. A view whose
+         * evened camera is in another cluster than the game's keeps the game's camera (like the cluster rule). */
+        int cr = point_cluster(raw), cs = point_cluster(s_cam_shown);
+        if (cr != -2 && cs != cr)
+            return 1;
+    }
     memcpy(s_cam_raw, raw, sizeof raw);
     memcpy(guest_floats(va), s_cam_shown, sizeof s_cam_shown);
     s_cam_va = va;

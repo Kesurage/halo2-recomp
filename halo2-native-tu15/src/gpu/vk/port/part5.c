@@ -401,7 +401,12 @@ static float hud_anchor_pick(const Nv2aXVsBatch *b, const Vsh *v)
     if (hi - lo > (s_view_x1 - s_view_x0) * 0.6f) {   /* a wide piece (a bar, a fade, a menu's backdrop): stays centred */
         /* a menu over a moved HUD: the rest of the frame stays centred. Not for a split-screen player's own view (its
          * hit flash fills its quarter after its HUD; the pause menu is drawn over the whole screen) */
-        if (s_hud_moved && s_view_x1 - s_view_x0 >= 600.0f)
+        /* GitHub issue #32 (Fray482's Scarab, 2026-12-16): only a backdrop over nearly the whole screen counts. A big
+         * glow close to the camera (wider than 60%, drawn between HUD pieces) set this and the rest of the HUD went
+         * back to its 4:3 place in those frames only: the weapon panel jumped back and forth. */
+        float mtop = 0.0f, mbot = 0.0f;
+        if (s_hud_moved && s_view_x1 - s_view_x0 >= 600.0f && hi - lo >= (s_view_x1 - s_view_x0) * 0.9f &&
+            hud_axis_range(b, v, 1, &mtop, &mbot) && mbot - mtop >= (s_view_y1 - s_view_y0) * 0.9f)
             s_hud_menu = 1;
         s_hud_prev_side = 0.0f;
         return 1.0f;
@@ -866,6 +871,15 @@ static Vsh *get_vsh(const Nv2aXVsBatch *b)
                    && strstr(src, "K[50]") && strstr(src, "K[52]") && strstr(src, "K[21]") && strstr(src, "K[25]");
         if (v->water)
             fprintf(stderr, "[WATER] grid program %016llX%c", (unsigned long long)v->hash, 10);
+        if (v->water) {   /* even screen lookups (gpu_vsh_water_even, GitHub issue #32) */
+            size_t nl2;
+            char *ns = gpu_vsh_water_even(v->src, v->len, &nl2);
+            if (ns) {
+                free(v->src);
+                v->src = ns;
+                v->len = nl2;
+            }
+        }
         v->world_vp = strstr(src, "float4 b = K[0];") && strstr(src, "float4 b = K[3];") && strstr(src, "K[10]")
                       && strstr(src, "K[11]");
         {   /* "OP.x = c[n] . input 0" and "OP.w = c[m] . input 0" (the HUD's number and text programs) */

@@ -44,4 +44,11 @@ size_t gpu_vsh_hlsl(const uint32_t (*prog)[4], uint32_t n, uint32_t input_mask,
  * the rasterizer interpolates exactly (it is linear on screen); set before the first shader. 0 elsewhere. */
 extern int gpu_vsh_rz;
 
+/* Halo 2's open-water grid (GitHub issue #32): its screen lookups (oT1, oT2) are screen positions divided by w at
+ * each corner, with w = 1. Interpolated with perspective they bend across the far grid's long thin triangles: peaks of
+ * the pier and the screen behind it showed in the water and moved with the camera (Outskirts, 2026-12-16). This
+ * rewrites a water program's source so they are spread evenly across the screen (the pixel shader divides; marker
+ * z = 4096, rc_hlsl.c). Returns the new source (malloc) and its length, or NULL when the program is not shaped so. */
+char *gpu_vsh_water_even(const char *src, size_t len, size_t *out_len);
+
 #endif
