@@ -8722,13 +8722,23 @@ static int xdraw_prepare_impl(const Nv2aSurface *s, const Nv2aXBatch *b)
     c.surf[0] = (float)s_cur->w; c.surf[1] = (float)s_cur->h;
     c.surf[2] = 1.0f / s_cur->w; c.surf[3] = 1.0f / s_cur->h;
     depth_consts(rs, c.depth);
-    if (key.wbuffer && s_rs_bias_active) {   /* the raster bias does not reach SV_Depth */
-        static float rel = -1.0f;            /* RECOMP_GPU_WBIAS_REL=<fraction of the depth> */
+    /* W-buffered layers keep their exact depth; only Halo 2's dynamic-light layer (DST_COLOR, SRC_COLOR, LEQUAL, no
+     * depth write; vertices built on the CPU a fraction of a unit off the surface) comes 4 depth units nearer -- as
+     * d3d11_backend.c (GitHub issue #32: the old nudge for every layer put the ground over the foot of rocks).
+     * RECOMP_GPU_WBIAS_REL=<fraction of the depth>: the old nudge for every layer instead. */
+    if (key.wbuffer) {
+        static float rel = -1.0f;
         if (rel < 0.0f) {
             const char *e = getenv("RECOMP_GPU_WBIAS_REL");
-            rel = e && *e ? (float)atof(e) : 1.0f / 65536.0f;
+            rel = e && *e ? (float)atof(e) : 0.0f;
         }
-        c.depth[3] = rel;
+        if (rel > 0.0f) {
+            if (s_rs_bias_active)
+                c.depth[3] = rel;
+        } else if (rs->blend_enable && rs->blend_src == 0x306 && rs->blend_dst == 0x300 && rs->depth_test_enable &&
+                   rs->depth_func == 0x203 && !rs->depth_write) {
+            c.depth[3] = -4.0f;              /* units nearer (rc_hlsl.c, vsh_hlsl.c) */
+        }
     }
     set_alpha_test(rs, c.alpha);
     c.fogc[0] = b->fogc[0]; c.fogc[1] = b->fogc[1]; c.fogc[2] = b->fogc[2];

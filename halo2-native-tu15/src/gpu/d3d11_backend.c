@@ -8971,13 +8971,27 @@ static int xdraw_prepare_impl(const Nv2aSurface *s, const Nv2aXBatch *b)
     c.surf[0] = (float)s_cur->w; c.surf[1] = (float)s_cur->h;
     c.surf[2] = 1.0f / s_cur->w; c.surf[3] = 1.0f / s_cur->h;
     depth_consts(rs, c.depth);
-    if (key.wbuffer && s_rs_bias_active) {   /* the raster bias does not reach SV_Depth */
-        static float rel = -1.0f;            /* RECOMP_GPU_WBIAS_REL=<fraction of the depth> */
+    /* W-buffered layers (the raster bias does not reach SV_Depth) keep their exact depth, as on the NV2A, but for
+     * Halo 2's dynamic-light layer (blended DST_COLOR, SRC_COLOR, LEQUAL, no depth write), 4 depth units nearer.
+     * The game builds that layer's vertices on the CPU a fraction of a unit off the surface (0.03-0.08 units at
+     * the Delta Halo ramp; the same values in xemu), and with no nudge it lost the depth test in stripes on the
+     * ramp and the floor at the foot of rocks (GitHub issue #32; worst on a fresh start, 58 light layers a frame,
+     * 6 once the scene's lights fade; 1 unit was not enough on the floor). The old nudge for every blended LEQUAL
+     * layer (1/65536 of the depth, at least 2 units) laid the ground's other layers over the foot of the rocks.
+     * RECOMP_GPU_WBIAS_REL=<fraction of the depth> (dev builds): the old nudge instead. */
+    if (key.wbuffer) {
+        static float rel = -1.0f;
         if (rel < 0.0f) {
             const char *e = getenv("RECOMP_GPU_WBIAS_REL");
-            rel = e && *e ? (float)atof(e) : 1.0f / 65536.0f;
+            rel = e && *e ? (float)atof(e) : 0.0f;
         }
-        c.depth[3] = rel;
+        if (rel > 0.0f) {
+            if (s_rs_bias_active)
+                c.depth[3] = rel;
+        } else if (rs->blend_enable && rs->blend_src == 0x306 && rs->blend_dst == 0x300 && rs->depth_test_enable &&
+                   rs->depth_func == 0x203 && !rs->depth_write) {
+            c.depth[3] = -4.0f;              /* units nearer (rc_hlsl.c) */
+        }
     }
     set_alpha_test(rs, c.alpha);
     c.fogc[0] = b->fogc[0]; c.fogc[1] = b->fogc[1]; c.fogc[2] = b->fogc[2];

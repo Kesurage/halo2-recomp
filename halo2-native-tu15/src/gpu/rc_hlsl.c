@@ -303,6 +303,8 @@ size_t gpu_rc_hlsl(const GpuRcKey *k, char *out, size_t cap)
              * camera that a face's eyes and teeth stay behind its lids and lips (issue #15,
              * Cortana; a fixed 64 units plus a pixel's slope put them in front). */
             "  if (depth.w > 0.0) od -= clamp(od * depth.w, 2.0 / 16777215.0, 64.0 / 16777215.0);\n"
+            /* depth.w < 0: that many depth units nearer, no more (the dynamic-light layer, d3d11_backend.c) */
+            "  if (depth.w < 0.0) od += depth.w / 16777215.0;\n"
             "  od = saturate(od);\n");
     else if (k->wbuffer & 8)
         /* reversed depth (vk VKR_RZ, bit 16), a z-buffered draw: its depth encoded here, the decal bias first */

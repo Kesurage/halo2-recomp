@@ -529,7 +529,7 @@ size_t gpu_vsh_hlsl(const uint32_t (*prog)[4], uint32_t n, uint32_t input_mask,
         ? "  PRECISE float z = zr;\n"
           "  if (zinfo.w > 0.5) {\n"
           "    PRECISE float wc = zinfo.z > 0.5 ? w : min(w, viewinfo.z);\n"
-          "    PRECISE float sh = depth.w > 0.0 ? clamp(wc * depth.w, 2.0, 64.0) : 0.0;\n"
+          "    PRECISE float sh = depth.w > 0.0 ? clamp(wc * depth.w, 2.0, 64.0) : -depth.w;\n"   /* < 0: units */
           /* clip z = w * z: 0.0009765625 (a constant) for an unbiased vertex in range, so the clipper's new corners
            * at the near plane get it too; a corner behind the camera (w < 0) keeps that constant, not w * 1 (which
            * dropped the floor at the player's feet when its triangles were cut, Cairo Station 2026-12-13) */
