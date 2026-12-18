@@ -24,14 +24,15 @@
 static int s_v[SU_COUNT];
 static KbMap s_map;
 
-/* The window. The first four pages are the table's tabs (SU_TAB_*). */
-enum { PAGE_DISPLAY, PAGE_GRAPHICS, PAGE_GAMEPLAY, PAGE_NETWORK, PAGE_LIVE, PAGE_CONTROLS, PAGE_EXTRAS, PAGE_COUNT };
+/* The window. The first five pages are the table's tabs (SU_TAB_*). */
+enum { PAGE_DISPLAY, PAGE_GRAPHICS, PAGE_GAMEPLAY, PAGE_NETWORK, PAGE_AUDIO, PAGE_LIVE, PAGE_CONTROLS, PAGE_EXTRAS,
+       PAGE_COUNT };
 enum { B_RESET, B_SAVE, B_CANCEL, B_COUNT };
 static const char *const B_TXT[B_COUNT] = { "RESET DEFAULTS", "SAVE", "CANCEL" };
-static const char *const TABS[PAGE_COUNT] = { "DISPLAY", "GRAPHICS", "GAMEPLAY", "NETWORK", "XBOX LIVE", "CONTROLS",
-                                              "EXTRAS" };
+static const char *const TABS[PAGE_COUNT] = { "DISPLAY", "GRAPHICS", "GAMEPLAY", "NETWORK", "AUDIO", "XBOX LIVE",
+                                              "CONTROLS", "EXTRAS" };
 static const int TAB_ICON[PAGE_COUNT] = { UI_ICON_DISPLAY, UI_ICON_GRAPHICS, UI_ICON_GAMEPLAY, UI_ICON_NETWORK,
-                                          UI_ICON_LIVE, UI_ICON_CONTROLS, UI_ICON_EXTRAS };
+                                          UI_ICON_AUDIO, UI_ICON_LIVE, UI_ICON_CONTROLS, UI_ICON_EXTRAS };
 /* The XBOX LIVE tab's buttons (identity.c does the work), and its hard-drive key box (a real edit control). */
 enum { IDB_EEPROM, IDB_BIOS, IDB_KEYFILE, IDB_SHOW, IDB_DRIVE, IDB_RECOVER, IDB_SAVE, IDB_COUNT };
 #define ID_KEY_EDIT 501
@@ -39,12 +40,13 @@ static RECT s_idb_r[IDB_COUNT];
 static int s_hover_idb = -1;
 static HFONT s_key_font;
 static HBRUSH s_key_brush;
-static const char *const PAGE_TITLE[4] = { "Display", "Graphics", "Gameplay", "Network" };
-static const char *const PAGE_ABOUT[4] = {
+static const char *const PAGE_TITLE[5] = { "Display", "Graphics", "Gameplay", "Network", "Audio" };
+static const char *const PAGE_ABOUT[5] = {
     "How the game fills your screen.", "Picture quality and smoothness.",
     "The view, the HUD and the language.", "Playing with others over System Link.",
+    "Volume, speakers and the room's echo.",
 };
-#define BASE_W 1040   /* seven tabs (XBOX LIVE, 1.1.8; was 960) */
+#define BASE_W 1140   /* eight tabs (AUDIO, 2026-12-17; 1040 for seven, 960 for six) */
 #define BASE_H 880
 static float s_scale = 1.0f;
 static int s_page = PAGE_DISPLAY;
@@ -60,7 +62,7 @@ static int s_nhits;
 static RECT s_tab_r[PAGE_COUNT], s_btn_r[B_COUNT], s_upd_r, s_report_r, s_dl_r;
 static int s_hover_upd, s_hover_report, s_hover_dl, s_upd_state = -1;
 
-static int opt_page(void) { return s_page <= PAGE_NETWORK; }
+static int opt_page(void) { return s_page <= PAGE_AUDIO; }
 static void key_box_place(void);
 static void set_page(int page)
 {
