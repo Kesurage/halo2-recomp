@@ -47,6 +47,22 @@ pre { background:#0b0f14; border:1px solid var(--line); border-radius:8px; paddi
 .optgrid label.set { color:#9fd0ff; }
 details { border-top:1px solid var(--line); padding:8px 0; } summary { cursor:pointer; font-weight:600; }
 .dirty { color:var(--warn); font-size:12px; }
+/* statistics view */
+#statsView { display:none; padding:16px 20px 40px; max-width:1500px; margin:0 auto; }
+body.stats main { display:none; } body.stats #statsView { display:block; }
+.tiles { display:grid; grid-template-columns:repeat(auto-fill, minmax(170px,1fr)); gap:12px; margin-bottom:16px; }
+.tile { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:12px 14px; }
+.tile .v { font-size:24px; font-weight:600; } .tile .k { color:var(--dim); font-size:12px; }
+.sgrid { display:grid; grid-template-columns:repeat(auto-fit, minmax(520px,1fr)); gap:16px; }
+.scroll { max-height:420px; overflow:auto; }
+th.sort { cursor:pointer; user-select:none; } th.sort:hover { color:var(--text); }
+td.num, th.num { text-align:right; font-variant-numeric:tabular-nums; }
+.chart svg { width:100%; height:150px; display:block; }
+.chart .bar { fill:var(--accent); } .chart .bar:hover { fill:#8cc4ff; }
+.chart text { fill:var(--dim); font-size:11px; }
+#tip { position:fixed; pointer-events:none; background:#0b0f14; border:1px solid var(--line); border-radius:6px; padding:4px 8px; font-size:12px; display:none; z-index:40; }
+.rng button.on { background:#1f6feb; border-color:#1f6feb; }
+.ping-good { color:var(--ok); } .ping-mid { color:var(--warn); } .ping-bad { color:var(--bad); }
 </style>
 </head>
 <body>
@@ -74,13 +90,14 @@ details { border-top:1px solid var(--line); padding:8px 0; } summary { cursor:po
   <button id="bEnd" class="danger" title="End the running match for everyone">End match</button>
   <button id="bLock" title="While locked, anyone who wasn't in the lobby when you locked it is kicked">Lock lobby</button>
   <button id="bRestart" class="danger" title="Stop and start the whole server again: everyone in the lobby or a match is dropped">Restart Server</button>
+  <button id="bStats" title="Who joined, matches played, lobby waits and pings, from the server's history">Statistics</button>
   <button id="bLogout" class="small">Log out</button>
 </header>
 
 <main>
   <section class="card">
     <h2>Players <span id="pcount" class="muted"></span></h2>
-    <table><thead><tr><th>Name</th><th id="thScore">Score</th><th></th></tr></thead><tbody id="players"></tbody></table>
+    <table><thead><tr><th>Name</th><th id="thScore">Score</th><th class="num" title="Round trip to the player's PC (ms), every 2 s. Players on a build before 1.2.4 show none.">Ping</th><th class="num" title="How long they have been waiting in the lobby for a match">Waiting</th><th></th></tr></thead><tbody id="players"></tbody></table>
     <div id="pnote" class="muted" style="margin-top:8px"></div>
   </section>
 
@@ -130,6 +147,28 @@ details { border-top:1px solid var(--line); padding:8px 0; } summary { cursor:po
     <pre id="log"></pre>
   </section>
 </main>
+
+<section id="statsView">
+  <div class="row" style="margin-bottom:12px">
+    <h2 style="margin:0;font-size:16px">Statistics</h2><span class="sp"></span>
+    <span class="rng" id="rng"></span>
+    <button id="bStatsBack">Back to the server</button>
+  </div>
+  <div class="tiles" id="tiles"></div>
+  <div class="sgrid">
+    <section class="card"><h2>People per day</h2><div class="chart" id="chPeople"></div></section>
+    <section class="card"><h2>Matches per day</h2><div class="chart" id="chMatches"></div></section>
+    <section class="card wide" style="grid-column:1/-1"><h2>Players <span class="muted" id="stPlCount"></span></h2>
+      <div class="scroll"><table id="stPlayers"></table></div></section>
+    <section class="card wide" style="grid-column:1/-1"><h2>Matches</h2><div class="scroll"><table id="stMatches"></table></div></section>
+    <section class="card"><h2>Maps</h2><div class="scroll"><table id="stMaps"></table></div></section>
+    <section class="card"><h2>Game types</h2><div class="scroll"><table id="stTypes"></table></div></section>
+    <section class="card"><h2>Left while waiting for a match</h2><div class="scroll"><table id="stGaveUp"></table></div></section>
+    <section class="card"><h2>Joins and leaves</h2><div class="scroll"><table id="stVisits"></table></div></section>
+  </div>
+  <div class="muted" style="margin-top:12px">Kept in the server's data/server_stats.txt. Ping is measured to each player's PC every 2 seconds; players on a game build older than 1.2.4 don't answer it, so they show no ping.</div>
+</section>
+<div id="tip"></div>
 
 <div id="modal"><div class="box">
   <div class="row"><h2 id="mTitle" style="margin:0;font-size:16px">Options</h2><span class="sp"></span>
@@ -405,8 +444,8 @@ function renderState() {
   $("bLock").textContent = S.locked ? "Unlock lobby" : "Lock lobby";
   $("bLock").className = S.locked ? "primary" : "";
   // players and bans are redrawn only when they change (a redraw under the pointer would eat a click)
-  const pkey = JSON.stringify([S.lobby, S.game, S.bans, S.phase]);
-  if (pkey === renderState.pkey) return renderRest();
+  const pkey = JSON.stringify([S.lobby.map(x => [x.slot, x.name, x.id, x.self, x.bot, x.banned, x.missing]), S.game, S.bans, S.phase]);
+  if (pkey === renderState.pkey) { liveCells(); return renderRest(); }
   renderState.pkey = pkey;
   // players: the session list (kick/ban) with the match's scores by name
   const tb = $("players"); tb.textContent = "";
@@ -436,8 +475,11 @@ function renderState() {
         try { await api("/api/ban", { slot: pl.slot }); toast(`Banned ${pl.name}`); refresh(); } catch (x) { toast(x.message, true); }
       }));
     }
-    tr.append(n, sc, a); tb.appendChild(tr);
+    const pg = document.createElement("td"); pg.className = "num"; pg.dataset.live = "ping:" + pl.slot;
+    const wt = document.createElement("td"); wt.className = "num"; wt.dataset.live = "wait:" + pl.slot;
+    tr.append(n, sc, pg, wt, a); tb.appendChild(tr);
   }
+  liveCells();
   $("pnote").textContent = S.lobby.length ? "" : "No System Link game yet (the server is still on its way to the lobby).";
   // bans
   const bt = $("bans"); bt.textContent = "";
@@ -452,6 +494,207 @@ function renderState() {
   if (!S.bans.length) bt.innerHTML = '<tr><td class="muted" colspan="3">Nobody is banned.</td></tr>';
   renderRest();
 }
+// ---- ping and lobby wait, updated in place every refresh (a redraw would eat clicks)
+function dur(s) {
+  s = Math.max(0, Math.round(s)); if (s < 60) return s + " s";
+  const m = Math.floor(s / 60); if (m < 60) return m + ":" + String(s % 60).padStart(2, "0");
+  const h = Math.floor(m / 60); if (h < 48) return h + " h " + (m % 60) + " m";
+  return Math.floor(h / 24) + " d " + (h % 24) + " h";
+}
+function pingClass(ms) { return ms < 0 ? "muted" : ms <= 80 ? "ping-good" : ms <= 160 ? "ping-mid" : "ping-bad"; }
+function liveCells() {
+  for (const pl of S.lobby) {
+    const pg = document.querySelector(`[data-live="ping:${pl.slot}"]`), wt = document.querySelector(`[data-live="wait:${pl.slot}"]`);
+    if (pg) {
+      const ms = pl.self ? -2 : (pl.ping ?? -1);
+      pg.textContent = ms === -2 ? "" : ms < 0 ? "—" : ms + " ms";
+      pg.className = "num " + pingClass(ms);
+      pg.title = ms >= 0 ? `average ${pl.ping_avg} ms, ${pl.loss}% lost` : pl.self ? "" : "no answer (a game build before 1.2.4, or through XLink Kai)";
+    }
+    if (wt) wt.textContent = !pl.self && pl.waiting >= 0 ? dur(pl.waiting) : "";
+  }
+}
+
+// ---- statistics view: the server's history (/api/stats) added up here
+let ST = null, stDays = 30, stSort = { key: "last", dir: -1 };
+const RANGES = [[1, "24 hours"], [7, "7 days"], [30, "30 days"], [90, "90 days"], [0, "All"]];
+function showStats(on) {
+  document.body.classList.toggle("stats", on);
+  if (on) { history.replaceState(null, "", "#stats"); loadStats(); } else history.replaceState(null, "", "/");
+}
+$("bStats").onclick = () => showStats(true);
+$("bStatsBack").onclick = () => showStats(false);
+function drawRanges() {
+  const r = $("rng"); r.textContent = "";
+  for (const [d, label] of RANGES) r.appendChild(btn(label, d === stDays ? "on small" : "small", () => { stDays = d; drawRanges(); loadStats(); }));
+}
+async function loadStats() {
+  drawRanges();
+  try { ST = await api("/api/stats?days=" + stDays); renderStats(); } catch (x) { toast(x.message, true); }
+}
+function when(t) { const d = new Date(t * 1000); return d.toLocaleDateString(undefined, { month: "short", day: "numeric" }) + " " + d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" }); }
+function cell(tr, v, cls, title) { const td = document.createElement("td"); td.textContent = v; if (cls) td.className = cls; if (title) td.title = title; tr.appendChild(td); return td; }
+function table(el, head, rows, onSort) {
+  el.textContent = "";
+  const th = document.createElement("thead"), tr = document.createElement("tr");
+  for (const h of head) {
+    const c = document.createElement("th"); c.textContent = h.t; if (h.num) c.className = "num";
+    if (h.title) c.title = h.title;
+    if (onSort && h.k) { c.classList.add("sort"); c.onclick = () => onSort(h.k); if (stSort.key === h.k) c.textContent += stSort.dir < 0 ? " ↓" : " ↑"; }
+    tr.appendChild(c);
+  }
+  th.appendChild(tr); el.appendChild(th);
+  const tb = document.createElement("tbody"); rows.forEach(r => tb.appendChild(r)); el.appendChild(tb);
+  if (!rows.length) tb.innerHTML = `<tr><td class="muted" colspan="${head.length}">Nothing yet in this time range.</td></tr>`;
+}
+function crunch(ev, now) {
+  const P = {}, M = [], visits = [], gaveUp = [], open = {};
+  let lastT = 0, peak = 0, peakT = 0;
+  const player = (id, name) => {
+    const k = id || "name:" + name;
+    const p = P[k] || (P[k] = { id, name, visits: 0, secs: 0, matches: 0, wins: 0, score: 0, waited: 0, waits: 0, gaveUp: 0,
+                                pingSum: 0, pingN: 0, pingMax: -1, first: Infinity, last: 0 });
+    if (name) p.name = name; return p;
+  };
+  const close = (k, t) => { const o = open[k]; if (!o) return; const p = player(o.id, o.name); p.secs += Math.max(0, t - o.t); p.last = Math.max(p.last, t); delete open[k]; };
+  for (const e of ev) {
+    const c = e[0], t = +e[1];
+    if (c === "S") { for (const k of Object.keys(open)) close(k, lastT || t); continue; }
+    if (c === "T") { lastT = t; continue; }
+    lastT = Math.max(lastT, t);
+    if (c === "J") {
+      const k = e[2] || "name:" + e[3]; close(k, t); open[k] = { id: e[2], name: e[3], t };
+      const p = player(e[2], e[3]); p.visits++; p.first = Math.min(p.first, t); p.last = Math.max(p.last, t);
+      visits.push({ t, what: "joined", name: e[3] });
+      const n = Object.keys(open).length; if (n > peak) { peak = n; peakT = t; }
+    } else if (c === "L") {
+      const k = e[2] || "name:" + e[3];
+      if (open[k]) close(k, t); else { const p = player(e[2], e[3]); p.secs += +e[4]; p.last = Math.max(p.last, t); p.first = Math.min(p.first, t - +e[4]); }
+      const p = player(e[2], e[3]);
+      if (+e[7] >= 0) { p.lpSum = (p.lpSum || 0) + +e[7]; p.lpN = (p.lpN || 0) + 1; }   // the visit's average ping (no match needed)
+      if (+e[8] > p.pingMax) p.pingMax = +e[8];
+      const waiting = +e[9];
+      if (waiting > 0 && +e[5] === 0) { p.gaveUp++; gaveUp.push({ t, name: e[3], waited: waiting }); }
+      if (waiting > 0) { p.waited += waiting; }
+      visits.push({ t, what: "left", name: e[3], secs: +e[4], matches: +e[5] });
+    } else if (c === "M") {
+      M.push({ t, secs: +e[2], type: e[3], map: e[4], people: +e[5], others: +e[6], pl: [] });
+    } else if (c === "m") {
+      const m = M.length && M[M.length - 1].t === t ? M[M.length - 1] : null;
+      if (m) m.pl.push({ id: e[2], name: e[3], team: +e[4], score: +e[5], ping: +e[6], wait: +e[7], self: !e[2] });
+    }
+  }
+  for (const k of Object.keys(open)) { const p = player(open[k].id, open[k].name); p.online = true; p.secs += Math.max(0, now - open[k].t); p.last = now; }
+  for (const m of M) {
+    // winner: the team with the highest total when players share teams, else the top score
+    const teams = {}; for (const x of m.pl) (teams[x.team] = teams[x.team] || []).push(x);
+    const teamGame = Object.values(teams).some(a => a.length > 1) && Object.keys(teams).length > 1;
+    let win = [];
+    if (teamGame) { let best = -1e9; for (const a of Object.values(teams)) { const s = a.reduce((v, x) => v + x.score, 0); if (s > best) { best = s; win = a; } else if (s === best) win = win.concat(a); } }
+    else { const best = Math.max(...m.pl.map(x => x.score), -1e9); win = m.pl.filter(x => x.score === best); }
+    m.teamGame = teamGame; m.winners = win.length && win.length < m.pl.length ? win : [];
+    for (const x of m.pl) {
+      if (x.self) continue;
+      const p = player(x.id, x.name); p.matches++; p.score += x.score;
+      if (m.winners.includes(x)) p.wins++;
+      if (x.wait >= 0) { p.waited += x.wait; p.waits++; }
+      if (x.ping >= 0) { p.pingSum += x.ping; p.pingN++; }
+    }
+  }
+  for (const p of Object.values(P)) if (!p.pingN && p.lpN) { p.pingSum = p.lpSum; p.pingN = p.lpN; }
+  return { P: Object.values(P), M, visits, gaveUp, peak, peakT };
+}
+function barChart(el, buckets, label) {
+  const W = 600, H = 150, pad = 22, n = buckets.length, max = Math.max(1, ...buckets.map(b => b.v));
+  const bw = (W - pad) / n, ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg"); svg.setAttribute("viewBox", `0 0 ${W} ${H}`); svg.setAttribute("preserveAspectRatio", "none");
+  const base = H - 18;
+  const gl = document.createElementNS(ns, "line"); gl.setAttribute("x1", pad); gl.setAttribute("x2", W); gl.setAttribute("y1", base); gl.setAttribute("y2", base); gl.setAttribute("stroke", "#2a313c"); svg.appendChild(gl);
+  const top = document.createElementNS(ns, "text"); top.setAttribute("x", 0); top.setAttribute("y", 10); top.textContent = max; svg.appendChild(top);
+  buckets.forEach((b, i) => {
+    const h = b.v ? Math.max(2, (base - 14) * b.v / max) : 0, x = pad + i * bw + 1, w = Math.max(1, bw - 2);
+    const r = document.createElementNS(ns, "path");
+    const rr = Math.min(4, w / 2, h);
+    r.setAttribute("d", h ? `M${x},${base} V${base - h + rr} Q${x},${base - h} ${x + rr},${base - h} H${x + w - rr} Q${x + w},${base - h} ${x + w},${base - h + rr} V${base} Z` : "");
+    r.setAttribute("class", "bar");
+    // hit target: the whole column
+    const hit = document.createElementNS(ns, "rect"); hit.setAttribute("x", pad + i * bw); hit.setAttribute("y", 0); hit.setAttribute("width", bw); hit.setAttribute("height", base); hit.setAttribute("fill", "transparent");
+    const tipOn = ev => { const t = $("tip"); t.textContent = `${b.label}: ${b.v} ${label}`; t.style.display = "block"; t.style.left = ev.clientX + 12 + "px"; t.style.top = ev.clientY - 28 + "px"; };
+    for (const m of [r, hit]) { m.onmousemove = tipOn; m.onmouseleave = () => $("tip").style.display = "none"; }
+    svg.append(r, hit);
+    if (n <= 31 && (i % Math.ceil(n / 8) === 0)) { const tx = document.createElementNS(ns, "text"); tx.setAttribute("x", pad + i * bw); tx.setAttribute("y", H - 4); tx.textContent = b.short; svg.appendChild(tx); }
+  });
+  el.textContent = ""; el.appendChild(svg);
+}
+function renderStats() {
+  const now = ST.now, ev = ST.events, R = crunch(ev, now);
+  const people = R.P.filter(p => p.visits || p.matches);
+  const realM = R.M.filter(m => m.people > 0);
+  const secs = people.reduce((v, p) => v + p.secs, 0);
+  const waits = realM.flatMap(m => m.pl.filter(x => !x.self && x.wait >= 0).map(x => x.wait));
+  const avgWait = waits.length ? waits.reduce((a, b) => a + b, 0) / waits.length : 0;
+  const pings = people.filter(p => p.pingN);
+  const avgPing = pings.length ? Math.round(pings.reduce((v, p) => v + p.pingSum / p.pingN, 0) / pings.length) : -1;
+  const tiles = [
+    [people.length, "different players"], [people.reduce((v, p) => v + p.visits, 0), "visits"],
+    [people.filter(p => p.online).length, "online now"], [R.peak, "most at once" + (R.peakT ? " (" + when(R.peakT) + ")" : "")],
+    [realM.length, "matches with players"], [dur(realM.reduce((v, m) => v + m.secs, 0)), "time in matches"],
+    [dur(secs), "player time on the server"], [waits.length ? dur(avgWait) : "—", "average wait for a match"],
+    [waits.length ? dur(Math.max(...waits)) : "—", "longest wait for a match"], [R.gaveUp.length, "left before a match started"],
+    [avgPing >= 0 ? avgPing + " ms" : "—", "average ping"], [R.M.length - realM.length, "matches nobody else played (ended)"],
+  ];
+  $("tiles").innerHTML = "";
+  for (const [v, k] of tiles) { const d = document.createElement("div"); d.className = "tile"; d.innerHTML = '<div class="v"></div><div class="k"></div>'; d.firstChild.textContent = v; d.lastChild.textContent = k; $("tiles").appendChild(d); }
+  // per day (per hour for 24 hours)
+  const hourly = stDays === 1, step = hourly ? 3600 : 86400;
+  const first = ev.length ? +ev[0][1] : now, span = stDays ? stDays * 86400 : Math.max(86400, now - first);
+  const nb = Math.min(hourly ? 24 : 120, Math.ceil(span / step)), startB = (hourly ? Math.floor(now / 3600) : Math.floor((now - new Date().getTimezoneOffset() * 60) / 86400)) - nb + 1;
+  const bucketOf = t => (hourly ? Math.floor(t / 3600) : Math.floor((t - new Date().getTimezoneOffset() * 60) / 86400)) - startB;
+  const ppl = Array.from({ length: nb }, () => new Set()), mat = new Array(nb).fill(0);
+  for (const e of ev) { if (e[0] === "J" || e[0] === "L") { const b = bucketOf(+e[1]); if (b >= 0 && b < nb) ppl[b].add(e[2] || e[3]); } }
+  for (const m of realM) { const b = bucketOf(m.t); if (b >= 0 && b < nb) { mat[b]++; for (const x of m.pl) if (!x.self) ppl[b].add(x.id); } }
+  const lab = i => { const t = hourly ? (startB + i) * 3600 : (startB + i) * 86400 + new Date().getTimezoneOffset() * 60 + 43200; const d = new Date(t * 1000);
+    return hourly ? [d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" }), d.getHours() + ":00"] : [d.toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" }), d.toLocaleDateString(undefined, { month: "numeric", day: "numeric" })]; };
+  barChart($("chPeople"), ppl.map((s, i) => ({ v: s.size, label: lab(i)[0], short: lab(i)[1] })), "players");
+  barChart($("chMatches"), mat.map((v, i) => ({ v, label: lab(i)[0], short: lab(i)[1] })), "matches");
+  // players
+  const val = p => ({ name: p.name.toLowerCase(), visits: p.visits, secs: p.secs, matches: p.matches, wins: p.wins, score: p.matches ? p.score / p.matches : -1e9,
+    wait: p.waits ? p.waited / p.waits : -1, ping: p.pingN ? p.pingSum / p.pingN : -1, pingMax: p.pingMax, gaveUp: p.gaveUp, first: p.first, last: p.last })[stSort.key];
+  people.sort((a, b) => { const x = val(a), y = val(b); return (x < y ? -1 : x > y ? 1 : 0) * stSort.dir; });
+  $("stPlCount").textContent = people.length;
+  table($("stPlayers"), [{ t: "Name", k: "name" }, { t: "Visits", k: "visits", num: 1 }, { t: "Time on server", k: "secs", num: 1 }, { t: "Matches", k: "matches", num: 1 },
+    { t: "Wins", k: "wins", num: 1 }, { t: "Avg score", k: "score", num: 1 }, { t: "Avg wait", k: "wait", num: 1, title: "Average wait in the lobby before a match started" },
+    { t: "Left waiting", k: "gaveUp", num: 1, title: "Visits that ended before any match started" }, { t: "Avg ping", k: "ping", num: 1 }, { t: "Max ping", k: "pingMax", num: 1 },
+    { t: "First seen", k: "first" }, { t: "Last seen", k: "last" }],
+    people.map(p => { const tr = document.createElement("tr");
+      const n = cell(tr, p.name || "(no name)", "", p.id ? "machine " + p.id.slice(20, 32) : ""); if (p.online) n.innerHTML += '<span class="tag" style="color:var(--ok)">online</span>';
+      cell(tr, p.visits, "num"); cell(tr, dur(p.secs), "num"); cell(tr, p.matches, "num"); cell(tr, p.wins, "num");
+      cell(tr, p.matches ? (p.score / p.matches).toFixed(1) : "—", "num"); cell(tr, p.waits ? dur(p.waited / p.waits) : "—", "num"); cell(tr, p.gaveUp || "", "num");
+      const avg = p.pingN ? Math.round(p.pingSum / p.pingN) : -1; cell(tr, avg >= 0 ? avg + " ms" : "—", "num " + pingClass(avg));
+      cell(tr, p.pingMax >= 0 ? p.pingMax + " ms" : "—", "num " + pingClass(p.pingMax));
+      cell(tr, p.first < Infinity ? when(p.first) : "", "muted"); cell(tr, p.online ? "now" : p.last ? when(p.last) : "", "muted"); return tr; }),
+    k => { stSort = { key: k, dir: stSort.key === k ? -stSort.dir : (k === "name" ? 1 : -1) }; renderStats(); });
+  // matches, newest first
+  table($("stMatches"), [{ t: "Started" }, { t: "Game type" }, { t: "Map" }, { t: "Length", num: 1 }, { t: "Players", num: 1 }, { t: "Winner" }, { t: "Scores" }],
+    R.M.slice().reverse().slice(0, 300).map(m => { const tr = document.createElement("tr"); if (!m.people) tr.className = "muted";
+      cell(tr, when(m.t)); cell(tr, m.type); cell(tr, m.map); cell(tr, dur(m.secs), "num");
+      cell(tr, m.people + (m.others ? ` + ${m.others} server/bot` : ""), "num");
+      cell(tr, m.winners.length ? (m.teamGame ? "team " + m.winners[0].team + ": " : "") + m.winners.map(x => x.name).join(", ") : "—");
+      cell(tr, m.pl.slice().sort((a, b) => b.score - a.score).map(x => `${x.name} ${x.score}` + (x.ping >= 0 ? ` (${x.ping} ms)` : "")).join(" · "), "muted",
+           m.pl.filter(x => !x.self).map(x => `${x.name}: waited ${dur(x.wait)} before it`).join("\n"));
+      return tr; }));
+  // maps and game types
+  const group = f => { const g = {}; for (const m of realM) { const k = f(m) || "?"; const o = g[k] || (g[k] = { n: 0, people: 0, secs: 0 }); o.n++; o.people += m.people; o.secs += m.secs; } return Object.entries(g).sort((a, b) => b[1].n - a[1].n); };
+  const grow = ([k, o]) => { const tr = document.createElement("tr"); cell(tr, k); cell(tr, o.n, "num"); cell(tr, (o.people / o.n).toFixed(1), "num"); cell(tr, dur(o.secs / o.n), "num"); return tr; };
+  table($("stMaps"), [{ t: "Map" }, { t: "Played", num: 1 }, { t: "Avg players", num: 1 }, { t: "Avg length", num: 1 }], group(m => m.map).map(grow));
+  table($("stTypes"), [{ t: "Game type" }, { t: "Played", num: 1 }, { t: "Avg players", num: 1 }, { t: "Avg length", num: 1 }], group(m => m.type).map(grow));
+  table($("stGaveUp"), [{ t: "When" }, { t: "Name" }, { t: "Waited", num: 1 }],
+    R.gaveUp.slice().reverse().slice(0, 200).map(g => { const tr = document.createElement("tr"); cell(tr, when(g.t), "muted"); cell(tr, g.name); cell(tr, dur(g.waited), "num"); return tr; }));
+  table($("stVisits"), [{ t: "When" }, { t: "Name" }, { t: "" }],
+    R.visits.slice().reverse().slice(0, 300).map(v => { const tr = document.createElement("tr"); cell(tr, when(v.t), "muted"); cell(tr, v.name);
+      cell(tr, v.what === "joined" ? "joined" : `left after ${dur(v.secs)}, ${v.matches} match${v.matches === 1 ? "" : "es"}`, v.what === "joined" ? "ok" : "muted"); return tr; }));
+}
+
 function renderRest() {
   // server settings (unless being edited)
   if (!$("sDirty").textContent) {
@@ -514,8 +757,10 @@ async function start() {
   timers.forEach(clearInterval); timers = [];
   try { tables = await api("/api/tables"); } catch (x) { return; }
   if (location.hash === "#code") history.replaceState(null, "", "/");
+  if (location.hash === "#stats") showStats(true);
   await refresh(); refreshLog(); loadDevices();
-  timers.push(setInterval(refresh, 2000), setInterval(refreshLog, 5000), setInterval(loadDevices, 30000));
+  timers.push(setInterval(refresh, 2000), setInterval(refreshLog, 5000), setInterval(loadDevices, 30000),
+              setInterval(() => { if (document.body.classList.contains("stats")) loadStats(); }, 30000));
 }
 start();
 </script>

@@ -114,6 +114,13 @@ typedef socklen_t nvl_socklen;
 
 #define HELLO_MAGIC "XBLH"                     /* "I'm here": the magic + the sender's MAC, nothing else */
 #define HELLO_MS 10000
+/* Ping (2026-12-17): "XBLP" + the sender's MAC + 8 bytes (sequence, send tick) is echoed as "XBLQ" + the answerer's
+ * MAC + the same 8 bytes. Every build with this code answers; only a server (nvlink_ping_enable) sends them, every
+ * PING_MS to each machine it plays with. Old builds drop both (not LINK_MAGIC): they show no ping. */
+#define PING_MAGIC "XBLP"
+#define PONG_MAGIC "XBLQ"
+#define PING_MS 2000
+static volatile int s_ping_on;
 #define SEEN_MAX 8
 
 static SOCKET s_sock = INVALID_SOCKET;
@@ -1022,7 +1029,9 @@ static void kai_text(const char *buf, int n)
  * another takes over after LAN_FRESH_MS of silence on it); lan: that address is on a subnet our broadcast reaches;
  * path_at: the last frame on that path */
 typedef struct { uint8_t mac[6]; uint32_t ip; unsigned short port; char via; DWORD first, last; unsigned long long rx, rx_bytes; int quiet;
-                 int lan; DWORD path_at; } LinkPeer;
+                 int lan; DWORD path_at;
+                 /* ping (a server's statistics page, 2026-12-17): sent/answered counts, last and smoothed round trip */
+                 unsigned ping_sent, ping_got; int rtt_last, rtt_avg; DWORD rtt_at; } LinkPeer;
 static LinkPeer s_peer[PEER_MAX];
 static CRITICAL_SECTION s_peer_lock;
 static volatile LONG s_peer_ready;
@@ -1121,6 +1130,79 @@ static void hello_tick(void)
     memcpy(msg + 4, s_mac, 6);
     for (i = 0; i < n; i++)
         sendto(s_sock, msg, sizeof msg, 0, (const struct sockaddr *)&to[i], sizeof to[i]);
+}
+
+void nvlink_ping_enable(int on) { s_ping_on = on; }
+static void ping_tick(void)
+{
+    static DWORD last;
+    static unsigned seq;
+    struct sockaddr_in to[PEER_MAX];
+    LinkPeer *who[PEER_MAX];
+    char msg[4 + 6 + 8];
+    DWORD now = GetTickCount();
+    int i, n = 0;
+    if (!s_ping_on || s_sock == INVALID_SOCKET || !s_peer_ready || (last && now - last < PING_MS)) return;
+    last = now ? now : 1;
+    EnterCriticalSection(&s_peer_lock);
+    for (i = 0; i < PEER_MAX; i++) {
+        LinkPeer *p = &s_peer[i];
+        if (!p->first || p->quiet || p->via != 'l' || !p->ip || now - p->last > 10000) continue;
+        memset(&to[n], 0, sizeof to[n]);
+        to[n].sin_family = AF_INET; to[n].sin_addr.s_addr = p->ip; to[n].sin_port = p->port;
+        p->ping_sent++;
+        who[n++] = p;
+    }
+    LeaveCriticalSection(&s_peer_lock);
+    (void)who;
+    memcpy(msg, PING_MAGIC, 4);
+    memcpy(msg + 4, s_mac, 6);
+    seq++;
+    memcpy(msg + 10, &seq, 4);
+    memcpy(msg + 14, &now, 4);
+    for (i = 0; i < n; i++)
+        sendto(s_sock, msg, sizeof msg, 0, (const struct sockaddr *)&to[i], sizeof to[i]);
+}
+static void pong_heard(const char *buf)
+{
+    DWORD now = GetTickCount(), sent;
+    int i, rtt;
+    memcpy(&sent, buf + 14, 4);
+    rtt = (int)(now - sent);
+    if (rtt < 0 || rtt > 10000 || !s_peer_ready) return;
+    EnterCriticalSection(&s_peer_lock);
+    for (i = 0; i < PEER_MAX; i++)
+        if (s_peer[i].first && !memcmp(s_peer[i].mac, buf + 4, 6)) {
+            LinkPeer *p = &s_peer[i];
+            p->ping_got++;
+            p->rtt_last = rtt;
+            p->rtt_avg = p->rtt_at && now - p->rtt_at < 30000 ? (p->rtt_avg * 3 + rtt + 2) / 4 : rtt;
+            p->rtt_at = now ? now : 1;
+            break;
+        }
+    LeaveCriticalSection(&s_peer_lock);
+}
+/* a machine's ping by its MAC: 1 and the last/smoothed round trip in ms and the share of pings lost (percent) when
+ * one was answered in the last 15 s; 0 when none (an old build, a machine through XLink Kai, or gone) */
+int nvlink_peer_ping(const uint8_t mac[6], int *last_ms, int *avg_ms, int *loss_pct)
+{
+    DWORD now = GetTickCount();
+    int i, ok = 0;
+    if (!s_peer_ready) return 0;
+    EnterCriticalSection(&s_peer_lock);
+    for (i = 0; i < PEER_MAX; i++)
+        if (s_peer[i].first && !memcmp(s_peer[i].mac, mac, 6)) {
+            const LinkPeer *p = &s_peer[i];
+            if (p->rtt_at && now - p->rtt_at < 15000) {
+                if (last_ms) *last_ms = p->rtt_last;
+                if (avg_ms) *avg_ms = p->rtt_avg;
+                if (loss_pct) *loss_pct = p->ping_sent ? (int)(100 - (100ull * (p->ping_got < p->ping_sent ? p->ping_got : p->ping_sent)) / p->ping_sent) : 0;
+                ok = 1;
+            }
+            break;
+        }
+    LeaveCriticalSection(&s_peer_lock);
+    return ok;
 }
 
 /* Machines heard over a routed VPN lately (no broadcast of ours reaches them): sent every frame directly, unless a
@@ -1421,6 +1503,7 @@ int nvlink_recv(uint8_t *frame, int max, int timeout_ms)
     kai_tick();
     peer_tick();
     hello_tick();
+    ping_tick();
     FD_ZERO(&rs); FD_SET(s_sock, &rs);
     if (s_kai != INVALID_SOCKET) FD_SET(s_kai, &rs);
     tv.tv_sec = timeout_ms / 1000; tv.tv_usec = (timeout_ms % 1000) * 1000;
@@ -1461,6 +1544,15 @@ int nvlink_recv(uint8_t *frame, int max, int timeout_ms)
     {
         nvl_socklen fl = sizeof from;
         n = recvfrom(s_sock, buf, sizeof buf, 0, (struct sockaddr *)&from, &fl);
+        if (n == 4 + 6 + 8 && !memcmp(buf, PING_MAGIC, 4)) {   /* a server's ping: echoed with our MAC */
+            if (memcmp(buf + 4, s_mac, 6) != 0) {
+                memcpy(buf, PONG_MAGIC, 4);
+                memcpy(buf + 4, s_mac, 6);
+                sendto(s_sock, buf, n, 0, (const struct sockaddr *)&from, sizeof from);
+            }
+            return 0;
+        }
+        if (n == 4 + 6 + 8 && !memcmp(buf, PONG_MAGIC, 4)) { pong_heard(buf); return 0; }
         if (n == 4 + 6 && !memcmp(buf, HELLO_MAGIC, 4)) {   /* "I'm here": a machine to answer, not a frame */
             if (memcmp(buf + 4, s_mac, 6) != 0)
                 peer_heard((const uint8_t *)buf + 4, &from, 'l', 0);
@@ -1499,4 +1591,6 @@ void nvlink_kai_enable(int on) { (void)on; }
 void nvlink_close(void) { }
 void nvlink_set_extra_peers(const char *peers) { (void)peers; }
 void nvlink_set_public_peers(const char *peers) { (void)peers; }
+void nvlink_ping_enable(int on) { (void)on; }
+int  nvlink_peer_ping(const uint8_t mac[6], int *last_ms, int *avg_ms, int *loss_pct) { (void)mac; (void)last_ms; (void)avg_ms; (void)loss_pct; return 0; }
 #endif

@@ -21,6 +21,7 @@
  *   POST /api/goto i=  /api/skip  /api/start  /api/end
  *   POST /api/kick slot=  /api/ban slot=  /api/unban i=  /api/lock on= /api/shuffle on=
  *   GET  /api/log                    the last lines of data\logs\server.log
+ *   GET  /api/stats?days=N           the server's history (h2_server_stats.inc), the last N days (0: all)
  *   GET  /api/debug                  raw session player records (dev)
  *
  * Game functions (TU15):
@@ -533,8 +534,13 @@ static void build_values(Sb *b, const char *type)
     for (i = 0; i < 0x70; i++) sb_f(b, "%s\"%d\":%d", i ? "," : "", i, option_get(var, i));
     sb_s(b, "}}");
 }
+static void stats_frame(void);   /* h2_server_stats.inc */
+static void stats_start(void);
+static void stats_live(const char *id, const char *name, Sb *b);
+static void api_stats(Sb *b, int days);
 static void web_frame(void)
 {
+    stats_frame();
     LONG k = s_job;
     if (k) {
         s_job_out.n = 0;
@@ -941,6 +947,7 @@ static void api_state(Sb *b)
              pl[i].self && selves++ ? "true" : "false", is_banned(&pl[i]) ? "true" : "false");
         sb_j(b, pl[i].name);
         sb_s(b, ",\"id\":"); sb_j(b, pl[i].id);
+        if (!pl[i].self) stats_live(pl[i].id, pl[i].name, b);
         sb_s(b, ",\"missing\":[");
         if (!pl[i].self) {
             const WebMiss *m = miss_of(pl[i].id);
@@ -1265,6 +1272,7 @@ static void handle(SOCKET c, WebReq *q)
         }
         else if (!strcmp(path, "/api/tables")) api_tables(&b);
         else if (!strcmp(path, "/api/log")) api_log(&b);
+        else if (!strcmp(path, "/api/stats")) api_stats(&b, form_int(q->query, "days", 30));
         else if (!strcmp(path, "/api/debug")) api_debug(&b);
         else if (!strcmp(path, "/api/catalog")) {
             if (!s_catalog.n) {
@@ -1534,6 +1542,7 @@ static void web_start(void)
     }
     bans_load();
     devs_load();
+    stats_start();
     InterlockedExchange(&s_mod_ready, 1);   /* bans apply with or without the web page */
     if (!s_web_on) return;
     if (!s_web_pw[0])
@@ -1561,3 +1570,4 @@ static int h2_server_web_set_password_from(const char *pw, const char *where)
     return 0;
 }
 int h2_server_web_set_password(const char *pw) { return h2_server_web_set_password_from(pw, "the tray"); }
+#include "h2_server_stats.inc"   /* the history behind the Statistics view */
