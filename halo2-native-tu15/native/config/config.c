@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <ctype.h>
 
 #include "h2_layout.h"
 #include "keybinds.h"
@@ -591,11 +592,125 @@ static void fw_allow(HWND h)
     snprintf(s_fw_note, sizeof s_fw_note, code == 0 ? "Allowed on every network." : "Windows Firewall did not take the rule.");
 }
 
+/* The report zip (2026-12-18): one file the player drags onto the issue instead of picking logs by hand. It holds the
+ * newest 3 game logs (the problem may be in the run before the last), the crash report and dump when they are from the
+ * last 7 days, and settings.ini with anything that could name a person or a place (addresses, peers, names) blanked.
+ * Windows' own tar.exe (Windows 10 1803 and later) makes it; when that fails the newest log is selected as before. */
+static int name_desc(const void *a, const void *b) { return strcmp((const char *)b, (const char *)a); }
+
+static int recent_file(const char *path, int days)
+{
+    WIN32_FILE_ATTRIBUTE_DATA a;
+    FILETIME now;
+    ULARGE_INTEGER t, n;
+    if (!GetFileAttributesExA(path, GetFileExInfoStandard, &a)) return 0;
+    GetSystemTimeAsFileTime(&now);
+    t.LowPart = a.ftLastWriteTime.dwLowDateTime; t.HighPart = a.ftLastWriteTime.dwHighDateTime;
+    n.LowPart = now.dwLowDateTime; n.HighPart = now.dwHighDateTime;
+    return n.QuadPart - t.QuadPart < (ULONGLONG)days * 864000000000ull;
+}
+
+static void settings_copy(const char *dst)
+{
+    char ini[MAX_PATH], line[512], key[512];
+    FILE *in, *out;
+    ini_path(ini, sizeof ini);
+    if (!ini[0] || !(in = fopen(ini, "r"))) return;
+    if (!(out = fopen(dst, "w"))) { fclose(in); return; }
+    while (fgets(line, sizeof line, in)) {
+        char *eq = strchr(line, '=');
+        size_t i;
+        if (eq) {
+            snprintf(key, sizeof key, "%.*s", (int)(eq - line), line);
+            for (i = 0; key[i]; i++) key[i] = (char)tolower((unsigned char)key[i]);
+            if (strstr(key, "peer") || strstr(key, "addr") || strstr(key, "host") || strstr(key, "server") ||
+                strstr(key, "name") || strstr(key, "ip") || strstr(key, "user") || strstr(key, "key")) {
+                fprintf(out, "%s= (left out)\n", key);
+                continue;
+            }
+        }
+        fputs(line, out);
+    }
+    fclose(in);
+    fclose(out);
+}
+
+/* the zip's path in `zip`, or 0 when it could not be made */
+static int report_zip(const char *root, const char *logs, char *zip, size_t zn)
+{
+    static char names[64][MAX_PATH];
+    char pat[MAX_PATH], cmd[8192], tar[MAX_PATH], bin[MAX_PATH], p[MAX_PATH], set[MAX_PATH], *sl;
+    WIN32_FIND_DATAA fd;
+    HANDLE f;
+    STARTUPINFOA si;
+    PROCESS_INFORMATION pi;
+    SYSTEMTIME st;
+    DWORD code = 1;
+    int n = 0, i, keep, ok = 0;
+
+    snprintf(pat, sizeof pat, "%s\\halo2-*.log", logs);
+    if ((f = FindFirstFileA(pat, &fd)) != INVALID_HANDLE_VALUE) {
+        do { if (n < 64) snprintf(names[n++], MAX_PATH, "%s", fd.cFileName); } while (FindNextFileA(f, &fd));
+        FindClose(f);
+    }
+    if (!n) return 0;
+    qsort(names, (size_t)n, MAX_PATH, name_desc);
+    snprintf(pat, sizeof pat, "%s\\halo2-report-*.zip", logs);          /* one report zip at a time */
+    if ((f = FindFirstFileA(pat, &fd)) != INVALID_HANDLE_VALUE) {
+        do { snprintf(p, sizeof p, "%s\\%s", logs, fd.cFileName); DeleteFileA(p); } while (FindNextFileA(f, &fd));
+        FindClose(f);
+    }
+    GetLocalTime(&st);
+    snprintf(zip, zn, "%s\\halo2-report-%04u%02u%02u-%02u%02u%02u.zip", logs, st.wYear, st.wMonth, st.wDay,
+             st.wHour, st.wMinute, st.wSecond);
+    snprintf(set, sizeof set, "%s\\settings-for-report.txt", logs);
+    settings_copy(set);
+    GetSystemDirectoryA(tar, sizeof tar);
+    strncat(tar, "\\tar.exe", sizeof tar - strlen(tar) - 1);
+    if (GetFileAttributesA(tar) == INVALID_FILE_ATTRIBUTES) { DeleteFileA(set); return 0; }
+    h2_bin_path(root, "halo2_crash.log", bin, sizeof bin);
+    if ((sl = strrchr(bin, '\\')) != NULL) *sl = 0;
+
+    for (keep = n < 3 ? n : 3; keep >= 1 && !ok; keep = keep > 1 ? 1 : 0) {   /* 3 logs; just the newest if too big */
+        snprintf(cmd, sizeof cmd, "\"%s\" -a -c -f \"%s\" -C \"%s\"", tar, zip, logs);
+        for (i = 0; i < keep; i++) { strncat(cmd, " \"", sizeof cmd - strlen(cmd) - 1); strncat(cmd, names[i], sizeof cmd - strlen(cmd) - 1); strncat(cmd, "\"", sizeof cmd - strlen(cmd) - 1); }
+        if (GetFileAttributesA(set) != INVALID_FILE_ATTRIBUTES) strncat(cmd, " settings-for-report.txt", sizeof cmd - strlen(cmd) - 1);
+        {
+            int first = 1;
+            const char *crash[] = { "halo2_crash.log", "halo2_crash.dmp" };
+            for (i = 0; i < 2; i++) {
+                snprintf(p, sizeof p, "%s\\%s", bin, crash[i]);
+                if (!recent_file(p, 7)) continue;
+                if (first) { size_t l = strlen(cmd); snprintf(cmd + l, sizeof cmd - l, " -C \"%s\"", bin); first = 0; }
+                strncat(cmd, " ", sizeof cmd - strlen(cmd) - 1);
+                strncat(cmd, crash[i], sizeof cmd - strlen(cmd) - 1);
+            }
+        }
+        memset(&si, 0, sizeof si); si.cb = sizeof si; si.dwFlags = STARTF_USESHOWWINDOW; si.wShowWindow = SW_HIDE;
+        DeleteFileA(zip);
+        if (CreateProcessA(NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, logs, &si, &pi)) {
+            WaitForSingleObject(pi.hProcess, 60000);
+            GetExitCodeProcess(pi.hProcess, &code);
+            CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+        }
+        {
+            WIN32_FILE_ATTRIBUTE_DATA a;
+            ok = code == 0 && GetFileAttributesExA(zip, GetFileExInfoStandard, &a) && a.nFileSizeLow > 0 &&
+                 !a.nFileSizeHigh && a.nFileSizeLow < 24u * 1024 * 1024;           /* GitHub takes 25 MB */
+        }
+        if (keep == 1) break;
+    }
+    DeleteFileA(set);
+    if (!ok) DeleteFileA(zip);
+    return ok;
+}
+
 static void do_report(HWND h)
 {
     char root[MAX_PATH], logs[MAX_PATH], newest[MAX_PATH] = "", pat[MAX_PATH], exe[MAX_PATH];
     char ver[32] = "?", cpu[96] = "?", gpu[128] = "?", osname[64] = "Windows", disp[16] = "", build[16] = "";
-    char body[2048], url[8192], arg[MAX_PATH + 16];
+    char body[2048], url[8192], arg[MAX_PATH + 16], zip[MAX_PATH] = "", shown[MAX_PATH];
+    int zipped;
     WIN32_FIND_DATAA fd;
     HANDLE f;
     DISPLAY_DEVICEA dev;
@@ -636,26 +751,43 @@ static void do_report(HWND h)
     ms.dwLength = sizeof ms;
     GlobalMemoryStatusEx(&ms);
 
+    zipped = newest[0] && report_zip(root, logs, zip, sizeof zip);
+    {
+        const char *b = strrchr(zip, '\\');
+        snprintf(shown, sizeof shown, "%s", zipped ? (b ? b + 1 : zip) : newest[0] ? newest : "halo2-....log");
+    }
     snprintf(body, sizeof body,
              "**What happened?**\n\n\n"
              "**What were you doing just before?** (a level, the menus, Xbox Live, changing settings...)\n\n\n"
              "**Log:** drag the selected file from the logs folder that just opened (%s) into this box.\n\n"
              "---\nGame %s | %s %s (build %s) | %s | %s | %llu GB\n",
-             newest[0] ? newest : "halo2-....log", ver, osname, disp, build, cpu, gpu,
+             shown, ver, osname, disp, build, cpu, gpu,
              (unsigned long long)((ms.ullTotalPhys + (1ull << 29)) >> 30));
     strcpy(url, "https://github.com/dalves408/halo2-recomp/issues/new?title=");
     url_append(url, sizeof url, "Problem: ");
     strcat(url, "&body=");
     url_append(url, sizeof url, body);
 
-    if (newest[0]) {
+    if (zipped) {
+        snprintf(arg, sizeof arg, "/select,\"%s\"", zip);
+        ShellExecuteA(h, "open", "explorer.exe", arg, NULL, SW_SHOWNORMAL);
+    } else if (newest[0]) {
         snprintf(arg, sizeof arg, "/select,\"%s\\%s\"", logs, newest);
         ShellExecuteA(h, "open", "explorer.exe", arg, NULL, SW_SHOWNORMAL);
     } else {
         ShellExecuteA(h, "open", logs, NULL, NULL, SW_SHOWNORMAL);
     }
     ShellExecuteA(h, "open", url, NULL, NULL, SW_SHOWNORMAL);
-    MessageBoxA(h, newest[0]
+    MessageBoxA(h, zipped
+                ? "Two windows opened:\n\n"
+                  "  - your logs folder, with a report zip selected (your last 3 game logs, any crash report from this "
+                  "week, and your settings)\n"
+                  "  - a new problem report on GitHub (it needs a free GitHub account)\n\n"
+                  "Say what happened, then drag the selected zip onto the report and submit it.\n\n"
+                  "Report right after the problem, so it is in the logs. The zip holds no personal information: your "
+                  "Windows user name is blanked out in the logs, and addresses and names are left out of the settings.\n\n"
+                  "Using RecompLauncher? Its own report button sends the log for you."
+                : newest[0]
                 ? "Two windows opened:\n\n"
                   "  - your logs folder, with the newest log selected\n"
                   "  - a new problem report on GitHub (it needs a free GitHub account)\n\n"
