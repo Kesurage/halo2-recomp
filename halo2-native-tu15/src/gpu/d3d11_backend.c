@@ -9518,6 +9518,7 @@ static void view_columns(const Nv2aSurface *s)
         s_view_mid = (s_view_x0 + s_view_x1) * 0.5f;   /* h2_interp.c centres a quarter's window */
 }
 
+static uint32_t s_hud_scope_gen = 0xFFFFFFFFu;   /* the frame a zoom overlay (WIDE_SCOPE) was drawn in */
 static float hud_anchor_pick(const Nv2aXVsBatch *b, const Vsh *v);
 /* the render log (data\rtlog.trigger) gets every HUD piece's anchor: its view, its extent, the side it went to */
 static float hud_anchor(const Nv2aXVsBatch *b, const Vsh *v)
@@ -9577,6 +9578,18 @@ static float hud_anchor_pick(const Nv2aXVsBatch *b, const Vsh *v)
     }
     if (s_hud_menu)
         return 1.0f;
+    if (s_hud_scope_gen == s_gen) {
+        /* A zoom overlay is up (2026-12-17, the user on hpvictus with an xemu shot; GitHub issue #32, Fray482's Beam
+         * Rifle): its lens is drawn as WIDE_SCOPE pieces, which never come here, and the battery and heat meters and
+         * tick lines drawn on it, near its ends, went to the screen edges by the thirds rule. The pieces in the middle
+         * band of the view stay centred with the lens; the HUD's own rows (top and bottom) still go to the edges. */
+        float top = 0.0f, bot = 0.0f, h = s_view_y1 - s_view_y0;
+        if (hud_axis_range(b, v, 1, &top, &bot) && top < bot && top >= s_view_y0 + h * 0.25f && bot <= s_view_y1 - h * 0.25f) {
+            s_hud_rule = 21;
+            s_hud_prev_side = 0.0f;
+            return 1.0f;
+        }
+    }
     if (s_view_x1 - s_view_x0 < 600.0f) {
         /* a split-screen player's view (2026-12-07 render log, four players): Halo packs the quarter's top row tight
          * (the grenade counts run on into the ammo box), so the screen-wide rule below (thirds, and a run of pieces
@@ -10545,6 +10558,8 @@ static int d3d_submit_vertex_draw(const Nv2aSurface *s, const Nv2aXVsBatch *b)
         if (s_hud_moved && s_hud_gen == s_gen && wideinfo[1] < 0.5f && s_cur && s_cur->w == 640 && s_cur->h == 480
                 && b->xb.state && b->xb.state->depth_test_enable && b->xb.state->depth_write)
             s_hud_new_scene = 1;
+        if (wideinfo[1] > 0.5f && (unsigned)(wideinfo[2] + 0.5f) == WIDE_SCOPE && hud_in_play())
+            s_hud_scope_gen = s_gen;            /* a zoom overlay this frame: what is drawn on it stays with it */
         if (wideinfo[1] > 0.5f && wideinfo[2] < 0.5f)
             wideinfo[1] = hud_anchor(b, v);     /* 1 centred, 2 left edge, 3 right edge */
         else if (wideinfo[1] > 0.5f && rtlog_on())
