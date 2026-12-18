@@ -20,6 +20,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <dirent.h>
+#include <unistd.h>
 
 extern void xbox_InputSetMouseKeys(int on);             /* toolkit input/keyboard.c */
 extern void xbox_InputKeySet(int vk, int down);
@@ -281,6 +283,87 @@ static int steam_name(const char *n)
     return n && (SDL_strcasestr(n, "steam") || SDL_strcasestr(n, "valve"));
 }
 
+/* Every controller-like device, for reports like #38 (a Steam Controller not seen on SteamOS): what SDL opened as a
+ * joystick (with its IDs and whether it counts as a gamepad), what the kernel has (/proc/bus/input/devices: SDL leaves
+ * out some of these on purpose, such as Steam's virtual pad when Steam didn't start the game), the HID devices and
+ * whether this user may open them (SDL's own Steam Controller and Deck drivers need that), and Steam's settings. */
+static int pad_like(const char *n, unsigned vid, const char *handlers)
+{
+    return (handlers && strstr(handlers, "js")) || vid == 0x28de || vid == 0x045e || vid == 0x054c || vid == 0x057e ||
+           (n && (SDL_strcasestr(n, "controller") || SDL_strcasestr(n, "gamepad") || SDL_strcasestr(n, "pad") ||
+                  SDL_strcasestr(n, "steam") || SDL_strcasestr(n, "valve") || SDL_strcasestr(n, "joystick") ||
+                  SDL_strcasestr(n, "xbox") || SDL_strcasestr(n, "x-box")));
+}
+
+static void log_joysticks(void)
+{
+    int i, n = 0;
+    SDL_JoystickID *js = SDL_GetJoysticks(&n);
+    const char *env[] = { "SteamGameId", "SteamAppId", "SDL_GAMECONTROLLER_ALLOW_STEAM_VIRTUAL_GAMEPAD",
+                          "SDL_GAMECONTROLLER_IGNORE_DEVICES", "SDL_JOYSTICK_HIDAPI", "SDL_JOYSTICK_HIDAPI_STEAM" };
+    FILE *f;
+    DIR *d;
+    struct dirent *de;
+
+    for (i = 0; i < (int)(sizeof env / sizeof env[0]); i++) {
+        const char *v = getenv(env[i]);
+        fprintf(stderr, "[JOY] env %s=%.160s\n", env[i], v ? v : "(not set)");
+    }
+    fprintf(stderr, "[JOY] SDL joysticks: %d\n", n);
+    for (i = 0; i < n; i++)
+        fprintf(stderr, "[JOY] SDL %u: \"%s\" %04x:%04x %s type %d path %s\n", (unsigned)js[i],
+                SDL_GetJoystickNameForID(js[i]) ? SDL_GetJoystickNameForID(js[i]) : "?",
+                SDL_GetJoystickVendorForID(js[i]), SDL_GetJoystickProductForID(js[i]),
+                SDL_IsGamepad(js[i]) ? "gamepad" : "NOT a gamepad (no mapping)", (int)SDL_GetJoystickTypeForID(js[i]),
+                SDL_GetJoystickPathForID(js[i]) ? SDL_GetJoystickPathForID(js[i]) : "?");
+    SDL_free(js);
+
+    if ((f = fopen("/proc/bus/input/devices", "r"))) {    /* blocks: I: ids, N: name, H: handlers, blank line */
+        char line[512], name[256] = "", handlers[256] = "";
+        unsigned bus = 0, vid = 0, pid = 0, ver = 0;
+        int more = 1;
+        while (more) {
+            more = fgets(line, sizeof line, f) != NULL;
+            if (more && line[0] != '\n') {
+                line[strcspn(line, "\n")] = 0;
+                if (!strncmp(line, "I:", 2)) sscanf(line, "I: Bus=%x Vendor=%x Product=%x Version=%x", &bus, &vid, &pid, &ver);
+                else if (!strncmp(line, "N: Name=", 8)) snprintf(name, sizeof name, "%s", line + 8);
+                else if (!strncmp(line, "H: Handlers=", 12)) snprintf(handlers, sizeof handlers, "%s", line + 12);
+                continue;
+            }
+            if (name[0] && pad_like(name, vid, handlers))
+                fprintf(stderr, "[JOY] kernel: %s %04x:%04x bus %x ver %x handlers %s\n", name, vid, pid, bus, ver, handlers);
+            name[0] = handlers[0] = 0; vid = pid = bus = ver = 0;
+        }
+        fclose(f);
+    }
+
+    if ((d = opendir("/sys/class/hidraw"))) {
+        while ((de = readdir(d))) {
+            char p[512], line[256], hname[160] = "", hid[64] = "", dev[300];
+            if (strncmp(de->d_name, "hidraw", 6)) continue;
+            snprintf(p, sizeof p, "/sys/class/hidraw/%s/device/uevent", de->d_name);
+            if ((f = fopen(p, "r"))) {
+                while (fgets(line, sizeof line, f)) {
+                    line[strcspn(line, "\n")] = 0;
+                    if (!strncmp(line, "HID_NAME=", 9)) snprintf(hname, sizeof hname, "%s", line + 9);
+                    else if (!strncmp(line, "HID_ID=", 7)) snprintf(hid, sizeof hid, "%s", line + 7);
+                }
+                fclose(f);
+            }
+            {
+                unsigned b = 0, v = 0, pr = 0;
+                sscanf(hid, "%x:%x:%x", &b, &v, &pr);
+                if (!pad_like(hname, v, NULL)) continue;
+                snprintf(dev, sizeof dev, "/dev/%s", de->d_name);
+                fprintf(stderr, "[JOY] hid: %s \"%s\" %04x:%04x %s\n", de->d_name, hname, v, pr,
+                        access(dev, R_OK | W_OK) == 0 ? "can open" : "NO permission (SDL's own driver can't read it)");
+            }
+        }
+        closedir(d);
+    }
+}
+
 static void log_devices(void)
 {
     int i, k = 0, m = 0, g = 0;
@@ -297,6 +380,7 @@ static void log_devices(void)
     SDL_free(kb);
     SDL_free(ms);
     SDL_free(gp);
+    log_joysticks();
 }
 
 static const char *what_of(const SDL_Event *e)
@@ -373,6 +457,12 @@ int linux_input_filter(const SDL_Event *e)
     switch (e->type) {
     case SDL_EVENT_KEYBOARD_ADDED:
         if (logged) fprintf(stderr, "[INPUT] keyboard added %u: %s\n", (unsigned)e->kdevice.which, SDL_GetKeyboardNameForID(e->kdevice.which));
+        return 0;
+    case SDL_EVENT_JOYSTICK_ADDED:
+        if (logged) fprintf(stderr, "[JOY] added %u: \"%s\" %04x:%04x %s\n", (unsigned)e->jdevice.which,
+                            SDL_GetJoystickNameForID(e->jdevice.which) ? SDL_GetJoystickNameForID(e->jdevice.which) : "?",
+                            SDL_GetJoystickVendorForID(e->jdevice.which), SDL_GetJoystickProductForID(e->jdevice.which),
+                            SDL_IsGamepad(e->jdevice.which) ? "gamepad" : "NOT a gamepad (no mapping)");
         return 0;
     case SDL_EVENT_MOUSE_ADDED:
         if (logged) fprintf(stderr, "[INPUT] mouse added %u: %s\n", (unsigned)e->mdevice.which, SDL_GetMouseNameForID(e->mdevice.which));
