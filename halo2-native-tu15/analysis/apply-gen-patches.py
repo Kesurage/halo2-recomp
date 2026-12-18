@@ -1224,3 +1224,23 @@ hook = "    h2_interp_view_render(eax, MEM32(esp + 8), MEM32(esp + 0x18));   /* 
 patch(p55, hook, hook + "    if (h2_server_noviews()) { g_ebp = ebp; g_seh_ebp = ebp; esp += 72; return; }   /* headless server (hand hook) */\n",
       "if (h2_server_noviews()) { g_ebp = ebp;")
 patch(p55, "#include <math.h>\n", "#include <math.h>\n\nint h2_server_noviews(void);\n", "int h2_server_noviews(void);")
+
+# 56. Per-category volumes (src/h2_audio.c). sub_0021F780 and sub_0021F7F0 (both called only by sub_00127CF0, a
+#     sound's gain) return a sound's lowest and highest gain in dB: its sound class's gain bounds (sncl element
+#     +0x20 / +0x24, the class byte at snd! +2) plus its scale's. Both add g_h2_class_db[class], the volume slider of
+#     the class's category (music, dialogue, effects, ambient) in dB.
+for va56 in ("0021F780", "0021F7F0"):
+    p56 = find(f"void sub_{va56}(void)\n{{")
+    s56 = p56.read_text(encoding="utf-8")
+    a56 = s56.index(f"void sub_{va56}(void)\n{{"); b56 = s56.index("\n}\n", a56)
+    body = s56[a56:b56]
+    if "g_h2_class_db" in body:
+        print(f"{p56.name}: already patched (sound class volume {va56})"); continue
+    old1 = "    ecx = (uint32_t)(int32_t)SMEM8(edx + 2);\n"
+    old2 = "    xmm0.f[0] = xmm0.f[0] + MEMF(esp); /* addss */\n"
+    if body.count(old1) != 1 or body.count(old2) != 1: sys.exit(f"sub_{va56}: anchors not found once")
+    body = body.replace(old1, "    g_h2_snd_cls = MEM8(edx + 2);   /* sound class volume (hand hook, src/h2_audio.c) */\n" + old1)
+    body = body.replace(old2, old2 + "    xmm0.f[0] += g_h2_class_db[g_h2_snd_cls & 63];   /* sound class volume (hand hook) */\n")
+    p56.write_text(s56[:a56] + body + s56[b56:], encoding="utf-8"); print(f"{p56.name}: patched (sound class volume {va56})")
+patch(find("void sub_0021F780(void)\n{"), "#include <math.h>\n",
+      "#include <math.h>\n\nextern uint8_t g_h2_snd_cls;\nextern float g_h2_class_db[64];\n", "extern float g_h2_class_db[64];")

@@ -31,6 +31,7 @@
 
 #include "h2_layout.h"
 #include "settings.h"
+#include "version.h"
 
 extern volatile LONG g_gpu_present_count;      /* toolkit gpu_present.c */
 extern volatile LONG g_gpu_new_frame_count;    /* the same, new frames from the game only (no repeats) */
@@ -155,7 +156,11 @@ static void build_line(void)
             }
         fclose(f);
     }
+#ifdef H2_LINUX_GAME
+    putf("[BUILD] Halo 2 Recomp (Linux game) %s | %s | %s, %ld logical CPUs\n", H2N_VERSION, os, cpu, sysconf(_SC_NPROCESSORS_ONLN));
+#else
     putf("[BUILD] h2server (Linux dedicated server) | %s | %s, %ld logical CPUs\n", os, cpu, sysconf(_SC_NPROCESSORS_ONLN));
+#endif
 }
 void h2_diag_video(const char *why) { (void)why; }
 static void crash_signal(int sig, siginfo_t *si, void *uc)

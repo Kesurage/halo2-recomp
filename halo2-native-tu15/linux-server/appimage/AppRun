@@ -125,6 +125,38 @@ fail() {
 
 # ---- the install folder ----
 remember() { mkdir -p "$CFG" && printf '%s\n' "$1" > "$CFG/install-dir"; }
+
+# A game install (the game's AppImage, or its settings.txt, beside game_files): the server must not use the game's
+# own data folder -- its server.ini ([server] enabled=1) and profiles would land in the game's (GitHub issue #38,
+# 2026-12-18). It gets <game>/server as its own install instead, as on Windows (<install>\server): its own data
+# folder, the game's game_files and downloadable content (Map Pack, Vista maps) linked, so no second import.
+game_install() {
+    [ -f "$1/game_files/default.xbe" ] || return 1
+    [ -f "$1/settings.txt" ] && return 0
+    for f in "$1"/Halo2-Recomp*.AppImage; do [ -e "$f" ] && return 0; done
+    return 1
+}
+server_in_game() {
+    G=$1; S="$G/server"
+    mkdir -p "$S/data" 2>/dev/null || fail "The folder $S cannot be made."
+    [ -e "$S/game_files" ] || ln -s ../game_files "$S/game_files" || fail "$S/game_files cannot be made."
+    if [ -d "$G/data/TDATA/4d530064/\$c" ] && [ ! -e "$S/data/TDATA/4d530064/\$c" ]; then
+        mkdir -p "$S/data/TDATA/4d530064" && ln -s "../../../../data/TDATA/4d530064/\$c" "$S/data/TDATA/4d530064/\$c"
+    fi
+    [ -f "$G/data/mappack.txt" ] && [ ! -f "$S/data/mappack.txt" ] && cp -p "$G/data/mappack.txt" "$S/data/"
+    # the name Setup's window asked for (it writes it into the folder that was picked: the game's)
+    [ -f "$G/data/server_name.txt" ] && [ ! -f "$S/data/server_name.txt" ] && cp -p "$G/data/server_name.txt" "$S/data/"
+    if [ -f "$G/data/server.ini" ] && [ ! -f "$S/data/server.ini" ]; then
+        # an older server ran in the game's data folder: its settings come along, and the game's copy stops
+        # saying "server" (older games turned their controllers off when it did)
+        for f in server.ini server_stats.txt; do
+            [ -f "$G/data/$f" ] && cp -p "$G/data/$f" "$S/data/$f"
+        done
+        awk '/^\[/ { sec = $0; sub(/\r$/, "", sec) } sec == "[server]" && /^enabled=/ { print (/\r$/ ? "enabled=0\r" : "enabled=0"); next } { print }' \
+            "$G/data/server.ini" > "$G/data/server.ini.tmp" && mv -f "$G/data/server.ini.tmp" "$G/data/server.ini"
+    fi
+    printf '%s\n' "$S"
+}
 if [ -n "$H2_DIR" ]; then
     DIR=$H2_DIR
 else
@@ -158,6 +190,10 @@ else
         DIR=$(cd "$DIR" && pwd)
         remember "$DIR"
     fi
+fi
+if game_install "$DIR"; then
+    DIR=$(server_in_game "$DIR") || exit 1
+    remember "$DIR"
 fi
 export H2_DIR="$DIR"
 [ "$PASS" = 1 ] && exec "$BIN/h2server" "$@"

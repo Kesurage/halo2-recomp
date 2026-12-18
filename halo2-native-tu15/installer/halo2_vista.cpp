@@ -841,7 +841,7 @@ struct Builder {
         if (cls == "ugh!") {
             auto it = node->blocks.find(0x40);
             if (it != node->blocks.end())
-                for (auto &e : it->second) w32(&e->data[0], xbox_copy(m, r32(&e->data[0]), r32(&e->data[4]) & 0x3fffff, 4));
+                for (auto &e : it->second) w32(&e->data[0], xbox_copy(m, r32(&e->data[0]), r32(&e->data[4]) & 0x3fffff));   /* 0x200 like all raw: the engine reads sound in 512-byte steps (4-byte starts played as loud crackle) */
         }
         if (cls == "matg") {
             for (uint32_t b0 = 0x188; b0 < 0x284; b0 += 0x1c) {
@@ -1484,7 +1484,7 @@ struct Builder {
                 for (int c = 0; c < std::max(cc, 0); c++) {
                     NodeP ch; append(G, CHUNK, el(CHUNK, fc + c), &ch);
                     uint32_t o = r32(&ch->data[0]), sz = r32(&ch->data[4]);
-                    w32(&ch->data[0], snd_raw(n, o, sz & 0x3fffff, 4));
+                    w32(&ch->data[0], snd_raw(n, o, sz & 0x3fffff, 0x200));
                 }
                 w16(q + 0xC, (uint16_t)(cc > 0 ? nfc : fc));
             }
@@ -1812,7 +1812,7 @@ static const struct { const char *name, *sha1; } VISTA_FILES[] = {
     { "shared.map", "4b7d0918bf3eb597720c13502b4b1c722ff6df5b" },
     { "mainmenu.map", "8230517063a1fda858288155d523ce734481d285" },
 };
-static const char *const TESTED_SHA1[2] = { "0a7dc5476753e27a0b6f9fcf8cbed1b5e700dff4", "4bf815720881a6830f62cb898a2be71c28fd5c71" };
+static const char *const TESTED_SHA1[2] = { "f6e981e73a3e02a6e12864c3fda6dc763233d99c", "778fc488ec6ea80e543d032e483fd46aef9723d1" };
 
 static bool write_file(const fs::path &p, const Bytes &b)
 {

@@ -50,7 +50,10 @@ static int server_no_pads(void)
     static volatile LONG v = -1;
     if (v < 0) {
         LONG on = 0;
-#ifdef H2_LINUX_SERVER
+#if defined(H2_LINUX_GAME)
+        /* The Linux game (AppImage) is always the game: a server.ini left in the same install by the server
+         * AppImage must not turn its controllers off (GitHub issue #38, 2026-12-18). */
+#elif defined(H2_LINUX_SERVER)
         char ini[MAX_PATH], *sl;
         if (GetModuleFileNameA(NULL, ini, sizeof ini) && (sl = strrchr(ini, '\\')) != NULL) {
             sl[1] = 0;
