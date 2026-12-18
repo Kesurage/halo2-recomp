@@ -882,13 +882,23 @@ static void restore_objects(void)
  * after the draw. A new particle has no history and shows where it is. */
 typedef struct {
     uint32_t ptr;               /* guest address holding the array header's address */
-    uint32_t field;             /* offset of the position (3 floats) in a record */
+    uint32_t field;             /* offset of the position (3 floats) in a record: what is drawn */
+    uint32_t src;               /* offset of the game's own position from its last update (most: field) */
     uint32_t max;               /* tracked records at most */
     const char *name;
 } PointArray;
 
 static const PointArray s_point_arrays[] = {
-    { 0x52D714u, 0x1Cu, 1024u, "particles" },
+    { 0x52D714u, 0x1Cu, 0x1Cu, 1024u, "particles" },
+    /* Particle-system emitters (GitHub issue #39, 2026-12-18, Delta Halo intro: ships'
+     * engine glows swung back and forth against their blended hulls every frame). The
+     * update sets an emitter's place (+0x34) and its last place (+0x40) to where its
+     * object's marker is; the per-frame update then sets +0x34 again from the marker,
+     * on frames with an update only, and by then it reads the blended pose. So on the
+     * frame between updates the glow stayed half a step behind its hull. Blend +0x40,
+     * the game's own place, like the objects, and draw it at +0x34 every frame.
+     * RECOMP_HALO2_INTERP_EMITTERS=0 leaves them (test). */
+    { 0x52D718u, 0x34u, 0x40u, 256u, "particle emitters" },
 };
 #define POINT_ARRAYS (sizeof s_point_arrays / sizeof s_point_arrays[0])
 
@@ -917,13 +927,18 @@ static void blend_points(double now)
         const PointArray *pa = &s_point_arrays[a];
         uint32_t hdr = MEM32(pa->ptr), max, size, data;
         PointTrack *tr;
+        static int emitters = -1;
+        if (emitters < 0)
+            emitters = !(getenv("RECOMP_HALO2_INTERP_EMITTERS") && getenv("RECOMP_HALO2_INTERP_EMITTERS")[0] == '0');
+        if (a > 0 && !emitters)
+            continue;
         if (hdr < 0x80000000u || hdr >= GUEST_HIGH_END || MEM32(hdr + 0x2C) != DATA_ARRAY_SIG)
             continue;
         max = MEM32(hdr + ARRAY_MAX) & 0xFFFFu;
         size = MEM32(hdr + 0x24);
         data = MEM32(hdr + ARRAY_DATA);
         if (max > pa->max) max = pa->max;
-        if (size < pa->field + 12u || size > 0x1000u || data < 0x80000000u || data + max * size > GUEST_HIGH_END)
+        if (size < pa->field + 12u || size < pa->src + 12u || size > 0x1000u || data < 0x80000000u || data + max * size > GUEST_HIGH_END)
             continue;
         if (!s_points[a] && !(s_points[a] = (PointTrack *)calloc(pa->max, sizeof(PointTrack))))
             continue;
@@ -937,8 +952,10 @@ static void blend_points(double now)
                 t->handle = 0;
                 continue;
             }
+            if (pa->src != pa->field && salt)
+                handle = 0x10000u | i;              /* the game makes its emitters anew on each update: one per slot (a move far away is a jump) */
             t->va = rec + pa->field;
-            g = guest_floats(t->va);
+            g = guest_floats(rec + pa->src);
             memcpy(raw, g, sizeof raw);
             if (!isfinite(raw[0]) || !isfinite(raw[1]) || !isfinite(raw[2]))
                 continue;
@@ -969,8 +986,15 @@ static void blend_points(double now)
                 t->shown[2] += s_lift_points > 0 ? s_lift_points : s_lift_on;
             } else {
                 alpha = (float)((now - t->t + s_frame_dt) * 30.0);
-                if (alpha >= 1.0f || !memcmp(t->prev, t->cur, sizeof raw))
+                if (alpha >= 1.0f || !memcmp(t->prev, t->cur, sizeof raw)) {
+                    if (pa->src != pa->field && memcmp(guest_floats(t->va), t->cur, sizeof raw)) {
+                        memcpy(t->shown, t->cur, sizeof raw);   /* drawn where the game has it now, not where the last frame's pose put it */
+                        memcpy(guest_floats(t->va), t->shown, sizeof raw);
+                        t->moved = 1;
+                        t->shown_frame = s_frame;
+                    }
                     continue;
+                }
                 if (alpha < 0.0f) alpha = 0.0f;
                 for (k = 0; k < 3; k++) {
                     d = t->cur[k] - t->prev[k];
