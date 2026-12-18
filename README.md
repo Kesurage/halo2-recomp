@@ -2,6 +2,7 @@
 
 <a href="https://recomplauncher.com/game/halo2-recomp"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a>
 [![Install With Decomp Buddy](https://decompbuddy.com/install-button.svg)](https://decompbuddy.com/games/halo-2-halo-2-recomp-xbox?install)
+[![Join the Discord](https://img.shields.io/badge/Discord-Join%20the%20community-5865F2?logo=discord&logoColor=white)](https://discord.gg/3PEbG27wYU)
 
 A static recompilation of the original Xbox Halo 2 into native programs for Windows x64,
 Linux (including the Steam Deck) and Android, built on the xboxrecomp toolkit. The x86 game
