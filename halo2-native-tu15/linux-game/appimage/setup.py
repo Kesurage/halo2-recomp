@@ -6,12 +6,15 @@ plays; opened anywhere else (or with --setup) it opens this window, which instal
 chooses and puts a copy of the AppImage there. Everything the game writes stays in that folder.
 
 Headless (no window, for scripts, SSH and servers):
-    Halo2-Recomp-*.AppImage --install <folder> [--iso <Halo 2 disc>] [--mappack-iso <Map Pack disc>] [--no-menu]
+    Halo2-Recomp-*.AppImage --install <folder> [--iso <Halo 2 disc>] [--mappack-iso <Map Pack disc>]
+                            [--vista-iso <Halo 2 Vista disc>] [--no-menu]
 Progress is printed as "[SETUP] NN% text" lines; exit 0 once the game files are ready.
 
 The disc images are found the same way in every build (2026-12-15): the ones named with --iso / --mappack-iso
 (H2_GAME_ISO / H2_MAPPACK_ISO), else any beside the AppImage, in the folder it was started from, or in the install
 folder. Each is identified from its own file list (the importers check every file's hash when they copy).
+A Halo 2 for Windows Vista disc image found the same way (or named with --vista-iso / H2_VISTA_ISO) gives Uplift and
+District: halo2_vista builds them on this machine (installer/halo2_vista.cpp), optional like the Map Pack.
 """
 import argparse
 import configparser
@@ -313,6 +316,52 @@ def installed_pack(dest):
     return (Path(dest) / 'data' / 'mappack.txt').is_file()
 
 
+VISTA_PACKAGE = Path('data') / 'TDATA' / '4d530064' / '$c' / '4d530064000000a0'
+
+
+def installed_vista(dest):
+    return (Path(dest) / VISTA_PACKAGE / 'ContentMeta.xbx').is_file()
+
+
+def is_vista_image(path):
+    """A PC DVD image (ISO 9660 at sector 16, no Xbox file system): perhaps Halo 2 for Windows Vista. halo2_vista
+    itself checks its map files (exit 3: not that disc)."""
+    try:
+        with open(path, 'rb') as f:
+            f.seek(16 * SECTOR + 1)
+            if f.read(5) != b'CD001':
+                return False
+            for base in BASES:
+                f.seek(base + 32 * SECTOR)
+                if f.read(20) == MAGIC:
+                    return False
+        return True
+    except OSError:
+        return False
+
+
+def find_vista(dest=None, near=()):
+    """The Vista disc image: the named one, else the first PC DVD image beside the AppImage, the other discs or in
+    the install folder (None: none, and the Vista maps are skipped)."""
+    named = os.environ.get('H2_VISTA_ISO')
+    if named:
+        return named
+    folders = disc_folders(dest) + [Path(p).resolve().parent for p in near if p and Path(p).is_file()]
+    seen = set()
+    for folder in folders:
+        if folder in seen:
+            continue
+        seen.add(folder)
+        try:
+            names = sorted(p for p in folder.iterdir() if p.is_file() and p.suffix.lower() == '.iso')
+        except OSError:
+            continue
+        for p in names:
+            if is_vista_image(p):
+                return str(p)
+    return None
+
+
 def own_entry(name):
     """Files that may already be in a folder Setup installs into directly."""
     low = name.lower()
@@ -566,7 +615,7 @@ class Installer:
         full = report
         if textures:        # the game files and Map Pack take the first half of the bar, the textures the rest
             report = lambda pct, text: full(None if pct is None else pct * 0.45, text)
-        need = (GAME_BYTES if game else 0) + (PACK_BYTES if pack else 0) + 200_000_000 + \
+        need = (GAME_BYTES if game else 0) + (PACK_BYTES if pack else 0) + 340_000_000 + \
             (TEXTURES['unpacked'] + max(p['bytes'] for p in TEXTURES['parts']) if textures else 0)
         if free_space(dest) < need:
             raise ValueError('At least %.1f GB of free space is needed in %s.' % (need / 1e9, dest))
@@ -610,6 +659,20 @@ class Installer:
                                     (' (' + Path(pack).name + ' is not the Map Pack disc)' if code in (3, 4)
                                      else ': ' + (err or 'the importer failed')) +
                                     '. The game works without them; run Setup again to add them.')
+            vista = None if installed_vista(dest) else find_vista(dest, (game, pack))
+            if vista and (BIN / 'halo2_vista').is_file():
+                def vista_line(line):
+                    m = re.match(r'PROGRESS (\d+) (\d+)', line)
+                    if m and int(m.group(2)):
+                        report(95 + int(m.group(1)) / int(m.group(2)) * 1, 'Building Uplift and District...')
+                report(95, 'Building Uplift and District from ' + Path(vista).name + '...')
+                code, err = self._run([str(BIN / 'halo2_vista'), str(vista), str(dest / 'game_files' / 'maps'),
+                                       str(dest / 'data')], vista_line)
+                if code == 0:
+                    self.log('Halo 2 Vista maps built from ' + str(vista))
+                elif code not in (2, 3):        # 2, 3: not the Vista disc (another PC DVD): quietly none
+                    warnings.append('Uplift and District could not be built from ' + Path(vista).name + ': ' +
+                                    (err or 'the converter failed') + '. The game works without them.')
             report = full
             if textures:
                 try:
@@ -958,6 +1021,10 @@ def headless(args):
         os.environ['H2_GAME_ISO'] = str(Path(args.iso).expanduser().resolve())
     if args.mappack_iso:
         os.environ['H2_MAPPACK_ISO'] = str(Path(args.mappack_iso).expanduser().resolve())
+    if args.vista_iso:
+        os.environ['H2_VISTA_ISO'] = str(Path(args.vista_iso).expanduser().resolve())
+    if getattr(args, 'vista_iso', None):
+        os.environ['H2_VISTA_ISO'] = str(Path(args.vista_iso).expanduser().resolve())
     last = [-1]
 
     def report(pct, text):
@@ -1615,6 +1682,8 @@ def main():
     parser.add_argument('--install', metavar='FOLDER', help='install without a window (headless)')
     parser.add_argument('--iso', help='the Halo 2 disc image or folder')
     parser.add_argument('--mappack-iso', help='the Multiplayer Map Pack disc image or folder (optional)')
+    parser.add_argument('--vista-iso', help='the Halo 2 for Windows Vista disc image or folder: Uplift and District '
+                                            '(optional)')
     parser.add_argument('--no-menu', action='store_true', help='do not add Halo 2 to the application menu')
     parser.add_argument('--textures', action='store_true', help='also install the hi-res texture pack (about '
                         '%.1f GB download)' % ((TEXTURES or {}).get('download', 0) / 1e9))

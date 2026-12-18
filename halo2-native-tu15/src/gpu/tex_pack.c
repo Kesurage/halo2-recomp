@@ -165,6 +165,9 @@ static int pack_remade(const char *path)
            (h[128] | h[129] << 8) == 28 /* DXGI_FORMAT_R8G8B8A8_UNORM */;
 }
 
+static char *s_alias_dirs[16];
+static int s_nalias_dirs;
+
 static void scan_dir(const char *dir, int depth)
 {
     char pattern[MAX_PATH];
@@ -186,6 +189,12 @@ static void scan_dir(const char *dir, int depth)
             continue;
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
             scan_dir(full, depth + 1);
+            continue;
+        }
+        if (depth > 0 && _stricmp(fd.cFileName, "mip_aliases.txt") == 0) {
+            /* an add-on pack in its own subfolder (textures\h2v: the Vista maps) brings its own aliases */
+            if (s_nalias_dirs < (int)(sizeof s_alias_dirs / sizeof s_alias_dirs[0]))
+                s_alias_dirs[s_nalias_dirs++] = _strdup(dir);
             continue;
         }
         n = strlen(fd.cFileName);
@@ -263,6 +272,8 @@ static void texpack_init(void)
     DWORD attr;
     int aliases;
     s_init = 1;
+    while (s_nalias_dirs > 0)
+        free(s_alias_dirs[--s_nalias_dirs]);
     if (e && e[0] == '0' && !e[1])
         return;
     if (e && *e)
@@ -278,6 +289,14 @@ static void texpack_init(void)
     dedupe_keys();
     aliases = load_aliases(dir);
     dedupe_keys();
+    {
+        int i;
+        for (i = 0; i < s_nalias_dirs; i++) {
+            if (s_alias_dirs[i])
+                aliases += load_aliases(s_alias_dirs[i]);
+            dedupe_keys();
+        }
+    }
     s_enabled = s_nfiles > 0;
     fprintf(stderr, "[TEXPACK] %d replacement texture(s), %d mip alias(es) from %s\n",
             s_nfiles, aliases, dir);

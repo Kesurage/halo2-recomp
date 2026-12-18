@@ -32,10 +32,12 @@ for a in "$@"; do
     case "$prev" in
         --iso|-iso) H2_GAME_ISO=$(readlink -f "$a"); export H2_GAME_ISO ;;
         --mappack-iso|-mappack-iso) H2_MAPPACK_ISO=$(readlink -f "$a"); export H2_MAPPACK_ISO ;;
+        --vista-iso|-vista-iso) H2_VISTA_ISO=$(readlink -f "$a"); export H2_VISTA_ISO ;;
     esac
     case "$a" in
         --iso=*) H2_GAME_ISO=$(readlink -f "${a#--iso=}"); export H2_GAME_ISO ;;
         --mappack-iso=*) H2_MAPPACK_ISO=$(readlink -f "${a#--mappack-iso=}"); export H2_MAPPACK_ISO ;;
+        --vista-iso=*) H2_VISTA_ISO=$(readlink -f "${a#--vista-iso=}"); export H2_VISTA_ISO ;;
         --install|--install=*) MODE=install ;;
         -h|--help) MODE=help ;;
     esac
@@ -56,6 +58,7 @@ Halo 2 Recomp: the original Xbox Halo 2 (title update 1.5), native on Linux.
   $(basename "$SELF") --setup          open Setup
   $(basename "$SELF") --play           play, never Setup
   $(basename "$SELF") --install <folder> [--iso <Halo 2 disc>] [--mappack-iso <Map Pack disc>] [--no-menu]
+                [--vista-iso <Halo 2 Vista disc>]  Uplift and District (also found by itself beside the AppImage)
                 [--textures]           install without a window (--textures: also the hi-res texture pack, a
                                        3.8 GB download; texture-NN.bin parts beside the AppImage are used instead)
 

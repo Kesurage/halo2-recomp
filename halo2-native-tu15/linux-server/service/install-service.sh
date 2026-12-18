@@ -6,7 +6,7 @@
 # folder where disc images are looked for (the AppImage's own folder).
 #
 #   sudo ./service/install-service.sh [--dir /srv/halo2] [--user halo2] [--name "My Halo 2 Server"]
-#                                     [--iso /path/Halo2.iso] [--mappack-iso /path/MapPack.iso] [--no-start]
+#                                     [--iso /path/Halo2.iso] [--mappack-iso /path/MapPack.iso] [--vista-iso /path/Vista.iso] [--no-start]
 #                                     [--init systemd|sysv] [--no-firewall] [--lcd] [--no-setup]
 #   sudo ./service/install-service.sh --uninstall      (keeps the install folder: game files, settings, profiles)
 #   sudo ./service/install-service.sh --purge [--yes]  everything: the service, the program, the install folder (game
@@ -29,6 +29,7 @@ while [ $# -gt 0 ]; do
         --name) NAME=$2; shift ;;
         --iso) ISO=$2; shift ;;
         --mappack-iso) MPISO=$2; shift ;;
+        --vista-iso) VISO=$2; shift ;;
         --no-start) START=0 ;;
         --no-firewall) FIREWALL=0 ;;           # leave ufw / firewalld alone
         --lcd) LCD=1 ;;
@@ -147,9 +148,9 @@ if [ -d "$SRC/usr/bin" ]; then
     # from the AppImage: its usr/ (the programs find their libraries in usr/lib), the programs as links into it
     rm -rf "${OPT:?}/usr"
     cp -a "$SRC/usr" "$OPT/usr"
-    for f in h2server halo2_import halo2_mappack; do rm -f "$OPT/$f"; ln -s "usr/bin/$f" "$OPT/$f"; done
+    for f in h2server halo2_import halo2_mappack halo2_vista; do rm -f "$OPT/$f"; ln -s "usr/bin/$f" "$OPT/$f"; done
 else
-    for f in h2server halo2_import halo2_mappack; do [ -f "$SRC/$f" ] && { rm -f "$OPT/$f"; install -m 755 "$SRC/$f" "$OPT/$f"; }; done
+    for f in h2server halo2_import halo2_mappack halo2_vista; do [ -f "$SRC/$f" ] && { rm -f "$OPT/$f"; install -m 755 "$SRC/$f" "$OPT/$f"; }; done
     rm -rf "${OPT:?}/usr"     # an AppImage install before
 fi
 install -m 755 "$SRC/service/h2server-service" "$OPT/h2server-service"
@@ -173,13 +174,14 @@ chown -R "$USER_NAME:" "$DIR/data"
 # $USER_NAME (a --no-setup install sets them up here anyway in that case). The server tells the Halo 2 disc and the
 # Map Pack's apart itself.
 can_read() { su -s /bin/sh -c 'test -r "$0"' "$USER_NAME" "$1" 2>/dev/null; }
-G= M= UNREAD=0
+G= M= V= UNREAD=0
 if [ ! -f "$DIR/game_files/default.xbe" ]; then
     LIST=
-    if [ -n "$ISO$MPISO" ]; then
-        for f in "$ISO" "$MPISO"; do [ -n "$f" ] && { [ -f "$f" ] || { echo "Disc image not found: $f"; exit 1; }; }; done
+    if [ -n "$ISO$MPISO$VISO" ]; then
+        for f in "$ISO" "$MPISO" "$VISO"; do [ -n "$f" ] && { [ -f "$f" ] || { echo "Disc image not found: $f"; exit 1; }; }; done
         LIST="${ISO:+$(readlink -f "$ISO")}
-${MPISO:+$(readlink -f "$MPISO")}"
+${MPISO:+$(readlink -f "$MPISO")}
+${VISO:+$(readlink -f "$VISO")}"
     else
         for d in "$SRC" "$RUN_DIR" ${H2_ISO_SEARCH:+"$H2_ISO_SEARCH"}; do
             for f in "$d"/*.iso "$d"/*.ISO "$d"/*.xiso "$d"/*.XISO; do [ -f "$f" ] && LIST="$LIST
@@ -192,11 +194,11 @@ $(readlink -f "$f")"; done
         if (n ~ /map[ _.-]*pack/) mp[++m] = $0; else print } END { for (i = 1; i <= m; i++) print mp[i] }' > "$TMPL"
     while IFS= read -r f; do
         case "$(dirname "$f")" in "$(readlink -f "$DIR")") continue ;; esac     # in the install folder already
-        if [ -z "$G" ]; then G=$f; elif [ -z "$M" ]; then M=$f; else continue; fi
+        if [ -z "$G" ]; then G=$f; elif [ -z "$M" ]; then M=$f; elif [ -z "$V" ]; then V=$f; else continue; fi
         can_read "$f" || UNREAD=1
     done < "$TMPL"
     rm -f "$TMPL"
-    if [ -n "$G$M" ]; then echo "Disc images for the first start: ${G:+$G }${M:+$M}"; fi
+    if [ -n "$G$M$V" ]; then echo "Disc images for the first start: ${G:+$G }${M:+$M }${V:+$V}"; fi
     if [ $UNREAD = 1 ] && [ $SETUP = 0 ]; then
         echo "$USER_NAME cannot read a disc image where it is: setting up the game files now instead of at the start."
         SETUP=1
@@ -215,7 +217,7 @@ fi
 # the folder, user, name and disc images of this run: set (replacing older ones), so a reinstall with other
 # options uses them (DIR and USER_NAME are the kept install's unless --dir / --user were given)
 [ -n "$NAME" ] && NAME_Q="\"$NAME\"" || NAME_Q=
-for kv in "H2_DIR=$DIR" "H2_USER=$USER_NAME" "H2_SERVER_NAME=$NAME_Q" "H2_GAME_ISO=$G" "H2_MAPPACK_ISO=$M"; do
+for kv in "H2_DIR=$DIR" "H2_USER=$USER_NAME" "H2_SERVER_NAME=$NAME_Q" "H2_GAME_ISO=$G" "H2_MAPPACK_ISO=$M" "H2_VISTA_ISO=$V"; do
     k=${kv%%=*} v=${kv#*=}
     [ -n "$v" ] || continue
     sed -i "/^$k=/d" /etc/default/h2server
@@ -271,13 +273,15 @@ if [ $SETUP = 1 ] && { [ ! -f "$DIR/game_files/default.xbe" ] || [ ! -f "$DIR/da
     echo "Setting up the game files in $DIR from the disc image where it is (a few minutes)..."
     if [ $UNREAD = 1 ]; then
         # root reads the image where it is; the files it makes go to the service's user
-        ( cd "$DIR" && env H2_DIR="$DIR" ${G:+"H2_GAME_ISO=$G"} ${M:+"H2_MAPPACK_ISO=$M"} "$OPT/h2server" -setup ) 2>&1 \
+        ( cd "$DIR" && env H2_DIR="$DIR" ${G:+"H2_GAME_ISO=$G"} ${M:+"H2_MAPPACK_ISO=$M"} ${V:+"H2_VISTA_ISO=$V"} \
+              "$OPT/h2server" -setup ) 2>&1 \
             || SETUP_RC=$?
         chown -R "$USER_NAME:" "$DIR"
     else
         su -s /bin/sh -c 'cd "$0" || exit 1; export H2_DIR="$0"; [ -n "$1" ] && export H2_GAME_ISO="$1"
-                          [ -n "$2" ] && export H2_MAPPACK_ISO="$2"; exec "$3/h2server" -setup' \
-            "$USER_NAME" "$DIR" "$G" "$M" "$OPT" 2>&1 || SETUP_RC=$?
+                          [ -n "$2" ] && export H2_MAPPACK_ISO="$2"; [ -n "$4" ] && export H2_VISTA_ISO="$4"
+                          exec "$3/h2server" -setup' \
+            "$USER_NAME" "$DIR" "$G" "$M" "$OPT" "$V" 2>&1 || SETUP_RC=$?
     fi
     if [ ! -f "$DIR/game_files/default.xbe" ]; then
         SETUP_RC=3

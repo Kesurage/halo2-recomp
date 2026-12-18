@@ -3,7 +3,7 @@
 # Build first with jammy_build.sh (Ubuntu 22.04 chroot, glibc 2.35: the AppImage runs on distros from 2022 on).
 # Needs appimagetool + its runtime in /root/tools (or APPIMAGETOOL / APPIMAGE_RUNTIME) and patchelf.
 #
-# Inside: usr/bin/{h2server, halo2_import, halo2_mappack, patches/}, usr/lib/ (SDL2, epoxy, libcrypto,
+# Inside: usr/bin/{h2server, halo2_import, halo2_mappack, halo2_vista, patches/}, usr/lib/ (SDL2, epoxy, libcrypto,
 # a few X11 extras, libdecor: the less common libraries, found through RPATH $ORIGIN/../lib so nothing the server starts
 # (xdg-open, the terminal, dialogs) inherits them), usr/share/halo2-server/{webui, profile-template},
 # AppRun (first start: Setup's window on a desktop, else no questions; app menu), halo2-server.desktop,
@@ -22,16 +22,16 @@ RUNTIME=${APPIMAGE_RUNTIME:-/root/tools/runtime-x86_64}
 PATCHELF=${PATCHELF:-$(command -v patchelf || echo /root/jammy/usr/bin/patchelf)}
 LIBROOT=${LIBROOT:-/root/jammy}                 # where the bundled libraries come from (the build's system)
 
-for f in "$B/h2server" "$B/halo2_import" "$B/halo2_mappack" "$TOOL" "$RUNTIME" "$PATCHELF"; do
+for f in "$B/h2server" "$B/halo2_import" "$B/halo2_mappack" "$B/halo2_vista" "$TOOL" "$RUNTIME" "$PATCHELF"; do
     [ -e "$f" ] || { echo "missing: $f"; exit 1; }
 done
 A=$(mktemp -d)/Halo2-Server.AppDir
 trap 'rm -rf "$(dirname "$A")"' EXIT
 mkdir -p "$A/usr/bin/patches" "$A/usr/lib" "$A/usr/share/halo2-server/webui" "$A/usr/share/halo2-server/profile-template"
 
-cp "$B/h2server" "$B/halo2_import" "$B/halo2_mappack" "$A/usr/bin/"
+cp "$B/h2server" "$B/halo2_import" "$B/halo2_mappack" "$B/halo2_vista" "$A/usr/bin/"
 strip --strip-debug "$A/usr/bin/h2server"
-strip "$A/usr/bin/halo2_import" "$A/usr/bin/halo2_mappack"
+strip "$A/usr/bin/halo2_import" "$A/usr/bin/halo2_mappack" "$A/usr/bin/halo2_vista"
 cp "$SRC"/installer/patches/*.tu15.h2p "$A/usr/bin/patches/"
 for l in libSDL2-2.0.so.0 libepoxy.so.0 libcrypto.so.3 libXinerama.so.1 libXxf86vm.so.1 libXss.so.1 libdecor-0.so.0; do
     p=$(ls "$LIBROOT"/usr/lib/x86_64-linux-gnu/$l "$LIBROOT"/lib/x86_64-linux-gnu/$l 2>/dev/null | head -n 1)
@@ -39,7 +39,7 @@ for l in libSDL2-2.0.so.0 libepoxy.so.0 libcrypto.so.3 libXinerama.so.1 libXxf86
     cp -L "$p" "$A/usr/lib/$l"
     strip --strip-unneeded "$A/usr/lib/$l" 2>/dev/null || true
 done
-for f in h2server halo2_import halo2_mappack; do "$PATCHELF" --set-rpath '$ORIGIN/../lib' "$A/usr/bin/$f"; done
+for f in h2server halo2_import halo2_mappack halo2_vista; do "$PATCHELF" --set-rpath '$ORIGIN/../lib' "$A/usr/bin/$f"; done
 "$PATCHELF" --set-rpath '$ORIGIN' "$A/usr/lib/libSDL2-2.0.so.0"
 
 cp "$SRC/src/webui/index.html" "$A/usr/share/halo2-server/webui/"

@@ -69,6 +69,8 @@ Source: "{#BuildDir}\Config.exe"; DestDir: "{app}"; DestName: "config.exe"; Flag
 Source: "{#BuildDir}\Halo2 Updater.exe"; DestDir: "{app}"; Flags: ignoreversion
 ; the Multiplayer Map Pack disc's maps and videos: run by Setup and by config.exe's EXTRAS page
 Source: "{#BuildDir}\halo2_mappack.exe"; DestDir: "{app}"; Flags: ignoreversion
+; Uplift and District built from the player's Halo 2 for Windows Vista disc: run by Setup and by config.exe's EXTRAS page
+Source: "{#BuildDir}\halo2_vista.exe"; DestDir: "{app}"; Flags: ignoreversion
 ; the hi-res texture pack's helper: config.exe and the F1 menu run it to download and install the pack
 Source: "{#BuildDir}\halo2_texture_download.exe"; DestDir: "{app}"; Flags: ignoreversion
 ; controllers (SDL3, zlib license): the game needs it beside halo2_recomp.exe
@@ -131,10 +133,10 @@ Filename: "{app}\halo2_recomp.exe"; Description: "Play Halo 2 now"; Flags: nowai
 
 [Code]
 var
-  SrcPage, UpdatePage, MapPage: TWizardPage;
-  SrcEdit, MapEdit: TNewEdit;
+  SrcPage, UpdatePage, MapPage, VistaPage: TWizardPage;
+  SrcEdit, MapEdit, VistaEdit: TNewEdit;
   MapVideos: TNewCheckBox;
-  MapError: String;
+  MapError, VistaError: String;
   UpdateOnly, UpdateMode: Boolean;
   OldDir, OldVer, NewVer: String;
   VerRel: Integer;          { -1: the installed version is older, 0: same, 1: newer than this Setup }
@@ -174,6 +176,12 @@ begin
   for I := 1 to 3 do
     if not FileExists(Dir + '\data\TDATA\4d530064\$c\4d5300640000000' + IntToStr(I) + '\ContentMeta.xbx') then
       Result := False;
+end;
+
+{ Uplift and District from the Halo 2 Vista disc are already in Dir's data folder (halo2_vista's package) }
+function VistaMapsPresent(Dir: String): Boolean;
+begin
+  Result := FileExists(Dir + '\data\TDATA\4d530064\$c\4d530064000000a0\ContentMeta.xbx');
 end;
 
 { The version of the game in Dir, from its exe ('' when unknown) }
@@ -360,6 +368,29 @@ begin
     MapEdit.Text := D;
 end;
 
+procedure BrowseVistaFile(Sender: TObject);
+var
+  F: String;
+begin
+  F := VistaEdit.Text;
+  if GetOpenFileName('Select the Halo 2 Vista disc image', F, '', 'Disc images (*.iso)|*.iso|All files (*.*)|*.*', 'iso') then
+    VistaEdit.Text := F;
+end;
+
+procedure BrowseVistaFolder(Sender: TObject);
+var
+  D: String;
+begin
+  D := VistaEdit.Text;
+  if BrowseForFolder('Select the Halo 2 Vista disc drive, a folder with its files, or the installed game''s folder', D, False) then
+    VistaEdit.Text := D;
+end;
+
+function WantVista: Boolean;
+begin
+  Result := (VistaEdit <> nil) and (Trim(VistaEdit.Text) <> '');
+end;
+
 function WantMapPack: Boolean;
 begin
   Result := (MapEdit <> nil) and (Trim(MapEdit.Text) <> '');
@@ -482,6 +513,32 @@ begin
   L := MakeLabel(MapPage, 'Another Day at the Beach, Halo 2: Killtacular, the audio test, the Halo 2 announcement ' +
     'trailer and Halo E3 2000. Watch them on the EXTRAS page of Halo 2 Recomp Settings, which can also re-encode ' +
     'them to H.264 to save space.', MapVideos.Top + MapVideos.Height + ScaleY(6));
+
+  { Optional: Uplift and District, the two maps only Halo 2 for Windows Vista had. They are built on this PC from the
+    player's Vista disc and the game files just installed (nothing of them ships with Setup). }
+  VistaPage := CreateCustomPage(MapPage.ID, 'Halo 2 Vista maps (optional)',
+    'If you have Halo 2 for Windows Vista, Setup can add its two extra multiplayer maps.');
+  L := MakeLabel(VistaPage, 'Halo 2 for Windows Vista disc: a disc image (.iso), the DVD drive, or a folder with its ' +
+    'files (the installed PC game''s folder works too). Leave this empty to skip it.', 0);
+  VistaEdit := TNewEdit.Create(VistaPage);
+  VistaEdit.Parent := VistaPage.Surface;
+  VistaEdit.Left := 0; VistaEdit.Top := L.Top + L.Height + ScaleY(4);
+  VistaEdit.Width := VistaPage.SurfaceWidth;
+  VistaEdit.Text := ExpandConstant('{param:VISTA|}');   { setup /VISTA=<image, drive or folder> }
+  B1 := TNewButton.Create(VistaPage);
+  B1.Parent := VistaPage.Surface;
+  B1.Caption := 'Disc image...';
+  B1.Left := 0; B1.Top := VistaEdit.Top + VistaEdit.Height + ScaleY(6);
+  B1.Width := ScaleX(110);
+  B1.OnClick := @BrowseVistaFile;
+  B2 := TNewButton.Create(VistaPage);
+  B2.Parent := VistaPage.Surface;
+  B2.Caption := 'Folder...';
+  B2.Left := B1.Left + B1.Width + ScaleX(8); B2.Top := B1.Top;
+  B2.Width := ScaleX(110);
+  B2.OnClick := @BrowseVistaFolder;
+  L := MakeLabel(VistaPage, 'Maps: Uplift and District, about 140 MB. Setup converts them from your Vista disc for ' +
+    'this game, which takes under a minute. Everyone in a match needs them to play them.', B1.Top + B1.Height + ScaleY(16));
 end;
 
 procedure CurPageChanged(CurPageID: Integer);
@@ -507,6 +564,9 @@ begin
   if (CurPageID = wpFinished) and WantMapPack and (MapError = '') then
     WizardForm.FinishedLabel.Caption := WizardForm.FinishedLabel.Caption + #13#10#13#10 +
       'The Multiplayer Map Pack maps are installed.';
+  if (CurPageID = wpFinished) and WantVista and (VistaError = '') then
+    WizardForm.FinishedLabel.Caption := WizardForm.FinishedLabel.Caption + #13#10#13#10 +
+      'Uplift and District (Halo 2 Vista maps) are installed.';
   if (CurPageID = wpFinished) and WantTexturePack and TexturePackInstalled then
     WizardForm.FinishedLabel.Caption := WizardForm.FinishedLabel.Caption + #13#10#13#10 +
       'The hi-res texture pack is installed in the textures folder and loads when the game starts.';
@@ -538,6 +598,7 @@ begin
          'Only the program files are replaced. Your game files, saves, settings and console identity are kept.';
     if MemoTasksInfo <> '' then S := S + NewLine + NewLine + MemoTasksInfo;
     if WantMapPack then S := S + NewLine + NewLine + MapPackMemo(Space, NewLine);
+    if WantVista then S := S + NewLine + NewLine + 'Halo 2 Vista maps from:' + NewLine + Space + Trim(VistaEdit.Text);
 #ifdef HasTextures
     if WantTexturePack and TexturePackNeedsInstall then
       S := S + NewLine + NewLine + 'Hi-res texture pack: ' + TextureDownloadPlanText;
@@ -551,6 +612,7 @@ begin
     S := S + 'Title update 1.5: made from your disc' + NewLine;
     if MemoTasksInfo <> '' then S := S + NewLine + MemoTasksInfo + NewLine;
     if WantMapPack then S := S + NewLine + MapPackMemo(Space, NewLine) + NewLine;
+    if WantVista then S := S + NewLine + 'Halo 2 Vista maps from:' + NewLine + Space + Trim(VistaEdit.Text) + NewLine;
 #ifdef HasTextures
     if WantTexturePack and TexturePackNeedsInstall then
       S := S + NewLine + 'Hi-res texture pack: ' + TextureDownloadPlanText;
@@ -564,7 +626,8 @@ function ShouldSkipPage(PageID: Integer): Boolean;
 begin
   Result := ((PageID = SrcPage.ID) and GameFilesPresent(WizardDirValue)) or
             ((PageID = UpdatePage.ID) and not GameFilesPresent(WizardDirValue)) or
-            ((PageID = MapPage.ID) and MapPacksPresent(RemoveBackslashUnlessRoot(WizardDirValue)));
+            ((PageID = MapPage.ID) and MapPacksPresent(RemoveBackslashUnlessRoot(WizardDirValue))) or
+            ((PageID = VistaPage.ID) and VistaMapsPresent(RemoveBackslashUnlessRoot(WizardDirValue)));
 end;
 
 procedure CancelButtonClick(CurPageID: Integer; var Cancel, Confirm: Boolean);
@@ -606,6 +669,13 @@ begin
      not (FileExists(Trim(MapEdit.Text)) or DirExists(Trim(MapEdit.Text))) then
   begin
     MsgBox('Select an existing Map Pack disc image or folder, or leave the box empty.', mbError, MB_OK);
+    Result := False;
+    Exit;
+  end;
+  if (CurPageID = VistaPage.ID) and WantVista and
+     not (FileExists(Trim(VistaEdit.Text)) or DirExists(Trim(VistaEdit.Text))) then
+  begin
+    MsgBox('Select an existing Halo 2 Vista disc image, drive or folder, or leave the box empty.', mbError, MB_OK);
     Result := False;
     Exit;
   end;
@@ -740,6 +810,33 @@ begin
       if LastError <> '' then Log('map pack: ' + LastError);
       MsgBox(Msg + #13#10#13#10 + 'The game is installed and plays without them. You can add the Map Pack disc ' +
         'later on the EXTRAS page of Halo 2 Recomp Settings.', mbError, MB_OK);
+    end;
+  end;
+  if (CurStep = ssPostInstall) and WantVista and GameFilesPresent(ExpandConstant('{app}')) then
+  begin
+    WizardForm.StatusLabel.Caption := 'Building Uplift and District from your Halo 2 Vista disc...';
+    WizardForm.FilenameLabel.Caption := '';
+    WizardForm.ProgressGauge.Position := 0;
+    LastError := '';
+    Params := '"' + RemoveBackslashUnlessRoot(Trim(VistaEdit.Text)) + '" "' + ExpandConstant('{app}\game_files\maps') + '" "' +
+              ExpandConstant('{app}\data') + '"';
+    if not ExecAndLogOutput(ExpandConstant('{app}\halo2_vista.exe'), Params, '', SW_SHOWNORMAL,
+        ewWaitUntilTerminated, Code, @ImportLog) then
+      Code := 99;
+    if Code <> 0 then
+    begin
+      case Code of
+        2: Msg := 'The Halo 2 Vista disc image, drive or folder could not be opened.';
+        3: Msg := 'That is not the Halo 2 for Windows Vista disc (its maps folder was not found), or the game''s own maps are missing.';
+        4: Msg := 'Uplift and District could not be converted from that disc.';
+        6: Msg := 'The maps could not be written to the install folder.';
+      else
+        Msg := 'Uplift and District could not be built.';
+      end;
+      VistaError := Msg;
+      if LastError <> '' then Log('vista maps: ' + LastError);
+      MsgBox(Msg + #13#10#13#10 + 'The game is installed and plays without them. You can add them later on the ' +
+        'EXTRAS page of Halo 2 Recomp Settings.', mbError, MB_OK);
     end;
   end;
 #ifdef HasTextures

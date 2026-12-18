@@ -323,6 +323,17 @@ add_executable(halo2_mappack installer/halo2_mappack.c res/tools.rc)
 target_compile_definitions(halo2_mappack PRIVATE UNICODE _UNICODE)
 target_link_libraries(halo2_mappack PRIVATE bcrypt shell32)
 
+# halo2_vista.exe: Uplift and District, the two Halo 2 Vista multiplayer maps, built as Xbox maps from the player's own
+# Vista disc and their installed game files (installer/halo2_vista.cpp, the C++ port of h2v-maps/tool; tag layouts in
+# installer/h2v_layouts.h from Assembly's plugins). Setup and config.exe run it; it writes a downloadable-content
+# package beside the Map Pack ones.
+enable_language(CXX)
+add_executable(halo2_vista installer/halo2_vista.cpp res/tools.rc)
+set_target_properties(halo2_vista PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
+if(MSVC)
+    target_compile_options(halo2_vista PRIVATE /EHsc /bigobj)
+endif()
+
 # halo2_texture_download.exe: the hi-res texture pack's helper (from Marvel vs. Capcom 2's). Setup runs it from its
 # temp folder to download the pack's .bin parts (resumable, checked against the pinned size and SHA-256), and it ships
 # beside the game, where config.exe and the F1 menu run it with --install to download, unpack and install the pack
@@ -418,5 +429,6 @@ if(MSVC AND H2_RELEASE)
     endforeach()
     target_link_options(halo2_import PRIVATE /PDBALTPATH:halo2_import.pdb)
     target_link_options(halo2_mappack PRIVATE /PDBALTPATH:halo2_mappack.pdb)
+    target_link_options(halo2_vista PRIVATE /PDBALTPATH:halo2_vista.pdb)
     target_link_options(halo2_texture_download PRIVATE /PDBALTPATH:halo2_texture_download.pdb)
 endif()

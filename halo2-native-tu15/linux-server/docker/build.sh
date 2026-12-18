@@ -1,7 +1,7 @@
 #!/bin/bash
 # build.sh [tag] [--push]: build the dedicated server image from the headless Linux builds. Run in WSL or on Linux
 # with Docker.
-#   H2_BUILD_AMD64   x86-64 build folder (h2server, halo2_import, halo2_mappack)   default /root/x86build
+#   H2_BUILD_AMD64   x86-64 build folder (h2server, halo2_import, halo2_mappack, halo2_vista)   default /root/x86build
 #   H2_BUILD_ARM64   ARM64 build folder (Raspberry Pi)                               default /root/pibuild
 # With both: a multi-architecture image (docker buildx; --push sends it to the registry, since a multi-arch image
 # cannot be loaded into the local image list). With one: a local image for that architecture.
@@ -21,7 +21,7 @@ for pair in "amd64:$AMD" "arm64:$ARM"; do
     arch=${pair%%:*} dir=${pair#*:}
     [ -x "$dir/h2server" ] || continue
     mkdir -p "$CTX/bin/$arch"
-    cp "$dir/h2server" "$dir/halo2_import" "$dir/halo2_mappack" "$CTX/bin/$arch/"
+    cp "$dir/h2server" "$dir/halo2_import" "$dir/halo2_mappack" "$dir/halo2_vista" "$CTX/bin/$arch/"
     # the image does not need the debug info (llvm-strip handles both architectures)
     for f in "$CTX/bin/$arch"/*; do llvm-strip-18 --strip-debug "$f" 2>/dev/null || strip --strip-debug "$f" 2>/dev/null || true; done
     PLATFORMS="$PLATFORMS${PLATFORMS:+,}linux/$arch"

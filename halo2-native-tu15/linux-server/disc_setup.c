@@ -9,9 +9,12 @@
  *   - no data/mappack.txt: each image is tried with "halo2_mappack <image> data" until one is the Halo 2
  *     Multiplayer Map Pack disc; its maps go where the game looks for downloaded content. Optional: no Map Pack
  *     disc, no Map Pack maps, and the server starts anyway.
+ *   - no Halo 2 Vista maps package (data/TDATA/4d530064/$c/4d530064000000a0): each image is tried with
+ *     "halo2_vista <image> game_files/maps data" until one is the Halo 2 for Windows Vista disc; Uplift and District
+ *     are built from it on this machine. Optional too.
  * The disc images, in this order (every build looks the same way, user 2026-12-15):
- *   1. the ones named: --iso / --mappack-iso on the command line (h2_disc_args), else $H2_GAME_ISO and
- *      $H2_MAPPACK_ISO (the Docker image's /setup/halo2.iso and /setup/mappack.iso, the Unraid template's picks,
+ *   1. the ones named: --iso / --mappack-iso / --vista-iso on the command line (h2_disc_args), else $H2_GAME_ISO,
+ *      $H2_MAPPACK_ISO and $H2_VISTA_ISO (the Docker image's /setup/halo2.iso and /setup/mappack.iso, the Unraid template's picks,
  *      the service's /etc/default/h2server);
  *   2. every *.iso / *.xiso beside the program: the AppImage's own folder ($APPIMAGE), the folder it was started
  *      from ($OWD, the AppImage runtime's; $PWD for a plain program), and this program's folder;
@@ -56,11 +59,14 @@ static void notify(const char *text)
     if (pid > 0) waitpid(pid, NULL, 0);
 }
 
+static int is_dir(const char *p) { struct stat st; return p && *p && stat(p, &st) == 0 && S_ISDIR(st.st_mode); }
+
+/* an image, or (named ones only: the scans add images) a folder of the disc's files or a mounted drive */
 static int add_disc(char list[][PATH_MAX], int n, const char *path)
 {
     char real[PATH_MAX];
     int i;
-    if (n >= MAX_DISCS || !is_file(path) || !realpath(path, real)) return n;
+    if (n >= MAX_DISCS || !(is_file(path) || is_dir(path)) || !realpath(path, real)) return n;
     for (i = 0; i < n; i++)
         if (!strcmp(list[i], real)) return n;
     snprintf(list[n], PATH_MAX, "%s", real);
@@ -124,6 +130,8 @@ void h2_disc_args(int *argc, char **argv)
         else if (!strncmp(a, "--iso=", 6)) { env = "H2_GAME_ISO"; v = a + 6; }
         else if (!strcmp(a, "--mappack-iso") || !strcmp(a, "-mappack-iso")) { env = "H2_MAPPACK_ISO"; if (i + 1 < *argc) v = argv[++i]; }
         else if (!strncmp(a, "--mappack-iso=", 14)) { env = "H2_MAPPACK_ISO"; v = a + 14; }
+        else if (!strcmp(a, "--vista-iso") || !strcmp(a, "-vista-iso")) { env = "H2_VISTA_ISO"; if (i + 1 < *argc) v = argv[++i]; }
+        else if (!strncmp(a, "--vista-iso=", 12)) { env = "H2_VISTA_ISO"; v = a + 12; }
         if (!env) { argv[o++] = argv[i]; continue; }
         if (!v || !*v) { fprintf(stderr, "[SETUP] %s needs the disc image's path\n", a); continue; }
         if (!realpath(v, real)) { fprintf(stderr, "[SETUP] %s: %s was not found\n", a, v); continue; }
@@ -170,7 +178,7 @@ static int run_tool(char *const argv[], char *err, size_t errn)
         } else if (!strncmp(line, "PROGRESS ", 9)) {  /* halo2_mappack: "PROGRESS <done> <total>" */
             unsigned long long done = 0, total = 0;
             if (sscanf(line + 9, "%llu %llu", &done, &total) == 2 && total) frac = (double)done / (double)total;
-            text = "Map Pack maps";
+            text = strstr(argv[0], "halo2_vista") ? "Halo 2 Vista maps" : "Map Pack maps";
         } else if (!strncmp(line, "ERROR ", 6)) {
             snprintf(err, errn, "%s", line + 6);
         }
@@ -191,7 +199,7 @@ static int run_tool(char *const argv[], char *err, size_t errn)
 int h2_disc_setup(const char *root, int desktop)
 {
     char discs[MAX_DISCS][PATH_MAX], tool[PATH_MAX], dest[PATH_MAX], err[512], used[PATH_MAX] = "";
-    const char *game_env = getenv("H2_GAME_ISO"), *pack_env = getenv("H2_MAPPACK_ISO");
+    const char *game_env = getenv("H2_GAME_ISO"), *pack_env = getenv("H2_MAPPACK_ISO"), *vista_env = getenv("H2_VISTA_ISO");
     struct stat st;
     ssize_t r;
     int n, i, code;
@@ -259,6 +267,30 @@ int h2_disc_setup(const char *root, int desktop)
             if (code == 3 || code == 4) continue;    /* not the Map Pack disc: quietly the next one */
             fprintf(stderr, "[SETUP] the Map Pack maps could not be installed from %s: %s (the server starts "
                             "without them)\n", base_name(discs[i]), err[0] ? err : "the importer failed");
+            break;
+        }
+    }
+
+    /* ---- the Halo 2 Vista maps: Uplift and District (optional) ---- */
+    if (stat("data/TDATA/4d530064/$c/4d530064000000a0/ContentMeta.xbx", &st) != 0) {
+        char maps[PATH_MAX];
+        n = gather(discs, root, vista_env, pack_env);
+        n = add_disc(discs, n, game_env);            /* an image named for another disc may be this one */
+        snprintf(tool, sizeof tool, "%s/halo2_vista", s_tools);
+        if (n && !is_file(tool)) return 0;
+        snprintf(dest, sizeof dest, "%s/data", root);
+        snprintf(maps, sizeof maps, "%s/game_files/maps", root);
+        for (i = 0; i < n; i++) {
+            char *argv[] = { tool, discs[i], maps, dest, NULL };
+            if (!strcmp(discs[i], used)) continue;
+            code = run_tool(argv, err, sizeof err);
+            if (code == 0) {
+                fprintf(stderr, "[SETUP] Halo 2 Vista maps (Uplift, District) built from %s\n", base_name(discs[i]));
+                break;
+            }
+            if (code == 2 || code == 3) continue;    /* not the Vista disc: quietly the next one */
+            fprintf(stderr, "[SETUP] the Halo 2 Vista maps could not be built from %s: %s (the server starts "
+                            "without them)\n", base_name(discs[i]), err[0] ? err : "the converter failed");
             break;
         }
     }

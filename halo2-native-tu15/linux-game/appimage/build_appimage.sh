@@ -3,7 +3,7 @@
 # Build first with jammy_build.sh (Ubuntu 22.04 chroot, glibc 2.35: runs on distros from 2022 on and SteamOS 3).
 # Needs appimagetool + its runtime in /root/tools (or APPIMAGETOOL / APPIMAGE_RUNTIME), patchelf, ImageMagick.
 #
-# Inside: usr/bin/{halo2, halo2_import, halo2_mappack, patches/}, usr/lib/{libSDL3.so.0, libcrypto.so.3} found
+# Inside: usr/bin/{halo2, halo2_import, halo2_mappack, halo2_vista, patches/}, usr/lib/{libSDL3.so.0, libcrypto.so.3} found
 # through RPATH $ORIGIN/../lib, AppRun (plays, or opens Setup), usr/share/halo2-recomp/setup.py (Setup: a Tk window,
 # or headless with --install) run by usr/python (Python 3.12 + Tk from the chroot, bundle_python.py: the system
 # needs neither), halo2-recomp.desktop + icon.
@@ -35,16 +35,16 @@ command -v zsyncmake >/dev/null || { echo "zsyncmake missing (apt install zsync)
 PATCHES=${PATCHES:-/mnt/c/Recomp/Halo2-Insig/halo2-native-tu15/installer/patches}
 ls "$PATCHES"/*.tu15.h2p >/dev/null 2>&1 || { echo "no *.tu15.h2p in $PATCHES (set PATCHES)"; exit 1; }
 
-for f in "$B/halo2" "$B/halo2_import" "$B/halo2_mappack" "$B/halo2_texunpack" "$TOOL" "$RUNTIME" "$PATCHELF" "$SDL3"; do
+for f in "$B/halo2" "$B/halo2_import" "$B/halo2_mappack" "$B/halo2_vista" "$B/halo2_texunpack" "$TOOL" "$RUNTIME" "$PATCHELF" "$SDL3"; do
     [ -e "$f" ] || { echo "missing: $f"; exit 1; }
 done
 A=$(mktemp -d)/Halo2-Recomp.AppDir
 trap 'rm -rf "$(dirname "$A")"' EXIT
 mkdir -p "$A/usr/bin/patches" "$A/usr/lib"
 
-cp "$B/halo2" "$B/halo2_import" "$B/halo2_mappack" "$B/halo2_texunpack" "$A/usr/bin/"
+cp "$B/halo2" "$B/halo2_import" "$B/halo2_mappack" "$B/halo2_vista" "$B/halo2_texunpack" "$A/usr/bin/"
 strip --strip-debug "$A/usr/bin/halo2"
-strip "$A/usr/bin/halo2_import" "$A/usr/bin/halo2_mappack" "$A/usr/bin/halo2_texunpack"
+strip "$A/usr/bin/halo2_import" "$A/usr/bin/halo2_mappack" "$A/usr/bin/halo2_vista" "$A/usr/bin/halo2_texunpack"
 cp "$PATCHES"/*.tu15.h2p "$A/usr/bin/patches/"
 # the starter shader lists the Vulkan renderer reads from the install folder at launch (part1.c rc_prebuild_start):
 # recorded on Android, the same renderer (SPIR-V, any GPU). AppRun copies them in when missing or changed.

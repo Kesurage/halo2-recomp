@@ -6,6 +6,10 @@
  * which runs halo2_mappack.exe (installer/halo2_mappack.c) on it and then, if ticked, the re-encode, with a progress
  * bar.
  *
+ * Halo 2 Vista maps: Uplift and District, built on this PC by halo2_vista.exe (installer/halo2_vista.cpp) from the
+ * player's Halo 2 for Windows Vista disc (an image, the drive, or a folder) and the installed game files, into the
+ * package <data>\TDATA\4d530064\$c\4d530064000000a0. A form like the Map Pack's (field, BROWSE, BUILD) while missing.
+ *
  * The bonus videos, in <install>\extras as the disc has them (MPEG-1 + CRI ADX/AIX, media.c) or as the .mp4 that
  * RE-ENCODE TO H.264 makes of each (Windows' own H.264 and AAC encoders; the .sfd goes once its .mp4 is complete).
  * PLAY plays it in the page's own window (config.exe's, or the game's F1 menu): the picture at its own shape, the sound
@@ -19,6 +23,7 @@
 #include <windowsx.h>
 #include <mmsystem.h>
 #include <commdlg.h>
+#include <shlobj.h>
 #include <mmreg.h>
 #include <ks.h>
 #include <ksmedia.h>
@@ -60,7 +65,14 @@ static char s_root[MAX_PATH], s_extras[MAX_PATH], s_data[MAX_PATH];
 static HWND s_owner;
 static HBITMAP s_prev[NVID];
 static RECT s_play_r[NVID], s_add_r, s_enc_r, s_disc_r, s_browse_r, s_vid_r, s_rec_r, s_map_r;
-static int s_hover = -1;      /* 0..NVID-1 play, 100 install, 101 encode, 102 field, 103 browse, 104-106 the ticks */
+static int s_hover = -1;      /* 0..NVID-1 play, 100 install, 101 encode, 102 field, 103 browse, 104-106 the ticks,
+                               * 107-110 the Vista maps' field, IMAGE..., BUILD and FOLDER... */
+static RECT s_vdisc_r, s_vbrowse_r, s_vadd_r, s_vfolder_r;
+static char s_vdisc[MAX_PATH];  /* the Vista disc image, drive or folder chosen */
+static char s_vstatus[200];
+static int s_vista;             /* Uplift and District are installed */
+static int is_vista_source(const char *path);
+static void set_vstatus(const char *fmt, ...);
 static char s_disc[MAX_PATH]; /* the form: the disc image or folder chosen (once: one INSTALL does all that is ticked) */
 static int s_want_maps = 1, s_want_videos = 1, s_want_encode = 1;
 static int s_ticks_set;       /* the player changed a tick; until then they follow what is missing */
@@ -75,7 +87,7 @@ static char s_pack_names[96];
 static int s_npacks;
 
 /* the job: copying from the disc or re-encoding */
-enum { JOB_NONE, JOB_COPY, JOB_ENCODE };
+enum { JOB_NONE, JOB_COPY, JOB_ENCODE, JOB_VISTA };
 static volatile LONG s_job, s_cancel;
 static HANDLE s_job_thread;
 static CRITICAL_SECTION s_lock;
@@ -212,7 +224,10 @@ void extras_refresh(void)
 {
     char names[96];
     int i, n = packs_installed(names, sizeof names), st[NVID], sfd = any_sfd();
+    char vp[MAX_PATH];
     for (i = 0; i < NVID; i++) st[i] = video_state(i);
+    snprintf(vp, sizeof vp, "%s\\TDATA\\4d530064\\$c\\4d530064000000a0\\ContentMeta.xbx", s_data);
+    s_vista = exists(vp);
     EnterCriticalSection(&s_lock);
     memcpy(s_vstate, st, sizeof st);
     s_any_sfd = sfd;
@@ -238,7 +253,7 @@ void extras_draw(HDC dc, const UiFonts *f, const RECT *area)
 {
     RECT r, sec;
     char names[96], t[512];
-    int i, y, n, any = 0, busy = extras_busy();
+    int i, y, n, any = 0, busy = extras_busy() && s_job != JOB_VISTA;   /* the Map Pack's and the videos' jobs */
     int x0 = area->left, x1 = area->right;
 
     /* the map packs */
@@ -313,6 +328,53 @@ void extras_draw(HDC dc, const UiFonts *f, const RECT *area)
         any = 0;
     }
 
+    /* the Halo 2 Vista maps */
+    SetRect(&sec, x0, y, x1, y + ui_px(f, 30));
+    ui_section(dc, f, &sec, "Halo 2 Vista maps");
+    y = sec.bottom + ui_px(f, 6);
+    SetRectEmpty(&s_vdisc_r); SetRectEmpty(&s_vbrowse_r); SetRectEmpty(&s_vadd_r); SetRectEmpty(&s_vfolder_r);
+    if (s_vista || s_ingame) {
+        SetRect(&r, x0 + ui_px(f, 12), y, x1, y + ui_px(f, 22));
+        ui_text(dc, f->fine, RGB(190, 214, 240), &r, s_vista ? T("Installed: Uplift, District.")
+                : T("Uplift and District are not installed. Add them from your Halo 2 for Windows Vista disc in "
+                    "Config.exe (EXTRAS)."), DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+        y += ui_px(f, 30);
+    } else {
+        int vbusy = s_job == JOB_VISTA;
+        char st[200];
+        SetRect(&r, x0 + ui_px(f, 12), y, x1, y + ui_px(f, 22));
+        ui_text(dc, f->fine, RGB(190, 214, 240), &r, T("Uplift and District, the two maps only Halo 2 for Windows Vista "
+                "had: built on this PC from your Vista disc (an image, the drive, or a folder; about 140 MB)."),
+                DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+        y += ui_px(f, 28);
+        SetRect(&s_vadd_r, x1 - ui_px(f, 150), y, x1, y + ui_px(f, 36));
+        if (!vbusy) {
+            SetRect(&s_vfolder_r, s_vadd_r.left - ui_px(f, 130), y, s_vadd_r.left - ui_px(f, 10), y + ui_px(f, 36));
+            SetRect(&s_vbrowse_r, s_vfolder_r.left - ui_px(f, 130), y, s_vfolder_r.left - ui_px(f, 10), y + ui_px(f, 36));
+            SetRect(&s_vdisc_r, x0 + ui_px(f, 12), y, s_vbrowse_r.left - ui_px(f, 10), y + ui_px(f, 36));
+            ui_field(dc, f, &s_vdisc_r, s_vdisc[0] ? s_vdisc : "Your Halo 2 Vista disc: its .iso, the drive, or a folder",
+                     !s_vdisc[0], s_hover == 107);
+            ui_button(dc, f, &s_vbrowse_r, "IMAGE...", 0, s_hover == 108);
+            ui_button(dc, f, &s_vfolder_r, "FOLDER...", 0, s_hover == 110);
+        }
+        ui_button(dc, f, &s_vadd_r, vbusy ? "STOP" : "BUILD", !extras_busy() && s_vdisc[0], s_hover == 109);
+        EnterCriticalSection(&s_lock);
+        snprintf(st, sizeof st, "%s", s_vstatus);
+        LeaveCriticalSection(&s_lock);
+        if (vbusy || st[0]) {
+            RECT bar;
+            SetRect(&bar, x0 + ui_px(f, 12), y, s_vadd_r.left - ui_px(f, 12), y + ui_px(f, 36));
+            if (vbusy) ui_progress(dc, f, &bar, (int)(s_job_frac * 1000), st, 0);
+            else {
+                y += ui_px(f, 42);
+                SetRect(&bar, x0 + ui_px(f, 12), y, x1, y + ui_px(f, 22));
+                ui_text(dc, f->fine, RGB(190, 214, 240), &bar, st, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+                y -= ui_px(f, 14);
+            }
+        }
+        y += ui_px(f, 50);
+    }
+
     /* the videos */
     SetRect(&sec, x0, y, x1, y + ui_px(f, 30));
     ui_section(dc, f, &sec, "Bonus videos");
@@ -382,6 +444,10 @@ int extras_hover(int x, int y)
     if (PtInRect(&s_vid_r, p)) h = 104;
     if (PtInRect(&s_rec_r, p)) h = 105;
     if (PtInRect(&s_map_r, p)) h = 106;
+    if (PtInRect(&s_vdisc_r, p)) h = 107;
+    if (PtInRect(&s_vbrowse_r, p)) h = 108;
+    if (PtInRect(&s_vadd_r, p)) h = 109;
+    if (PtInRect(&s_vfolder_r, p)) h = 110;
     if (h == s_hover) return 0;
     s_hover = h;
     return 1;
@@ -495,6 +561,13 @@ void extras_set_disc(const char *path)
 {
     char *sl;
     if (!path || !path[0] || extras_busy()) return;
+    if (is_vista_source(path)) {            /* a Halo 2 Vista disc dropped on the window: the Vista maps' form */
+        snprintf(s_vdisc, sizeof s_vdisc, "%s", path);
+        sl = strrchr(s_vdisc, '\\');
+        if (sl && !_stricmp(sl + 1, "needle.map")) *sl = 0;
+        set_vstatus("%s", "");
+        return;
+    }
     snprintf(s_disc, sizeof s_disc, "%s", path);
     sl = strrchr(s_disc, '\\');           /* default.xbe picked: the folder it is in */
     if (sl && !_stricmp(sl + 1, "default.xbe")) *sl = 0;
@@ -517,6 +590,181 @@ static void install_disc(HWND owner)
     if (s_job_thread) { CloseHandle(s_job_thread); s_job_thread = NULL; }
     InterlockedExchange(&s_job, JOB_COPY);
     s_job_thread = CreateThread(NULL, 0, copy_thread, j, 0, NULL);
+}
+
+/* ---- HALO 2 VISTA MAPS ------------------------------------------------------------------------------------------ */
+static void set_vstatus(const char *fmt, ...)
+{
+    va_list ap;
+    EnterCriticalSection(&s_lock);
+    va_start(ap, fmt);
+    vsnprintf(s_vstatus, sizeof s_vstatus, fmt, ap);
+    va_end(ap);
+    LeaveCriticalSection(&s_lock);
+    if (s_owner) PostMessageA(s_owner, WM_APP_EXTRAS, 0, 0);
+}
+
+/* A dropped file or folder is the Vista disc when it holds maps\needle.map, or is an ISO 9660 image that is not an
+ * Xbox disc (no XDVDFS volume at any of the places an Xbox image has one) */
+static int is_vista_source(const char *path)
+{
+    static const unsigned long long XDVD[] = { 0, 0x18300000ull, 0x0FD90000ull, 0x02080000ull };
+    char p[MAX_PATH];
+    HANDLE h;
+    DWORD a = GetFileAttributesA(path), n;
+    char buf[32];
+    int i, iso = 0, xbox = 0;
+    if (a == INVALID_FILE_ATTRIBUTES) return 0;
+    if (a & FILE_ATTRIBUTE_DIRECTORY) {
+        snprintf(p, sizeof p, "%s\\maps\\needle.map", path);
+        if (exists(p)) return 1;
+        snprintf(p, sizeof p, "%s\\needle.map", path);
+        return exists(p);
+    }
+    h = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    for (i = 0; i < 5; i++) {
+        LARGE_INTEGER at;
+        at.QuadPart = i < 4 ? (LONGLONG)(XDVD[i] + 32 * 2048) : 16 * 2048;
+        if (!SetFilePointerEx(h, at, NULL, FILE_BEGIN) || !ReadFile(h, buf, sizeof buf, &n, NULL) || n != sizeof buf) continue;
+        if (i < 4 && !memcmp(buf, "MICROSOFT*XBOX*MEDIA", 20)) xbox = 1;
+        if (i == 4 && !memcmp(buf + 1, "CD001", 5)) iso = 1;
+    }
+    CloseHandle(h);
+    return iso && !xbox;
+}
+
+static DWORD WINAPI vista_thread(LPVOID arg)
+{
+    char *src = (char *)arg;
+    char exe[MAX_PATH], maps[MAX_PATH], cmd[4 * MAX_PATH + 64], line[512], err[200] = "";
+    SECURITY_ATTRIBUTES sa;
+    HANDLE rd = NULL, wr = NULL;
+    STARTUPINFOA si;
+    PROCESS_INFORMATION pi;
+    DWORD code = 99, n;
+    size_t ln = 0, sl;
+
+    h2_bin_path(s_root, "halo2_vista.exe", exe, sizeof exe);
+    snprintf(maps, sizeof maps, "%s\\game_files\\maps", s_root);
+    sl = strlen(src);
+    if (sl > 3 && src[sl - 1] == '\\') src[--sl] = 0;     /* a folder loses its last backslash */
+    /* "D:\" in quotes would escape its closing quote: a drive is passed as "D:\." */
+    snprintf(cmd, sizeof cmd, "\"%s\" \"%s%s\" \"%s\" \"%s\"", exe, src, sl && src[sl - 1] == '\\' ? "." : "", maps,
+             s_data);
+    memset(&sa, 0, sizeof sa);
+    sa.nLength = sizeof sa;
+    sa.bInheritHandle = TRUE;
+    CreatePipe(&rd, &wr, &sa, 0);
+    SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
+    memset(&si, 0, sizeof si);
+    si.cb = sizeof si;
+    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    si.hStdOutput = si.hStdError = wr;
+    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    set_vstatus("Building Uplift and District from your Vista disc...");
+    if (!CreateProcessA(exe, cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+        set_vstatus("halo2_vista.exe could not be started (error %lu).", GetLastError());
+        CloseHandle(rd); CloseHandle(wr);
+        free(src);
+        InterlockedExchange(&s_job, JOB_NONE);
+        return 0;
+    }
+    CloseHandle(wr);
+    for (;;) {
+        char c;
+        if (s_cancel) TerminateProcess(pi.hProcess, 98);
+        if (!ReadFile(rd, &c, 1, &n, NULL) || !n) break;
+        if (c == '\r') continue;
+        if (c != '\n') { if (ln < sizeof line - 1) line[ln++] = c; continue; }
+        line[ln] = 0;
+        ln = 0;
+        if (!strncmp(line, "PROGRESS ", 9)) {
+            unsigned long long done = 0, total = 0;
+            if (sscanf(line + 9, "%llu %llu", &done, &total) == 2 && total) {
+                s_job_frac = (double)done / (double)total;
+                set_vstatus("Building Uplift and District: %d%%", (int)(done * 100 / total));
+            }
+        } else if (!strncmp(line, "ERROR ", 6)) {
+            snprintf(err, sizeof err, "%s", line + 6);
+        }
+    }
+    CloseHandle(rd);
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    if (s_cancel) set_vstatus("Stopped. Nothing was installed; BUILD again to start over.");
+    else if (code == 0) set_vstatus("Uplift and District are installed.");
+    else if (code == 3) set_vstatus("%s", err[0] ? err : "That is not the Halo 2 for Windows Vista disc.");
+    else set_vstatus("%s", err[0] ? err : "The maps could not be built from that disc.");
+    free(src);
+    extras_refresh();
+    InterlockedExchange(&s_job, JOB_NONE);
+    PostMessageA(s_owner, WM_APP_EXTRAS, 0, 0);
+    return 0;
+}
+
+static int browse_vista(HWND owner)
+{
+    OPENFILENAMEA o;
+    char file[MAX_PATH] = "";
+    memset(&o, 0, sizeof o);
+    o.lStructSize = sizeof o;
+    o.hwndOwner = owner;
+    o.lpstrFilter = "Halo 2 Vista disc image or its maps\\needle.map (*.iso;needle.map)\0*.iso;needle.map\0All files (*.*)\0*.*\0";
+    o.lpstrFile = file;
+    o.nMaxFile = sizeof file;
+    o.lpstrTitle = "Select your Halo 2 for Windows Vista disc (an image, or maps\\needle.map on the disc or in the installed game)";
+    o.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY;
+    if (!GetOpenFileNameA(&o)) return 0;
+    {
+        char *sl = strrchr(file, '\\');
+        if (sl && !_stricmp(sl + 1, "needle.map")) *sl = 0;      /* the maps folder */
+    }
+    snprintf(s_vdisc, sizeof s_vdisc, "%s", file);
+    set_vstatus("%s", "");
+    return 1;
+}
+
+/* the disc drive, or a folder the disc was copied or extracted to (with maps\ in it, or the maps folder itself) */
+static int browse_vista_folder(HWND owner)
+{
+    BROWSEINFOA bi;
+    LPITEMIDLIST id;
+    char dir[MAX_PATH] = "";
+    memset(&bi, 0, sizeof bi);
+    bi.hwndOwner = owner;
+    bi.lpszTitle = "Select your Halo 2 for Windows Vista disc drive, or a folder of the disc's files";
+    bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE | BIF_NONEWFOLDERBUTTON;
+    CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    id = SHBrowseForFolderA(&bi);
+    if (!id) return 0;
+    SHGetPathFromIDListA(id, dir);
+    CoTaskMemFree(id);
+    if (!dir[0]) return 0;
+    if (!is_vista_source(dir)) {
+        MessageBoxA(owner, "That folder has no maps\\needle.map. Pick the disc drive itself, the folder the disc was "
+                           "copied to, or its maps folder.", "Halo 2 Vista maps", MB_OK | MB_ICONINFORMATION);
+        return 0;
+    }
+    snprintf(s_vdisc, sizeof s_vdisc, "%s", dir);
+    set_vstatus("%s", "");
+    return 1;
+}
+
+static void build_vista(HWND owner)
+{
+    char *src;
+    if (!s_vdisc[0] && !browse_vista(owner)) return;
+    src = _strdup(s_vdisc);
+    if (!src) return;
+    s_cancel = 0;
+    s_job_frac = 0;
+    if (s_job_thread) { CloseHandle(s_job_thread); s_job_thread = NULL; }
+    InterlockedExchange(&s_job, JOB_VISTA);
+    s_job_thread = CreateThread(NULL, 0, vista_thread, src, 0, NULL);
 }
 
 /* ---- RE-ENCODE TO H.264 ------------------------------------------------------------------------------------------ */
@@ -1127,6 +1375,19 @@ int extras_click(HWND owner, int x, int y)
     }
     if (PtInRect(&s_disc_r, p) || PtInRect(&s_browse_r, p)) {
         if (!extras_busy()) browse_disc(owner);
+        return 1;
+    }
+    if (PtInRect(&s_vadd_r, p)) {
+        if (s_job == JOB_VISTA) extras_cancel();
+        else if (!extras_busy()) build_vista(owner);
+        return 1;
+    }
+    if (PtInRect(&s_vdisc_r, p) || PtInRect(&s_vbrowse_r, p)) {
+        if (!extras_busy()) browse_vista(owner);
+        return 1;
+    }
+    if (PtInRect(&s_vfolder_r, p)) {
+        if (!extras_busy()) browse_vista_folder(owner);
         return 1;
     }
     if (PtInRect(&s_map_r, p)) { if (!extras_busy()) { s_want_maps = !s_want_maps; s_ticks_set = 1; } return 1; }

@@ -6,7 +6,7 @@
 # Trixie, glibc 2.41). Needs appimagetool (x86_64) and the arm64 static runtime (/root/tools/runtime-aarch64,
 # AppImage/type2-runtime: no libfuse2 needed on the Pi).
 #
-# Inside: usr/bin/{h2server, halo2_import, halo2_mappack, patches/}, usr/lib/libcrypto.so.3 (RPATH $ORIGIN/../lib),
+# Inside: usr/bin/{h2server, halo2_import, halo2_mappack, halo2_vista, patches/}, usr/lib/libcrypto.so.3 (RPATH $ORIGIN/../lib),
 # usr/share/halo2-server/{webui, profile-template, service/, setup.py + art + disc lists}. No bundled Python: the
 # Setup window runs on the Pi's own python3 + tkinter (Raspberry Pi OS with desktop has them); without them, as with
 # no desktop, the server goes on with no questions.
@@ -23,7 +23,7 @@ SYSROOT=${SYSROOT:-/root/pisys}
 STRIP=${STRIP:-$(command -v llvm-strip-18 || command -v llvm-strip)}
 NAME=Halo2-Server-aarch64.AppImage
 
-for f in "$B/h2server" "$B/halo2_import" "$B/halo2_mappack" "$TOOL" "$RUNTIME" "$PATCHELF" "$STRIP"; do
+for f in "$B/h2server" "$B/halo2_import" "$B/halo2_mappack" "$B/halo2_vista" "$TOOL" "$RUNTIME" "$PATCHELF" "$STRIP"; do
     [ -e "$f" ] || { echo "missing: $f"; exit 1; }
 done
 A=$(mktemp -d)/Halo2-Server.AppDir
@@ -31,11 +31,11 @@ trap 'rm -rf "$(dirname "$A")"' EXIT
 mkdir -p "$A/usr/bin/patches" "$A/usr/lib" "$A/usr/share/halo2-server/webui" "$A/usr/share/halo2-server/profile-template" \
          "$A/usr/share/halo2-server/service"
 
-cp "$B/h2server" "$B/halo2_import" "$B/halo2_mappack" "$A/usr/bin/"
-"$STRIP" "$A/usr/bin/h2server" "$A/usr/bin/halo2_import" "$A/usr/bin/halo2_mappack"
+cp "$B/h2server" "$B/halo2_import" "$B/halo2_mappack" "$B/halo2_vista" "$A/usr/bin/"
+"$STRIP" "$A/usr/bin/h2server" "$A/usr/bin/halo2_import" "$A/usr/bin/halo2_mappack" "$A/usr/bin/halo2_vista"
 cp "$SRC"/installer/patches/*.tu15.h2p "$A/usr/bin/patches/"
 cp -L "$SYSROOT/usr/lib/aarch64-linux-gnu/libcrypto.so.3" "$A/usr/lib/"
-for f in h2server halo2_import halo2_mappack; do "$PATCHELF" --set-rpath '$ORIGIN/../lib' "$A/usr/bin/$f"; done
+for f in h2server halo2_import halo2_mappack halo2_vista; do "$PATCHELF" --set-rpath '$ORIGIN/../lib' "$A/usr/bin/$f"; done
 
 cp "$SRC/src/webui/index.html" "$A/usr/share/halo2-server/webui/"
 cp "$LS/docker/profile-template/profile" "$A/usr/share/halo2-server/profile-template/"
@@ -63,10 +63,10 @@ Categories=Game;
 DESK
 
 # every program is arm64 and needs no glibc newer than Raspberry Pi OS Trixie's (2.41)
-for f in "$A"/usr/bin/h2server "$A"/usr/bin/halo2_import "$A"/usr/bin/halo2_mappack "$A"/usr/lib/*.so*; do
+for f in "$A"/usr/bin/h2server "$A"/usr/bin/halo2_import "$A"/usr/bin/halo2_mappack "$A"/usr/bin/halo2_vista "$A"/usr/lib/*.so*; do
     file "$f" | grep -q "ARM aarch64" || { echo "not arm64: $f"; exit 1; }
 done
-bad=$(for f in "$A"/usr/bin/h2server "$A"/usr/bin/halo2_import "$A"/usr/bin/halo2_mappack "$A"/usr/lib/*.so*; do
+bad=$(for f in "$A"/usr/bin/h2server "$A"/usr/bin/halo2_import "$A"/usr/bin/halo2_mappack "$A"/usr/bin/halo2_vista "$A"/usr/lib/*.so*; do
       readelf --version-info -W "$f" 2>/dev/null | grep -o "GLIBC_2\.[0-9]*" | sort -t. -k2 -n -u | tail -n 1 |
       awk -v f="$f" -F. '$2 > 41 {print $0": "f}'; done)
 [ -z "$bad" ] || { echo "needs a glibc newer than 2.41:"; echo "$bad"; exit 1; }

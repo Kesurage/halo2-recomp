@@ -141,5 +141,12 @@ foreach(tool halo2_import halo2_mappack)
     target_compile_options(${tool} PRIVATE -Wall -Wno-unused-function -Wno-deprecated-declarations)
     target_link_libraries(${tool} PRIVATE OpenSSL::Crypto)
 endforeach()
+# halo2_vista: builds Uplift and District from the player's Halo 2 for Windows Vista disc (../installer/halo2_vista.cpp,
+# portable C++17, no libraries); disc_setup runs it like halo2_mappack.
+enable_language(CXX)
+add_executable(halo2_vista ${H2_ROOT}/installer/halo2_vista.cpp)
+set_target_properties(halo2_vista PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
+target_compile_options(halo2_vista PRIVATE -Wall -Wno-unused-function)
+target_link_options(halo2_vista PRIVATE -static-libstdc++)   # libgcc_s: on every system
 file(GLOB H2_TU_PATCHES "${H2_ROOT}/installer/patches/*.tu15.h2p")
 file(COPY ${H2_TU_PATCHES} DESTINATION ${CMAKE_BINARY_DIR}/patches)
