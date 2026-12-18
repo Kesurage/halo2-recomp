@@ -35,6 +35,7 @@ __attribute__((weak)) void halo2_gpu_set_blur_zoomed(int zoomed) { (void)zoomed;
 
 /* h2_mouse.c; the Linux game's linux_mouse.c has its own */
 __attribute__((weak)) void h2_mouse_live_menu(int live) { (void)live; }
+__attribute__((weak)) void h2_mouse_screen_opened(uint32_t id) { (void)id; }   /* h2_diag.c: the START menu (#36) */
 #ifdef H2_APP
 /* The app: h2_mouse.c's play mark without the mouse. The entry hook of sub_0018A300 (the look-stick turn) runs every
  * frame a player controls a unit; called from the control update (return address 0x189BF3) it counts one update.
@@ -101,3 +102,7 @@ void h2_btn_char(uint32_t ch, uint32_t font) { (void)ch; (void)font; }
 void h2_btn_glyph(uint32_t buf, uint32_t hdr) { (void)buf; (void)hdr; }
 void h2_draw_distance_frame(void) {}
 #endif
+
+/* h2_audio.c: the sound class volume hook (apply-gen-patches.py 56) adds g_h2_class_db[class]; 0 dB here (weak: the game's h2_audio.c wins) */
+__attribute__((weak)) uint8_t g_h2_snd_cls;
+__attribute__((weak)) float g_h2_class_db[64];
