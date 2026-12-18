@@ -98,6 +98,23 @@ if [ $PURGE = 1 ]; then
     fi
 fi
 
+# The LCD HAT's hub (the user, 2026-12-18): its own service, on the screen from boot, listing the game servers on
+# this Pi. It comes from the lcdserverhub repo (linux-server/lcdserverhub), shared with the MvC2 room server; its
+# lcd-hub-install.sh (next to this script) installs it and registers Halo 2 on it. Picking "Halo 2" there opens this
+# server's screens; its "Back to the hub" and screen timeout return to it.
+HUB_SH=$(dirname "$(readlink -f "$0")")/lcd-hub-install.sh
+hub_install() {
+    if [ -f "$OPT/lcd-hub" ]; then hub_from=$OPT/lcd-hub; else hub_from=$OPT/h2server; fi   # h2server runs it as lcd-hub too
+    [ -f "$HUB_SH" ] || { echo "The LCD hub's installer ($HUB_SH) is missing."; return 1; }
+    sh "$HUB_SH" install "$hub_from" --user "$USER_NAME" && sh "$HUB_SH" register halo2 "Halo 2" h2server 3FA7E0
+}
+# Halo 2 leaves the hub; the hub goes too when no other server is registered here
+hub_unregister() {
+    if [ -f "$HUB_SH" ]; then sh "$HUB_SH" unregister halo2
+    elif [ -f /etc/lcd-hub.d/halo2.conf ]; then rm -f /etc/lcd-hub.d/halo2.conf && echo "Removed /etc/lcd-hub.d/halo2.conf."; fi
+    return 0
+}
+
 if [ $UNINSTALL = 1 ]; then
     if [ $INIT = systemd ]; then
         systemctl disable --now h2server 2>/dev/null || true
@@ -110,6 +127,7 @@ if [ $UNINSTALL = 1 ]; then
         rm -f /etc/init.d/h2server
     fi
     rm -f /etc/polkit-1/rules.d/50-h2server-power.rules     # the LCD HAT power rule (--lcd)
+    hub_unregister
     rm -rf "$OPT"
     [ "$(readlink /usr/local/bin/h2server 2>/dev/null)" = "$OPT/h2server" ] && rm -f /usr/local/bin/h2server
     if [ $PURGE = 0 ]; then
@@ -148,9 +166,9 @@ if [ -d "$SRC/usr/bin" ]; then
     # from the AppImage: its usr/ (the programs find their libraries in usr/lib), the programs as links into it
     rm -rf "${OPT:?}/usr"
     cp -a "$SRC/usr" "$OPT/usr"
-    for f in h2server halo2_import halo2_mappack halo2_vista; do rm -f "$OPT/$f"; ln -s "usr/bin/$f" "$OPT/$f"; done
+    for f in h2server halo2_import halo2_mappack halo2_vista lcd-hub; do [ -f "$SRC/usr/bin/$f" ] && { rm -f "$OPT/$f"; ln -s "usr/bin/$f" "$OPT/$f"; }; done
 else
-    for f in h2server halo2_import halo2_mappack halo2_vista; do [ -f "$SRC/$f" ] && { rm -f "$OPT/$f"; install -m 755 "$SRC/$f" "$OPT/$f"; }; done
+    for f in h2server halo2_import halo2_mappack halo2_vista lcd-hub; do [ -f "$SRC/$f" ] && { rm -f "$OPT/$f"; install -m 755 "$SRC/$f" "$OPT/$f"; }; done
     rm -rf "${OPT:?}/usr"     # an AppImage install before
 fi
 install -m 755 "$SRC/service/h2server-service" "$OPT/h2server-service"
@@ -308,6 +326,12 @@ else
     [ $START = 1 ] || [ $was_running = 1 ] && /etc/init.d/h2server start
     echo "Installed the SysV init script /etc/init.d/h2server (starts with the system)."
     echo "  /etc/init.d/h2server status    tail -f $DIR/data/logs/service.log    sudo -u $USER_NAME H2_DIR=$DIR h2server console"
+fi
+# the LCD HAT's hub: with --lcd the Pi boots into it; without, Halo 2 leaves it (an earlier --lcd install)
+if [ $LCD = 1 ]; then
+    hub_install && echo "Screen: the Pi boots into the hub; pick \"Halo 2\" there (KEY1), \"Back to the hub\" in its menu."
+elif [ -f /etc/lcd-hub.d/halo2.conf ]; then
+    hub_unregister
 fi
 # the web page's addresses (the user, 2026-12-15): this machine's own, on the local network and on a VPN, as links
 # a desktop terminal can click (plain http:// text, which those terminals underline)

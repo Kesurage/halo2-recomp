@@ -1,6 +1,6 @@
 #!/bin/sh
 # package.sh <build folder> <arch> [out folder]: the headless server as h2server-linux-<arch>.tar.gz
-# (setup, "Halo 2 Server Setup.desktop", h2server, halo2_import, halo2_mappack, patches/, webui/, profile-template/,
+# (setup, "Halo 2 Server Setup.desktop", h2server, halo2_import, halo2_mappack, lcd-hub, patches/, webui/, profile-template/,
 # service/). Unpack anywhere and run ./setup (or double-click Halo 2 Server Setup): a Setup window on a desktop,
 # a headless install with no questions otherwise; both install the service (service/install-service.sh, systemd
 # or SysV init). ./h2server -cli runs the server in the terminal instead.
@@ -13,7 +13,7 @@ NAME=h2server-linux-$ARCH
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 D=$T/$NAME
 mkdir -p "$D/patches" "$D/webui" "$D/profile-template" "$D/service"
-for f in h2server halo2_import halo2_mappack; do
+for f in h2server halo2_import halo2_mappack lcd-hub; do
     cp "$BUILD/$f" "$D/"
     llvm-strip-18 "$D/$f" 2>/dev/null || llvm-strip "$D/$f" 2>/dev/null || strip "$D/$f" 2>/dev/null || true
 done
@@ -21,6 +21,7 @@ cp "$SRC"/installer/patches/*.tu15.h2p "$D/patches/"
 cp "$SRC/src/webui/index.html" "$D/webui/"
 cp "$SRC/linux-server/docker/profile-template/profile" "$D/profile-template/"
 cp "$SRC"/linux-server/service/* "$D/service/"
+cp "$SRC/linux-server/lcdserverhub/install/lcd-hub-install.sh" "$D/service/"   # the LCD hub's installer (lcdserverhub repo)
 # Setup (the same window as the Linux AppImages', in its service mode) and its art and disc lists
 cp "$SRC/linux-game/appimage/setup.py" "$SRC/linux-game/appimage/side.png" "$SRC/installer/manifest.h" \
    "$SRC/installer/mappack_manifest.h" "$D/service/"
@@ -37,7 +38,7 @@ Terminal=false
 Categories=Game;
 DESK
 sed -i 's/\r$//' "$D"/service/*.sh "$D/service/h2server-service" "$D/service/h2server.init" "$D/service/h2server.service" "$D/service/h2server.default"
-chmod 755 "$D/setup" "$D/Halo 2 Server Setup.desktop" "$D"/h2server "$D"/halo2_import "$D"/halo2_mappack "$D"/service/*.sh "$D/service/h2server-service" "$D/service/h2server.init"
+chmod 755 "$D/setup" "$D/Halo 2 Server Setup.desktop" "$D"/h2server "$D"/halo2_import "$D"/halo2_mappack "$D"/lcd-hub "$D"/service/*.sh "$D/service/h2server-service" "$D/service/h2server.init"
 mkdir -p "$OUT"
 tar czf "$OUT/$NAME.tar.gz" -C "$T" "$NAME"
 ls -la "$OUT/$NAME.tar.gz"

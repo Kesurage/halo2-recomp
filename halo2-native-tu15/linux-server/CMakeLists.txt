@@ -77,10 +77,16 @@ set(H2_SERVER_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/firewall_linux.c
     ${CMAKE_CURRENT_SOURCE_DIR}/lcd_hat.c
 )
+# The Pi LCD HAT's hardware and hub: the lcdserverhub repo (github.com/dalves408/lcdserverhub), kept here by git
+# subtree in lcdserverhub/ (shared with the MvC2 room server; change it there, then git subtree pull). It adds the
+# lcd-hub target: the hub on its own, which install-service.sh --lcd puts in /usr/local/bin (h2server --lcd-hub is
+# the same program, for a build without it).
+include(${CMAKE_CURRENT_SOURCE_DIR}/lcdserverhub/lcdserverhub.cmake)
+list(APPEND H2_SERVER_SOURCES ${LCDSERVERHUB_SOURCES})
 add_executable(h2server ${H2_SERVER_SOURCES} $<TARGET_OBJECTS:h2_gen>)
 target_include_directories(h2server BEFORE PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/compat)
 target_include_directories(h2server PRIVATE ${H2_ROOT}/src ${H2_ROOT}/src/recomp ${XBOXRECOMP_DIR}/include ${XBOXRECOMP_DIR}/src ${XBOXRECOMP_DIR}/src/kernel
-    ${CMAKE_CURRENT_SOURCE_DIR})
+    ${CMAKE_CURRENT_SOURCE_DIR} ${LCDSERVERHUB_DIR})
 target_compile_definitions(h2server PRIVATE H2_LINUX_SERVER=1)
 target_compile_options(h2server PRIVATE -Wno-deprecated-declarations -Wno-int-conversion -Wno-incompatible-pointer-types -Wno-pointer-sign)
 find_package(OpenSSL REQUIRED)

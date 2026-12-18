@@ -284,6 +284,8 @@ static void server_ini_ensure(const char *root)
  * System Link as a player -- with the window, controllers and sound. app_android.c runs this on the game thread. */
 int h2_game_main(int argc, char **argv);
 #define main h2_game_main
+#else
+int lcd_hub_main(int argc, char **argv);            /* lcd_hub_main.c: the LCD HAT's server list */
 #endif
 int main(int argc, char **argv)
 {
@@ -295,6 +297,14 @@ int main(int argc, char **argv)
 
     setvbuf(stdout, NULL, _IONBF, 0);
     setvbuf(stderr, NULL, _IONBF, 0);
+#ifndef H2_APP
+    {   /* the Pi's LCD hub (lcd_hub_main.c) rides in this binary: installed as /usr/local/bin/lcd-hub, or --lcd-hub */
+        const char *b = strrchr(argv[0], '/');
+        b = b ? b + 1 : argv[0];
+        if (!strcmp(b, "lcd-hub")) return lcd_hub_main(argc, argv);
+        if (argc >= 2 && !strcmp(argv[1], "--lcd-hub")) { argv[1] = argv[0]; return lcd_hub_main(argc - 1, argv + 1); }
+    }
+#endif
     h2_disc_args(&argc, argv);      /* before the folder changes: a relative --iso path is the caller's */
     if (argc >= 2 && !strcmp(argv[1], "-dialog")) return h2_dialog_main(argc - 2, argv + 2);   /* AppRun's dialogs */
 

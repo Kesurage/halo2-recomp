@@ -6,7 +6,10 @@
  *
  * On with server.ini [lcd] enabled=1, or H2_LCD=1 (0 turns it off). [lcd] rotate=180 for a HAT mounted upside
  * down. Needs SPI on (dtparam=spi=on in /boot/firmware/config.txt) and the user in the spi and gpio groups
- * (install-service.sh --lcd does both). No libraries: /dev/spidev0.0 and the GPIO character device.
+ * (install-service.sh --lcd does both). No libraries: /dev/spidev0.0 and the GPIO character device, through
+ * lcd_hub.c, which this shares word for word with the MvC2 room server: with the hub installed (lcd-hub.service,
+ * the user 2026-12-18) the Pi boots into a list of its servers, picking Halo 2 opens these screens, and "Back to the
+ * hub", KEY3 on the locked dashboard and the screen timeout go back to it.
  *
  * Pins (BCM): DC 25, RST 27, BL 24, CS CE0; KEY1 21, KEY2 20, KEY3 16, joystick up 6, down 19, left 5,
  * right 26, press 13 (active low, pulled up here). */
@@ -27,107 +30,15 @@
 #include <unistd.h>
 #include <sys/ioctl.h>
 #include <sys/statvfs.h>
-#include <linux/gpio.h>
-#include <linux/spi/spidev.h>
 #include "lcd_hat.h"
+#include "lcd_hub.h"     /* the screen's hardware and the hub that shares it with the Pi's other servers */
 #include "../linux-game/menu_font.h"   /* DejaVu Sans Bold at 48 px, scaled down here */
 
-#define W 240
-#define H 240
-enum { PIN_DC = 25, PIN_RST = 27, PIN_BL = 24, PIN_KEY1 = 21 };
-/* the keys read: KEY1 first (bit 0), then KEY2, KEY3 and the joystick up, down, left, right, press */
-static const unsigned s_key_pins[] = { PIN_KEY1, 20, 16, 6, 19, 5, 26, 13 };
-#define KEYS ((int)(sizeof s_key_pins / sizeof s_key_pins[0]))
+#define W LCD_W
+#define H LCD_H
 static int s_timeout = 300;
-
-static int s_spi = -1, s_out = -1, s_in = -1, s_rot;
+static int s_rot;
 static uint16_t s_fb[W * H];
-static uint8_t s_tx[W * H * 2];
-
-/* ---- GPIO (character device, v2) ---- */
-static int gpio_lines(int chip, const unsigned *pins, int n, int out)
-{
-    struct gpio_v2_line_request r;
-    int i;
-    memset(&r, 0, sizeof r);
-    for (i = 0; i < n; i++) r.offsets[i] = pins[i];
-    r.num_lines = (unsigned)n;
-    snprintf(r.consumer, sizeof r.consumer, "h2server-lcd");
-    r.config.flags = out ? GPIO_V2_LINE_FLAG_OUTPUT : (GPIO_V2_LINE_FLAG_INPUT | GPIO_V2_LINE_FLAG_BIAS_PULL_UP);
-    if (ioctl(chip, GPIO_V2_GET_LINE_IOCTL, &r) < 0) return -1;
-    return r.fd;
-}
-static void gpio_set(int bit, int on)          /* bit: 0 DC, 1 RST, 2 BL */
-{
-    struct gpio_v2_line_values v = { (uint64_t)(on != 0) << bit, 1ull << bit };
-    ioctl(s_out, GPIO_V2_LINE_SET_VALUES_IOCTL, &v);
-}
-static unsigned keys_down(void)                /* bit 0 KEY1, then the rest of s_key_pins */
-{
-    struct gpio_v2_line_values v = { 0, (1ull << KEYS) - 1 };
-    if (s_in < 0 || ioctl(s_in, GPIO_V2_LINE_GET_VALUES_IOCTL, &v) < 0) return 0;
-    return (unsigned)~v.bits & ((1u << KEYS) - 1);   /* active low */
-}
-
-/* ---- ST7789 ---- */
-static void spi_write(const uint8_t *p, size_t n)
-{
-    while (n) {                                /* spidev takes 4096 bytes a transfer by default */
-        size_t k = n > 4096 ? 4096 : n;
-        struct spi_ioc_transfer t;
-        memset(&t, 0, sizeof t);
-        t.tx_buf = (uintptr_t)p;
-        t.len = (uint32_t)k;
-        if (ioctl(s_spi, SPI_IOC_MESSAGE(1), &t) < 0) return;
-        p += k; n -= k;
-    }
-}
-static void lcd_cmd(uint8_t c, const uint8_t *d, size_t n)
-{
-    gpio_set(0, 0); spi_write(&c, 1);
-    if (n) { gpio_set(0, 1); spi_write(d, n); }
-}
-#define CMD(c, ...) do { static const uint8_t d_[] = { __VA_ARGS__ }; lcd_cmd(c, d_, sizeof d_); } while (0)
-
-static void lcd_init(void)
-{
-    struct timespec ms10 = { 0, 10000000 }, ms120 = { 0, 120000000 };
-    uint8_t mad;
-    gpio_set(1, 1); nanosleep(&ms10, NULL); gpio_set(1, 0); nanosleep(&ms10, NULL); gpio_set(1, 1);
-    nanosleep(&ms120, NULL);
-    /* Waveshare's 1.3inch HAT orientation (0x70); 180 degrees for a HAT mounted the other way round (then the
-     * panel's 320-line memory needs an 80-pixel offset, see lcd_flush) */
-    mad = s_rot == 180 ? 0xB0 : 0x70;
-    lcd_cmd(0x36, &mad, 1);
-    CMD(0x3A, 0x05);                           /* 16-bit colour */
-    CMD(0xB2, 0x0C, 0x0C, 0x00, 0x33, 0x33);
-    CMD(0xB7, 0x35);
-    CMD(0xBB, 0x19);
-    CMD(0xC0, 0x2C);
-    CMD(0xC2, 0x01);
-    CMD(0xC3, 0x12);
-    CMD(0xC4, 0x20);
-    CMD(0xC6, 0x0F);
-    CMD(0xD0, 0xA4, 0xA1);
-    CMD(0xE0, 0xD0, 0x04, 0x0D, 0x11, 0x13, 0x2B, 0x3F, 0x54, 0x4C, 0x18, 0x0D, 0x0B, 0x1F, 0x23);
-    CMD(0xE1, 0xD0, 0x04, 0x0C, 0x11, 0x13, 0x2C, 0x3F, 0x44, 0x51, 0x2F, 0x1F, 0x1F, 0x20, 0x23);
-    lcd_cmd(0x21, NULL, 0);                    /* inversion: IPS */
-    lcd_cmd(0x11, NULL, 0);                    /* out of sleep */
-    nanosleep(&ms120, NULL);
-    lcd_cmd(0x29, NULL, 0);                    /* on */
-}
-static void lcd_flush(void)
-{
-    int i, xo = s_rot == 180 ? 80 : 0;
-    uint8_t ca[4] = { (uint8_t)(xo >> 8), (uint8_t)xo, (uint8_t)((xo + W - 1) >> 8), (uint8_t)(xo + W - 1) };
-    uint8_t ra[4] = { 0, 0, 0, H - 1 };
-    for (i = 0; i < W * H; i++) { s_tx[i * 2] = (uint8_t)(s_fb[i] >> 8); s_tx[i * 2 + 1] = (uint8_t)s_fb[i]; }
-    lcd_cmd(0x2A, ca, 4);
-    lcd_cmd(0x2B, ra, 4);
-    lcd_cmd(0x2C, NULL, 0);
-    gpio_set(0, 1);
-    spi_write(s_tx, sizeof s_tx);
-}
 
 /* ---- drawing ---- */
 static uint16_t rgb(uint32_t c) { return (uint16_t)(((c >> 8) & 0xF800) | ((c >> 5) & 0x07E0) | ((c >> 3) & 0x001F)); }
@@ -318,14 +229,14 @@ static long now_ms(void)
 enum { B_K1 = 1, B_K2 = 2, B_K3 = 4, B_UP = 8, B_DOWN = 16, B_LEFT = 32, B_RIGHT = 64, B_PRESS = 128 };
 
 enum { S_DASH, S_MAIN, S_MATCH, S_QMAP, S_QTYPE, S_QWHEN, S_LIST, S_ENTRY, S_PICKTYPE, S_PICKMAP, S_PLAYERS,
-       S_PLAYER, S_BANS, S_BOTS, S_SERVER, S_SCREEN, S_SYSTEM, S_NET, S_QR };
+       S_PLAYER, S_BANS, S_BOTS, S_SERVER, S_SCREEN, S_SYSTEM, S_NET, S_QR, S_HUB };
 
 /* what a row does when picked */
 enum { T_NONE, T_OPEN, T_START, T_END, T_SKIP, T_LOCK, T_MINP, T_DELAY, T_COUNT, T_SHUFFLE, T_ENTRY, T_ADD,
        T_E_NOW, T_E_NEXT, T_E_ENDNOW, T_E_TYPE, T_E_MAP, T_E_SCORE, T_E_TIME, T_E_UP, T_E_DOWN, T_E_DEL, T_PICK,
        T_PLAYER, T_KICK, T_BAN, T_BAN_ROW, T_BOTS, T_BOTLIMIT, T_HOST, T_BOTNAME, T_NAME, T_SCORE, T_TIME, T_WEB,
        T_WEBPORT, T_RELOAD, T_TIMEOUT, T_ROTATE, T_OFF, T_RESTART, T_REBOOT, T_POWEROFF, T_Q_NOW, T_Q_AFTER, T_Q_ENDNOW,
-       T_UNLOCK, T_LOCKNOW, T_SETPIN };
+       T_UNLOCK, T_LOCKNOW, T_SETPIN, T_TOHUB, T_HUB };
 
 typedef struct { int id, sel, top; } Frame;
 typedef struct { char label[48], value[32]; int tag, arg, open, lock; uint32_t color; } Item;
@@ -551,12 +462,30 @@ static int needs_pin(const Item *it, int screen)
 {
     switch (it->tag) {
     case T_OPEN: return it->arg == S_QR;     /* the QR signs a phone in to the web page */
-    case T_NONE: case T_ENTRY: case T_PLAYER: case T_OFF: case T_UNLOCK: case T_LOCKNOW: return 0;
+    case T_NONE: case T_ENTRY: case T_PLAYER: case T_OFF: case T_UNLOCK: case T_LOCKNOW: case T_TOHUB: case T_HUB: return 0;
     case T_PICK: return screen != S_QMAP && screen != S_QTYPE;   /* quick map: the PIN at "play it" */
     }
     return 1;
 }
 /* fill s_items for the screen on top */
+/* the servers sharing the screen (lcd_hub.c), looked up at most every 3 s */
+static LcdHubServer s_hub[8];
+static int s_nhub;
+static long s_hub_t;
+static void hub_refresh(int now)
+{
+    if (!now && s_hub_t && lcd_now_ms() - s_hub_t < 3000) return;
+    s_nhub = lcd_hub_servers(s_hub, 8);
+    s_hub_t = lcd_now_ms();
+}
+static int hub_installed(void)
+{
+    int i, k = 0;
+    hub_refresh(0);
+    for (i = 0; i < s_nhub; i++) if (s_hub[i].installed || s_hub[i].running) k++;
+    return k;
+}
+
 static void build(void)
 {
     char b[48], v[32];
@@ -566,6 +495,8 @@ static void build(void)
     switch (id) {
     case S_MAIN:
         snprintf(s_title, sizeof s_title, "Menu");
+        if (lcd_hub_has_hub()) add("Back to the hub", NULL, T_TOHUB, 0)->color = C_ACC;   /* the other servers are there */
+        else if (hub_installed() >= 2) { Item *it = add_open("Servers", S_HUB); snprintf(it->value, sizeof it->value, "%d", hub_installed()); it->color = C_ACC; }
         add_open("Quick map change", S_QMAP);
         add_open("Match", S_MATCH);
         add_open("Playlist", S_LIST);
@@ -577,6 +508,17 @@ static void build(void)
         add_open("System", S_SYSTEM);
         if (s_unlocked) add("Lock admin now", NULL, T_LOCKNOW, 0)->color = C_OK;
         else add(pin_set() ? "Unlock admin (PIN)" : "Set an admin PIN", NULL, T_UNLOCK, 0)->color = C_ACC;
+        break;
+    case S_HUB:                                 /* no hub running: the other servers on this Pi, to hand the screen to */
+        snprintf(s_title, sizeof s_title, "Servers");
+        hub_refresh(0);
+        for (i = 0; i < s_nhub; i++) {
+            const LcdHubServer *sv = &s_hub[i];
+            Item *it;
+            if (!sv->installed && !sv->running) continue;
+            it = add(sv->name, sv->self ? "here" : sv->running ? "running" : "stopped", T_HUB, i);
+            it->color = sv->self ? C_OK : sv->running ? C_TXT : C_DIM;
+        }
         break;
     case S_MATCH:
         snprintf(s_title, sizeof s_title, "Match");
@@ -828,10 +770,8 @@ static void ed_done(void)
         toast("Screen turns off after %s.", s_timeouts_l[v]);
         break;
     case T_ROTATE: {
-        uint8_t mad;
         s_rot = v ? 180 : 0;
-        mad = s_rot == 180 ? 0xB0 : 0x70;
-        lcd_cmd(0x36, &mad, 1);
+        lcd_rotate(s_rot);
         h2_server_ini_set("lcd", "rotate", v ? "180" : "0");
         toast(v ? "Turned upside down." : "Turned the right way up.");
         break; }
@@ -922,6 +862,13 @@ static void ask_pin(const Item *it)
 }
 
 /* a row picked */
+/* back to the hub (dark: asleep, as after a timeout); 0 when there is none */
+static int to_hub(int dark)
+{
+    if (!lcd_hub_home(dark)) return 0;
+    home(); s_unlocked = 0; s_has_pending = 0; s_toast_until = 0;
+    return 1;
+}
 static void pick(const Item *it)
 {
     char f[16][64];
@@ -932,6 +879,17 @@ static void pick(const Item *it)
     case T_LOCKNOW: s_unlocked = 0; toast("Admin locked."); break;
     case T_SETPIN: s_has_pending = 0; pin_start(1); break;
     case T_OPEN: go(it->arg); break;
+    case T_TOHUB: if (!to_hub(0)) toast("The hub is not running."); break;
+    case T_HUB: {
+        const LcdHubServer *sv = &s_hub[it->arg];
+        char why[96];
+        if (it->arg >= s_nhub) break;
+        if (sv->self) { toast("This is %s.", sv->name); break; }
+        if (!sv->running) { toast("%s is stopped.", sv->name); break; }
+        if (lcd_hub_switch(sv->id, why, sizeof why)) { home(); s_unlocked = 0; }   /* the other server draws now */
+        else toast("%s", why[0] ? why : "It did not take the screen.");
+        hub_refresh(1);
+        break; }
     case T_START: run("start"); break;
     case T_END: ed_confirm(T_END, 0, "End the match for everyone?"); break;
     case T_SKIP: run("skip"); break;
@@ -1000,7 +958,7 @@ static void pick(const Item *it)
         ed_choice(T_TIMEOUT, 0, "Turn the screen off after", s_timeouts_l, 7, cur);
         break; }
     case T_ROTATE: ed_choice(T_ROTATE, 0, "Upside down", s_onoff_l, 2, s_rot == 180); break;
-    case T_OFF: s_bl = 0; gpio_set(2, 0); home(); s_unlocked = 0; s_toast_until = 0; break;
+    case T_OFF: if (!to_hub(1)) { s_bl = 0; lcd_backlight(0); home(); s_unlocked = 0; s_toast_until = 0; } break;
     case T_RESTART: ed_confirm(T_RESTART, 0, "Restart the server? Players drop."); break;
     case T_REBOOT: ed_confirm(T_REBOOT, 0, "Reboot the Pi?"); break;
     case T_POWEROFF: ed_confirm(T_POWEROFF, 0, "Shut the Pi down?"); break;
@@ -1274,7 +1232,10 @@ static void key(unsigned ev)
     Frame *fr = &s_stack[s_depth];
     /* KEY3 (the user, 2026-12-15): home, admin locked; again on the locked dashboard: the screen off */
     if (ev & B_K3) {
-        if (s_depth == 0 && s_ed.kind == E_NONE && !s_unlocked) { s_bl = 0; gpio_set(2, 0); s_toast_until = 0; return; }
+        if (s_depth == 0 && s_ed.kind == E_NONE && !s_unlocked) {   /* the hub when there is one, else dark */
+            if (!to_hub(0)) { s_bl = 0; lcd_backlight(0); s_toast_until = 0; }
+            return;
+        }
         if (s_unlocked) toast("Admin locked.");
         home(); s_unlocked = 0; s_has_pending = 0;
         return;
@@ -1378,49 +1339,60 @@ static unsigned injected(void)
     }
     {
         const char *k = s_inj[s_inj_at++];
-        if (!strcmp(k, "shot")) { draw(); lcd_flush(); shot(); return 0; }
+        if (!strcmp(k, "shot")) { draw(); if (lcd_hub_holding()) lcd_flush(s_fb); shot(); return 0; }
         for (i = 0; i < 8; i++) if (!strcmp(k, names[i])) return 1u << i;
     }
     return 0;
 }
 
+static int lcd_idle(void) { return !s_bl || (s_depth == 0 && s_ed.kind == E_NONE); }   /* may be taken without asking */
+
 static void *lcd_thread(void *arg)
 {
-    struct timespec tick = { 0, 40000000 };      /* 25 key checks a second */
     unsigned was = 0;
-    long last_key = now_ms(), next_draw = 0, held_at[8] = { 0 }, rep_at[8] = { 0 };
-    int dirty = 1, i;
+    long last_key = now_ms(), next_draw = 0, rep_at[8] = { 0 }, taken = 0;
+    int dirty = 1, i, held = 0;
     (void)arg;
     s_stack[0].id = S_DASH;
     for (;;) {
-        unsigned k = keys_down(), ev, raw, inj = injected();
+        unsigned k, ev, inj;
         long t = now_ms();
-        if (s_rot == 180) {                     /* the joystick turns with the picture */
-            unsigned d = k & (B_UP | B_DOWN | B_LEFT | B_RIGHT);
-            k &= ~(B_UP | B_DOWN | B_LEFT | B_RIGHT);
-            k |= ((d & B_UP) ? B_DOWN : 0) | ((d & B_DOWN) ? B_UP : 0) | ((d & B_LEFT) ? B_RIGHT : 0) | ((d & B_RIGHT) ? B_LEFT : 0);
+        struct timespec tick = { 0, 40000000 };   /* 25 key checks a second */
+        if (!lcd_hub_poll(s_rot)) {             /* the hub or another server has the screen: wait */
+            if (held) { held = 0; home(); s_unlocked = 0; s_has_pending = 0; s_ed.kind = E_NONE; }
+            (void)injected();                   /* the test hook still works, for a shot */
+            tick.tv_nsec = 100000000;
+            nanosleep(&tick, NULL);
+            continue;
         }
-        raw = k;
+        if (!held || lcd_hub_taken_ms() != taken) {   /* just took it: the dashboard, lit, admin locked */
+            held = 1; taken = lcd_hub_taken_ms();
+            home(); s_unlocked = 0; s_has_pending = 0; s_bl = 1; lcd_backlight(1); last_key = t; dirty = 1; was = lcd_keys();
+        }
+        k = lcd_keys();                         /* turned with the picture when upside down */
+        inj = injected();
+        if (inj) lcd_hub_touch();               /* a test-hook key ends a hub tour's visit as a real one does */
         ev = (k & ~was) | inj;
         for (i = 3; i < 7; i++) {               /* the joystick's four ways repeat when held */
             unsigned b = 1u << i;
-            if (!(k & b)) { held_at[i] = 0; continue; }
-            if (!(was & b)) { held_at[i] = t; rep_at[i] = t + 450; continue; }
+            if (!(k & b)) continue;
+            if (!(was & b)) { rep_at[i] = t + 450; continue; }
             if (t >= rep_at[i]) { ev |= b; rep_at[i] = t + 110; }
         }
-        was = raw;
+        was = k;
         if (ev) {
             last_key = t;
-            if (!s_bl) { s_bl = 1; gpio_set(2, 1); dirty = 1; ev = 0; }    /* a key that wakes the screen does nothing else */
+            if (!s_bl) { s_bl = 1; lcd_backlight(1); dirty = 1; ev = 0; }    /* a key that wakes the screen does nothing else */
         } else if (s_bl && s_timeout > 0 && t - last_key >= (long)s_timeout * 1000) {
-            s_bl = 0; gpio_set(2, 0); home(); s_unlocked = 0; s_toast_until = 0;
+            if (!to_hub(1)) { s_bl = 0; lcd_backlight(0); home(); s_unlocked = 0; s_toast_until = 0; }   /* the hub, asleep */
         }
         if (ev) { key(ev); dirty = 1; }
+        if (!lcd_hub_holding()) continue;      /* the key handed the screen to the hub or another server */
         if (t - last_key > 90000 && (s_depth > 0 || s_ed.kind != E_NONE)) {   /* idle: the dashboard (still unlocked) */
             home(); s_has_pending = 0; dirty = 1;
         }
         if (s_bl && (dirty || t >= next_draw)) {
-            draw(); lcd_flush();
+            draw(); lcd_flush(s_fb);
             dirty = 0;
             next_draw = t + (s_stack[s_depth].id == S_DASH ? 2000 : 1000);
         }
@@ -1432,34 +1404,20 @@ static void *lcd_thread(void *arg)
 void h2_lcd_start(void)
 {
     const char *e = getenv("H2_LCD");
-    unsigned out_pins[3] = { PIN_DC, PIN_RST, PIN_BL };
-    uint8_t mode = SPI_MODE_0, bits = 8;
-    uint32_t hz = 40000000;
-    int chip;
     pthread_t t;
+    int hub;
     if (e && *e ? e[0] == '0' : !h2_server_ini_int("lcd", "enabled", 0)) return;
     s_rot = h2_server_ini_int("lcd", "rotate", 0) == 180 ? 180 : 0;
     s_timeout = h2_server_ini_int("lcd", "timeout", 300);
-    if ((s_spi = open("/dev/spidev0.0", O_RDWR)) < 0) {
-        fprintf(stderr, "[LCD] /dev/spidev0.0: %s (SPI on: dtparam=spi=on in /boot/firmware/config.txt, then reboot;"
-                        " the user needs the spi group)\n", strerror(errno));
+    if (!lcd_hub_start("halo2", "Halo 2", lcd_idle)) {
+        fprintf(stderr, "[LCD] another Halo 2 server on this machine has the screen; this one leaves it alone\n");
         return;
     }
-    ioctl(s_spi, SPI_IOC_WR_MODE, &mode);
-    ioctl(s_spi, SPI_IOC_WR_BITS_PER_WORD, &bits);
-    ioctl(s_spi, SPI_IOC_WR_MAX_SPEED_HZ, &hz);
-    if ((chip = open("/dev/gpiochip0", O_RDWR)) < 0 || (s_out = gpio_lines(chip, out_pins, 3, 1)) < 0) {
-        fprintf(stderr, "[LCD] GPIO: %s (the user needs the gpio group)\n", strerror(errno));
-        close(s_spi); s_spi = -1;
-        if (chip >= 0) close(chip);
-        return;
-    }
-    s_in = gpio_lines(chip, s_key_pins, KEYS, 0);
-    close(chip);
-    gpio_set(2, 1);
-    lcd_init();
-    if (pthread_create(&t, NULL, lcd_thread, NULL) == 0) pthread_detach(t);
-    fprintf(stderr, "[LCD] status screen and menus on (Waveshare 1.3inch LCD HAT%s); KEY1 opens the menu, KEY2 back, KEY3 home%s\n",
-            s_rot ? ", turned 180 degrees" : "", s_timeout > 0 ? "" : "; no timeout");
+    hub = lcd_hub_has_hub();                    /* before the thread: its answer is cached unlocked in lcd_hub.c */
+    if (pthread_create(&t, NULL, lcd_thread, NULL) != 0) { fprintf(stderr, "[LCD] no thread\n"); return; }
+    pthread_detach(t);
+    fprintf(stderr, "[LCD] status screen and menus on (Waveshare 1.3inch LCD HAT%s); KEY1 opens the menu, KEY2 back, KEY3 home%s;"
+                    " %s\n", s_rot ? ", turned 180 degrees" : "", s_timeout > 0 ? "" : "; no timeout",
+            hub ? "the hub shares it with the other servers here" : "no hub: it shares it with the other servers here");
     if (s_timeout > 0) fprintf(stderr, "[LCD] off after %d s without a key press ([lcd] timeout=, 0 = never)\n", s_timeout);
 }

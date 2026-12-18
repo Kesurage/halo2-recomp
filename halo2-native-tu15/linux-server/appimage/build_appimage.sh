@@ -22,16 +22,16 @@ RUNTIME=${APPIMAGE_RUNTIME:-/root/tools/runtime-x86_64}
 PATCHELF=${PATCHELF:-$(command -v patchelf || echo /root/jammy/usr/bin/patchelf)}
 LIBROOT=${LIBROOT:-/root/jammy}                 # where the bundled libraries come from (the build's system)
 
-for f in "$B/h2server" "$B/halo2_import" "$B/halo2_mappack" "$B/halo2_vista" "$TOOL" "$RUNTIME" "$PATCHELF"; do
+for f in "$B/h2server" "$B/halo2_import" "$B/halo2_mappack" "$B/halo2_vista" "$B/lcd-hub" "$TOOL" "$RUNTIME" "$PATCHELF"; do
     [ -e "$f" ] || { echo "missing: $f"; exit 1; }
 done
 A=$(mktemp -d)/Halo2-Server.AppDir
 trap 'rm -rf "$(dirname "$A")"' EXIT
 mkdir -p "$A/usr/bin/patches" "$A/usr/lib" "$A/usr/share/halo2-server/webui" "$A/usr/share/halo2-server/profile-template"
 
-cp "$B/h2server" "$B/halo2_import" "$B/halo2_mappack" "$B/halo2_vista" "$A/usr/bin/"
+cp "$B/h2server" "$B/halo2_import" "$B/halo2_mappack" "$B/halo2_vista" "$B/lcd-hub" "$A/usr/bin/"
 strip --strip-debug "$A/usr/bin/h2server"
-strip "$A/usr/bin/halo2_import" "$A/usr/bin/halo2_mappack" "$A/usr/bin/halo2_vista"
+strip "$A/usr/bin/halo2_import" "$A/usr/bin/halo2_mappack" "$A/usr/bin/halo2_vista" "$A/usr/bin/lcd-hub"
 cp "$SRC"/installer/patches/*.tu15.h2p "$A/usr/bin/patches/"
 for l in libSDL2-2.0.so.0 libepoxy.so.0 libcrypto.so.3 libXinerama.so.1 libXxf86vm.so.1 libXss.so.1 libdecor-0.so.0; do
     p=$(ls "$LIBROOT"/usr/lib/x86_64-linux-gnu/$l "$LIBROOT"/lib/x86_64-linux-gnu/$l 2>/dev/null | head -n 1)
@@ -46,7 +46,8 @@ cp "$SRC/src/webui/index.html" "$A/usr/share/halo2-server/webui/"
 # the headless service install (AppRun --install-service): the server package's installer and service files
 mkdir -p "$A/usr/share/halo2-server/service"
 cp "$LS"/service/install-service.sh "$LS"/service/h2server-service "$LS"/service/h2server.service \
-   "$LS"/service/h2server.init "$LS"/service/h2server.default "$A/usr/share/halo2-server/service/"
+   "$LS"/service/h2server.init "$LS"/service/h2server.default "$LS"/lcdserverhub/install/lcd-hub-install.sh \
+   "$A/usr/share/halo2-server/service/"
 sed -i 's/\r$//' "$A"/usr/share/halo2-server/service/*
 cp "$LS/docker/profile-template/profile" "$A/usr/share/halo2-server/profile-template/"
 cp "$LS/h2server.png" "$A/halo2-server.png"
