@@ -67,7 +67,15 @@ typedef struct { const char *name; int value, lo, hi, step; } Setting;
  * "how to open the settings" hint was shown once. */
 enum { S_RES, S_FPS, S_SHOWFPS, S_HIRES, S_FOV, S_CROSS, S_BLUR, S_CUT, S_BOT, S_SHARE, S_LANG, S_PUBLIC,
        S_TOUCH, S_TOUCH_ALPHA, S_TOUCH_SIZE, S_TOUCH_LOOK, S_COUNT, S_ASKED = S_COUNT, S_GEAR, S_HINT,
-       S_MOUSE, S_MSENS, S_MINV, S_DRAW, S_PROMPTS, S_SMOOTH, S_ANISO, S_ALL };
+       S_MOUSE, S_MSENS, S_MINV, S_DRAW, S_PROMPTS, S_SMOOTH, S_ANISO,
+       S_SPEAKERS, S_REVERB, S_VMASTER, S_VMUSIC, S_VDIALOGUE, S_VEFFECTS, S_VAMBIENT, S_VIBRATION, S_ALL };
+/* vibration (the user, 2026-12-17; the PC's Controller vibration, #36): 0 keeps every pad still
+ * (overrides/xinput_device.c g_h2_vibration_off, which the Linux game builds too). */
+/* The Linux game's AUDIO tab (the user, 2026-12-17; the PC's AUDIO tab, settings_table.json): speakers (0 stereo,
+ * 1 headphones 3D; no 5.1: the SDL3 output is stereo, apu_sdl3.c), reverb (the room reverb, apu_out.c), and the
+ * volumes in percent: master, music, dialogue, effects, ambient (the game's sound classes, h2_audio.c). Applied
+ * through h2_audio_apply as on the PC; speakers' front/back panning takes the game's next start. Android keeps
+ * them at these defaults (no h2_audio.c there). */
 /* The Linux game's rows of the PC's F1 menu (the user, 2026-12-15: "match the Windows version"; kept but not
  * Android rows, linux_menu.c lists them by name): mouse_aim, mouse_sens (percent), mouse_invert (linux_mouse.c, as
  * h2_mouse.c), draw_distance (percent, h2_draw_distance.c), button_prompts (h2_buttons.c: 0 match device, 1 Xbox,
@@ -105,6 +113,14 @@ static Setting s_set[S_ALL] = {
     { "button_prompts", 0, 0, 6, 1 },
     { "smooth_motion", 1, 0, 1, 1 },
     { "anisotropy", 1, 1, 16, 1 },
+    { "speakers", 0, 0, 1, 1 },
+    { "reverb", 1, 0, 1, 1 },
+    { "vol_master", 100, 0, 100, 10 },
+    { "vol_music", 100, 0, 100, 10 },
+    { "vol_dialogue", 100, 0, 100, 10 },
+    { "vol_effects", 100, 0, 100, 10 },
+    { "vol_ambient", 100, 0, 100, 10 },
+    { "vibration", 1, 0, 1, 1 },
 };
 static volatile int s_res_pending;              /* scale x100, 0 = none: made by app_menu_frame */
 static volatile int s_hires_pending;            /* 1 off, 2 on: made by app_menu_frame */
@@ -114,6 +130,9 @@ extern int g_h2_draw_distance, g_h2_button_prompts;    /* h2_draw_distance.c, h2
 void h2_interp_set_enabled(int on);             /* h2_interp.c */
 void halo2_gpu_set_aniso(int level);            /* gpu/vk port part2.c: render thread */
 void linux_mouse_apply(int on, int sens, int invert);  /* linux-game/linux_mouse.c */
+#include "settings.h"                           /* Halo2Settings: h2_audio_apply's fields */
+void h2_audio_apply(const Halo2Settings *s, int at_start);     /* h2_audio.c */
+extern volatile int g_h2_vibration_off;         /* overrides/xinput_device.c */
 #endif
 static volatile int s_open, s_paused;
 static volatile int s_hold;                     /* the first-start shader build holds the game (app_menu_hold) */
@@ -265,6 +284,21 @@ static void apply(int id, int boot)
     case S_DRAW: g_h2_draw_distance = v; break;
     case S_PROMPTS: g_h2_button_prompts = v; break;
     case S_SMOOTH: h2_interp_set_enabled(v); break;
+    case S_SPEAKERS: case S_REVERB: case S_VMASTER: case S_VMUSIC: case S_VDIALOGUE: case S_VEFFECTS: case S_VAMBIENT:
+        if (!boot || id == S_VAMBIENT) {        /* at the start once, the last of them: every value read */
+            Halo2Settings a;
+            memset(&a, 0, sizeof a);
+            a.speakers = s_set[S_SPEAKERS].value;
+            a.reverb = s_set[S_REVERB].value;
+            a.vol_master = s_set[S_VMASTER].value;
+            a.vol_music = s_set[S_VMUSIC].value;
+            a.vol_dialogue = s_set[S_VDIALOGUE].value;
+            a.vol_effects = s_set[S_VEFFECTS].value;
+            a.vol_ambient = s_set[S_VAMBIENT].value;
+            h2_audio_apply(&a, boot);
+        }
+        break;
+    case S_VIBRATION: g_h2_vibration_off = !v; break;
     case S_ANISO:
         if (boot) {     /* the renderer reads it at its start (part6.c: RECOMP_GPU_ANISO, 0 off) */
             char a[8];

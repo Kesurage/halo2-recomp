@@ -8,8 +8,8 @@
  * click changes back), the wheel scrolls. A tap or click outside the menu closes it. The first start shows how to
  * open it, once (settings_hint).
  *
- * As the PC's F1 menu (the user, 2026-12-15: "match the Windows version"): tabs DISPLAY, GRAPHICS, GAMEPLAY and
- * CONTROLS; CONTROLS has the mouse rows and the key binding rows (keybinds.c, the PC's own: three keys an action,
+ * As the PC's F1 menu (the user, 2026-12-15: "match the Windows version"): tabs DISPLAY, GRAPHICS, GAMEPLAY,
+ * AUDIO (2026-12-17) and CONTROLS; CONTROLS has the mouse rows and the key binding rows (keybinds.c, the PC's own: three keys an action,
  * saved to data/keymap.ini). Esc with the menu closed asks "Quit Halo 2?" (the PC's ESC prompt); a campaign saves
  * before quitting (#19, overlay.c quit_game_now).
  *
@@ -66,8 +66,8 @@ enum { R_SETTING, R_FULLSCREEN, R_GEAR, R_KEY, R_KEYS_RESET, R_CLOSE, R_QUIT };
 typedef struct { int kind, setting; } Row;     /* setting: the app_menu setting, or the key action (R_KEY) */
 static Row s_rows[64];
 static int s_nrows;
-enum { TAB_DISPLAY, TAB_GRAPHICS, TAB_GAMEPLAY, TAB_CONTROLS, TAB_COUNT };
-static const char *const TAB_NAMES[TAB_COUNT] = { "DISPLAY", "GRAPHICS", "GAMEPLAY", "CONTROLS" };
+enum { TAB_DISPLAY, TAB_GRAPHICS, TAB_GAMEPLAY, TAB_AUDIO, TAB_CONTROLS, TAB_COUNT };
+static const char *const TAB_NAMES[TAB_COUNT] = { "DISPLAY", "GRAPHICS", "GAMEPLAY", "AUDIO", "CONTROLS" };
 static int s_tab;
 /* the key binding rows (CONTROLS): the player's keys, the slot chosen, listening for a key */
 static KbMap s_km;
@@ -105,8 +105,21 @@ static const Text TEXTS[] = {
       "games (controller only there)." },
     { "mouse_sens", "Mouse sensitivity", "How far the view turns for each movement of the mouse." },
     { "mouse_invert", "Invert mouse", "Moving the mouse up looks down." },
+    { "vibration", "Controller vibration",
+      "Lets the controllers rumble. Off keeps every controller still, also one left plugged in while you play with "
+      "the mouse." },
     { "public_server", "Public server",
       "Lists USA West Slayer, the public online server, in System Link's Available Games." },
+    /* AUDIO (the PC's AUDIO tab, settings_table.json: the same words, so the same translations) */
+    { "speakers", "Speakers",
+      "Headphones places the sound all around you. The game pans sounds front and back from its next start." },
+    { "reverb", "Room reverb",
+      "The echo of the room you are in, which the game asks for and the Xbox made in its sound chip." },
+    { "vol_master", "Master volume", "All of the game's sound." },
+    { "vol_music", "Music", "The soundtrack, in missions and cutscenes." },
+    { "vol_dialogue", "Dialogue", "Cortana, the Marines, the Covenant and the cutscenes' voices." },
+    { "vol_effects", "Effects", "Weapons, explosions, vehicles, footsteps and the menus." },
+    { "vol_ambient", "Ambient", "Wind, water, machinery and other background sound." },
     { "language", "Language",
       "The game's text and this menu. The menu changes at once, the game's text the next time the game starts. "
       "The voices are your disc's own." },
@@ -116,7 +129,8 @@ static const char *const TAB_ROWS[TAB_COUNT][8] = {
     { "resolution", "*fullscreen", "frame_rate", "show_fps", "cutscene_fill" },
     { "hires_textures", "anisotropy", "smooth_motion", "motion_blur", "draw_distance" },
     { "fov", "center_crosshair", "button_prompts", "language", "public_server", "*gear" },
-    { "mouse_aim", "mouse_sens", "mouse_invert" },
+    { "speakers", "reverb", "vol_master", "vol_music", "vol_dialogue", "vol_effects", "vol_ambient" },
+    { "vibration", "mouse_aim", "mouse_sens", "mouse_invert" },
 };
 static const int PROMPT_ORDER[] = { 0, 1, 2, 5, 3, 6, 4 };
 static const char *const PROMPT_NAMES[] = { "Match device", "Xbox", "PlayStation 4", "Switch Pro", "Keyboard",
@@ -246,7 +260,9 @@ static void value_text(int r, char *out, size_t n)
     } else if (!strcmp(name, "frame_rate")) snprintf(out, n, "%d fps", v ? 60 : 30);
     else if (!strcmp(name, "fov")) snprintf(out, n, "%d\xC2\xB0", v);
     else if (!strcmp(name, "anisotropy")) { if (v < 2) snprintf(out, n, "%s", T("Off")); else snprintf(out, n, "%dx", v); }
-    else if (!strcmp(name, "draw_distance") || !strcmp(name, "mouse_sens")) snprintf(out, n, "%d%%", v);
+    else if (!strcmp(name, "draw_distance") || !strcmp(name, "mouse_sens") || !strncmp(name, "vol_", 4))
+        snprintf(out, n, "%d%%", v);
+    else if (!strcmp(name, "speakers")) snprintf(out, n, "%s", T(v ? "Headphones (3D)" : "Stereo"));
     else if (!strcmp(name, "button_prompts")) snprintf(out, n, "%s", v >= 0 && v <= 6 ? T(PROMPT_NAMES[v]) : "?");
     else if (!strcmp(name, "language")) snprintf(out, n, "%s", v >= 0 && v <= 7 ? LANG_NAMES[v] : "?");
     else if (lo == 0 && hi == 1) snprintf(out, n, "%s", v ? T("On") : T("Off"));
