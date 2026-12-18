@@ -81,6 +81,7 @@ set(GAME_SOURCES
     src/h2_buttons.c
     src/h2_button_layout.c
     src/h2_draw_distance.c
+    src/h2_audio.c
     src/keybinds.c
     src/halo_ui.c
     src/h2_lang.c

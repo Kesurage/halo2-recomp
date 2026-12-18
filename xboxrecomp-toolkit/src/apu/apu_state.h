@@ -406,10 +406,10 @@ typedef struct MCPXAPUVoiceFilter {
     uint16_t voice;
     float resample_buf[NUM_SAMPLES_PER_FRAME * 2];
     SRC_STATE *resampler;
-    /* Linear-interpolation resampler state (voice_resample): the two source
-     * samples the output sits between, the output's position in [0,1)
-     * between them, and whether they have been fetched yet. */
-    float rs_last[2], rs_next[2], rs_pos;
+    /* Resampler state (voice_resample, 8-tap Lanczos): the last eight source
+     * samples, the output sitting between rs_hist[3] and rs_hist[4] at
+     * rs_pos in [0,1), and whether the history has been filled yet. */
+    float rs_hist[8][2], rs_pos;
     int   rs_have;
     sv_filter svf[2];
     HrtfFilter hrtf;
@@ -551,6 +551,7 @@ struct MCPXAPUState {
     struct {
         McpxApuDebugMonitorPoint point;
         int16_t frame_buf[256][2];
+        int16_t frame6_buf[256][6];   /* the same period in 5.1 (apu_out.c), for a six-channel device */
         void *stream; /* SDL_AudioStream* - stubbed */
         int queued_bytes_low, queued_bytes_high;
     } monitor;

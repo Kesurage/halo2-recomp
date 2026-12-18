@@ -47,7 +47,7 @@ void ui_button(HDC dc, const UiFonts *f, const RECT *r, const char *text, int se
  * page's icon large on a dial, and the help box for the selected setting (its name, what it does, and why it
  * can't be changed now or that it takes effect at the next start). */
 enum { UI_ICON_DISPLAY, UI_ICON_GRAPHICS, UI_ICON_GAMEPLAY, UI_ICON_NETWORK, UI_ICON_CONTROLS, UI_ICON_EXTRAS,
-       UI_ICON_LIVE };
+       UI_ICON_LIVE, UI_ICON_AUDIO };
 void ui_icon(HDC dc, int icon, int cx, int cy, int size, int width, COLORREF c);
 void ui_tabs(HDC dc, const UiFonts *f, const RECT *strip, const char *const *tabs, const int *icons, int n,
              int active, int focused, int hover, RECT *rects);

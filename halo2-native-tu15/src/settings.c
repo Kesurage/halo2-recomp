@@ -100,6 +100,9 @@ void halo2_settings_defaults(Halo2Settings *s)
     s->xlinkkai = 1;           /* used only while XLink Kai runs on this PC */
     s->public_server = 1;      /* the public online servers in Available Games */
     s->motion_blur = 0;
+    s->vol_master = s->vol_music = s->vol_dialogue = s->vol_effects = s->vol_ambient = 100;
+    s->speakers = 0;           /* stereo */
+    s->reverb = 1;
 }
 
 static int clamp_sens(int v) { return v < 10 ? 10 : (v > 500 ? 500 : v); }
@@ -113,8 +116,13 @@ static int clamp_draw(int v) { return v < 100 ? 100 : (v > 300 ? 300 : v); }
 /* gpu/d3d11_backend.c: motion blur (read every frame) */
 extern void halo2_gpu_set_motion_blur(int on);
 extern volatile int g_h2_vibration_off;   /* overrides/xinput_device.c */
+void h2_audio_apply(const Halo2Settings *s, int at_start);   /* h2_audio.c */
+static int clamp_vol(int v) { return v < 0 ? 0 : (v > 100 ? 100 : v); }
 static void view_settings(const Halo2Settings *s)
 {
+    static int s_audio_started;
+    h2_audio_apply(s, !s_audio_started);      /* the first call is the start: the game's speaker setting */
+    s_audio_started = 1;
     g_h2_vibration_off = !s->vibration;
     g_h2_fov = clamp_fov(s->fov);
     g_h2_center_crosshair = s->center_crosshair ? 1 : 0;
@@ -204,6 +212,14 @@ int halo2_settings_load(Halo2Settings *s)
     if (s->button_prompts < 0 || s->button_prompts > 6) s->button_prompts = 0;
     s->draw_distance = clamp_draw(cfg_get("draw_distance", 100, path));
     s->motion_blur = cfg_get("motion_blur", 0, path) != 0;
+    s->vol_master = clamp_vol((int)GetPrivateProfileIntA("audio", "master", 100, path));
+    s->vol_music = clamp_vol((int)GetPrivateProfileIntA("audio", "music", 100, path));
+    s->vol_dialogue = clamp_vol((int)GetPrivateProfileIntA("audio", "dialogue", 100, path));
+    s->vol_effects = clamp_vol((int)GetPrivateProfileIntA("audio", "effects", 100, path));
+    s->vol_ambient = clamp_vol((int)GetPrivateProfileIntA("audio", "ambient", 100, path));
+    s->speakers = (int)GetPrivateProfileIntA("audio", "speakers", 0, path);
+    if (s->speakers < 0 || s->speakers > 2) s->speakers = 0;
+    s->reverb = (int)GetPrivateProfileIntA("audio", "reverb", 1, path) != 0;
     s->language = h2_lang_load(path);
     return 1;
 }
@@ -254,6 +270,13 @@ int halo2_settings_save(const Halo2Settings *s)
     cfg_put_in("input", "mouse_sens", clamp_sens(s->mouse_sens), path);
     cfg_put_in("input", "mouse_invert", s->mouse_invert ? 1 : 0, path);
     cfg_put_in("input", "vibration", s->vibration ? 1 : 0, path);
+    cfg_put_in("audio", "master", clamp_vol(s->vol_master), path);
+    cfg_put_in("audio", "music", clamp_vol(s->vol_music), path);
+    cfg_put_in("audio", "dialogue", clamp_vol(s->vol_dialogue), path);
+    cfg_put_in("audio", "effects", clamp_vol(s->vol_effects), path);
+    cfg_put_in("audio", "ambient", clamp_vol(s->vol_ambient), path);
+    cfg_put_in("audio", "speakers", s->speakers >= 0 && s->speakers <= 2 ? s->speakers : 0, path);
+    cfg_put_in("audio", "reverb", s->reverb ? 1 : 0, path);
     return 1;
 }
 
@@ -568,6 +591,11 @@ int halo2_settings_apply(const Halo2Settings *s, int save)
     t.xlinkkai = t.xlinkkai ? 1 : 0;
     t.public_server = t.public_server ? 1 : 0;
     t.motion_blur = t.motion_blur ? 1 : 0;
+    t.vol_master = clamp_vol(t.vol_master); t.vol_music = clamp_vol(t.vol_music);
+    t.vol_dialogue = clamp_vol(t.vol_dialogue); t.vol_effects = clamp_vol(t.vol_effects);
+    t.vol_ambient = clamp_vol(t.vol_ambient);
+    if (t.speakers < 0 || t.speakers > 2) t.speakers = 0;
+    t.reverb = t.reverb ? 1 : 0;
     pending_init();
     EnterCriticalSection(&s_pending_lock);
     s_cur = t;

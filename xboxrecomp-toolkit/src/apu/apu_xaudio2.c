@@ -26,7 +26,10 @@
 #pragma comment(lib, "ole32.lib")
 
 #define XA2_SAMPLE_RATE   48000
-#define XA2_CHANNELS      2
+/* 2, or 6 for the 5.1 speaker setting (xa2_set_channels): the source voice's
+ * channels; the mastering voice then takes the device's own */
+static int g_xa2_ch = 2, g_xa2_ch_want = 2;
+#define XA2_CHANNELS      g_xa2_ch
 /* Device buffer size and count. Defaults 512 x 4 (10.7 ms each, 43 ms
  * worst case queued); RECOMP_AUDIO_BUF_SAMPLES and RECOMP_AUDIO_BUF_COUNT
  * override them at xa2_init, clamped to the static storage below. */
@@ -61,7 +64,7 @@ static IXAudio2SourceVoice    *g_xa2_source = NULL;
  * XA2_NUM_BUFS slots the staging buffer was the oldest queued one, and
  * filling it overwrote audio the device had not played yet. */
 #define XA2_RING (XA2_NUM_BUFS + 1)
-static int16_t                 g_xa2_bufs[XA2_NUM_BUFS_MAX + 1][XA2_BUF_SAMPLES_MAX][2];
+static int16_t                 g_xa2_bufs[XA2_NUM_BUFS_MAX + 1][XA2_BUF_SAMPLES_MAX * 6];
 static int                     g_xa2_next_buf = 0;
 static int                     g_xa2_fill = 0;  /* samples staged in bufs[next_buf] */
 static unsigned  g_xa2_underruns;
@@ -329,8 +332,11 @@ int xa2_init(void)
     if (FAILED(hr))
         fprintf(stderr, "[XA2] RegisterForCallbacks failed: 0x%08lX (device loss will not be seen)\n", hr);
 
+    g_xa2_ch = g_xa2_ch_want;
+    /* stereo: a two-channel master, as always; 5.1: the device's own
+     * channels, so XAudio2 maps the six to the speakers there are */
     hr = IXAudio2_CreateMasteringVoice(g_xa2, &g_xa2_master,
-        XA2_CHANNELS, XA2_SAMPLE_RATE, 0, NULL, NULL, 0);
+        g_xa2_ch == 6 ? XAUDIO2_DEFAULT_CHANNELS : 2, XA2_SAMPLE_RATE, 0, NULL, NULL, 0);
     if (FAILED(hr)) {
         fprintf(stderr, "[XA2] CreateMasteringVoice failed: 0x%08lX\n", hr);
         goto fail;
@@ -342,7 +348,20 @@ int xa2_init(void)
     wfx.wBitsPerSample  = 16;
     wfx.nBlockAlign     = XA2_CHANNELS * 2;
     wfx.nAvgBytesPerSec = XA2_SAMPLE_RATE * wfx.nBlockAlign;
-
+    if (XA2_CHANNELS == 6) {
+        /* more than two channels needs WAVEFORMATEXTENSIBLE, with the 5.1 mask */
+        WAVEFORMATEXTENSIBLE wfe;
+        static const GUID pcm = { 0x00000001, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } };
+        memset(&wfe, 0, sizeof wfe);
+        wfe.Format = wfx;
+        wfe.Format.wFormatTag = WAVE_FORMAT_EXTENSIBLE;
+        wfe.Format.cbSize = sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX);
+        wfe.Samples.wValidBitsPerSample = 16;
+        wfe.dwChannelMask = 0x3F;   /* FL FR FC LFE BL BR */
+        wfe.SubFormat = pcm;
+        hr = IXAudio2_CreateSourceVoice(g_xa2, &g_xa2_source,
+            (const WAVEFORMATEX *)&wfe, 0, XAUDIO2_DEFAULT_FREQ_RATIO, NULL, NULL, NULL);
+    } else
     hr = IXAudio2_CreateSourceVoice(g_xa2, &g_xa2_source,
         &wfx, 0, XAUDIO2_DEFAULT_FREQ_RATIO, NULL, NULL, NULL);
     if (FAILED(hr)) {
@@ -362,8 +381,8 @@ int xa2_init(void)
     g_xa2_initialized = 1;
     g_xa2_frames_written = 0;
 
-    fprintf(stderr, "[XA2] XAudio2 initialized (%d Hz stereo 16-bit, %d x %d-sample buffers, %.1f ms queued max)\n",
-            XA2_SAMPLE_RATE, XA2_NUM_BUFS, XA2_BUF_SAMPLES,
+    fprintf(stderr, "[XA2] XAudio2 initialized (%d Hz %s 16-bit, %d x %d-sample buffers, %.1f ms queued max)\n",
+            XA2_SAMPLE_RATE, XA2_CHANNELS == 6 ? "5.1" : "stereo", XA2_NUM_BUFS, XA2_BUF_SAMPLES,
             1000.0 * XA2_NUM_BUFS * XA2_BUF_SAMPLES / XA2_SAMPLE_RATE);
     if (!g_xa2_watch_started) {
         HANDLE t;
@@ -409,6 +428,22 @@ void xa2_shutdown(void)
     g_xa2_initialized = 0;
 }
 
+int xa2_channels(void)
+{
+    return g_xa2_ch;
+}
+
+void xa2_set_channels(int channels)
+{
+    channels = channels == 6 ? 6 : 2;
+    if (channels == g_xa2_ch_want) return;
+    g_xa2_ch_want = channels;
+    if (g_xa2_initialized) {
+        g_xa2_restart_why = "speaker setup";
+        InterlockedExchange(&g_xa2_restart, 1);
+    }
+}
+
 int xa2_is_active(void)
 {
     return g_xa2_initialized;
@@ -427,8 +462,12 @@ int xa2_submit_samples(const int16_t *samples, int num_samples)
     int idx, n, ok = 1, i, pk;
     HRESULT hr;
 
-    if (g_xa2_restart)
+    if (g_xa2_restart) {
+        int ch = g_xa2_ch;
         xa2_restart_now();
+        /* the caller laid these samples out for the old channel count */
+        if (g_xa2_ch != ch) return 1;
+    }
     if (!g_xa2_initialized || !g_xa2_source) return 0;
     {
         ULONGLONG now = GetTickCount64();
@@ -440,7 +479,7 @@ int xa2_submit_samples(const int16_t *samples, int num_samples)
         idx = g_xa2_next_buf;
         n = XA2_BUF_SAMPLES - g_xa2_fill;
         if (n > num_samples) n = num_samples;
-        memcpy(g_xa2_bufs[idx][g_xa2_fill], samples,
+        memcpy(&g_xa2_bufs[idx][g_xa2_fill * XA2_CHANNELS], samples,
                n * XA2_CHANNELS * sizeof(int16_t));
         pk = g_xa2_buf_peak;
         for (i = 0; i < n * XA2_CHANNELS; i++) {

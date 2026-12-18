@@ -65,23 +65,24 @@ enum { MODE_NONE, MODE_QUIT, MODE_SET, MODE_BUILD };
 /* gpu/d3d11_backend.c: the first-start shader build (rc_prebuild_scan). */
 int halo2_shader_build_status(int *done, int *total);
 void halo2_shader_build_background(void);
-/* The first four pages are the table's tabs (SU_TAB_*). */
+/* The first five pages are the table's tabs (SU_TAB_*). */
 #ifndef H2_DOWNLOADER
-enum { PAGE_DISPLAY, PAGE_GRAPHICS, PAGE_GAMEPLAY, PAGE_NETWORK, PAGE_CONTROLS, PAGE_EXTRAS, PAGE_COUNT };
+enum { PAGE_DISPLAY, PAGE_GRAPHICS, PAGE_GAMEPLAY, PAGE_NETWORK, PAGE_AUDIO, PAGE_CONTROLS, PAGE_EXTRAS, PAGE_COUNT };
 #else
-enum { PAGE_DISPLAY, PAGE_GRAPHICS, PAGE_GAMEPLAY, PAGE_NETWORK, PAGE_CONTROLS, PAGE_COUNT, PAGE_EXTRAS = -100 };
+enum { PAGE_DISPLAY, PAGE_GRAPHICS, PAGE_GAMEPLAY, PAGE_NETWORK, PAGE_AUDIO, PAGE_CONTROLS, PAGE_COUNT, PAGE_EXTRAS = -100 };
 #endif
 enum { M_AIM, M_SENS, M_INV };
 static void extras_page_shown(void);
 
-static const char *const TABS[6] = { "DISPLAY", "GRAPHICS", "GAMEPLAY", "NETWORK", "CONTROLS", "EXTRAS" };
-static const int TAB_ICON[6] = { UI_ICON_DISPLAY, UI_ICON_GRAPHICS, UI_ICON_GAMEPLAY, UI_ICON_NETWORK,
+static const char *const TABS[7] = { "DISPLAY", "GRAPHICS", "GAMEPLAY", "NETWORK", "AUDIO", "CONTROLS", "EXTRAS" };
+static const int TAB_ICON[7] = { UI_ICON_DISPLAY, UI_ICON_GRAPHICS, UI_ICON_GAMEPLAY, UI_ICON_NETWORK, UI_ICON_AUDIO,
                                  UI_ICON_CONTROLS, UI_ICON_EXTRAS };
 /* The settings tabs' art panel titles, and the help box's text while no setting is selected. */
-static const char *const PAGE_TITLE[4] = { "Display", "Graphics", "Gameplay", "Network" };
-static const char *const PAGE_ABOUT[4] = {
+static const char *const PAGE_TITLE[5] = { "Display", "Graphics", "Gameplay", "Network", "Audio" };
+static const char *const PAGE_ABOUT[5] = {
     "How the game fills your screen.", "Picture quality and smoothness.",
     "The view, the HUD and the language.", "Playing with others over System Link.",
+    "Volume, speakers and the room's echo.",
 };
 
 static HWND s_game, s_hwnd;

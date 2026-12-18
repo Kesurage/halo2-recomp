@@ -1506,47 +1506,99 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
 }
 
 /* ============================================================
- * Voice resampling (linear interpolation in place of libsamplerate)
+ * Voice resampling (8-tap Lanczos in place of libsamplerate)
  *
- * libsamplerate is stubbed; voice_resample below interpolates linearly
- * between source frames at the pitch's ratio, keeping its position and
- * the last frame across calls in the voice's filter state.
+ * libsamplerate is stubbed; voice_resample below interpolates between
+ * source frames at the pitch's ratio with an 8-tap Lanczos (a = 4) kernel,
+ * keeping its position and the last eight frames across calls in the
+ * voice's filter state.
+ *
+ * GitHub issue #37 ("muffled" sound): this was linear interpolation, which
+ * rolls the top octave off -- 44.1 kHz material came out 3.5 dB down at
+ * 16 kHz and 4.6 dB at 20 kHz, and its images showed up above 18 kHz. A
+ * recording of the 00a cutscene against xemu (libsamplerate) measured
+ * exactly that: -3.6 dB at 14-18 kHz, +7.5 dB of images above 18 kHz.
+ * Lanczos-4 is flat to 16 kHz and -1 dB at 18 kHz for 44.1 kHz sources.
  * ============================================================ */
+
+#define RS_TAPS   8
+#define RS_PHASES 1024
+static float s_rs_kernel[RS_PHASES + 1][RS_TAPS];
+static int s_rs_kernel_ready;
+
+static float rs_lanczos(float x)
+{
+    const float a = (float)(RS_TAPS / 2), pi = 3.14159265358979f;
+    if (x < 0.0f) x = -x;
+    if (x < 1e-6f) return 1.0f;
+    if (x >= a) return 0.0f;
+    return a * sinf(pi * x) * sinf(pi * x / a) / (pi * pi * x * x);
+}
+
+/* Row p holds the weights of hist[0..7] for an output at p / RS_PHASES past
+ * hist[3]; each row sums to 1, so a constant passes unchanged. */
+static void rs_kernel_init(void)
+{
+    int p, k;
+    for (p = 0; p <= RS_PHASES; p++) {
+        float frac = (float)p / RS_PHASES, sum = 0.0f;
+        for (k = 0; k < RS_TAPS; k++) {
+            s_rs_kernel[p][k] = rs_lanczos((float)(k - 3) - frac);
+            sum += s_rs_kernel[p][k];
+        }
+        for (k = 0; k < RS_TAPS; k++)
+            s_rs_kernel[p][k] /= sum;
+    }
+    s_rs_kernel_ready = 1;
+}
+
+static void rs_push(MCPXAPUVoiceFilter *f, const float s[2])
+{
+    memmove(&f->rs_hist[0], &f->rs_hist[1], sizeof(f->rs_hist) - sizeof(f->rs_hist[0]));
+    f->rs_hist[RS_TAPS - 1][0] = s[0];
+    f->rs_hist[RS_TAPS - 1][1] = s[1];
+}
 
 static int voice_resample(MCPXAPUState *d, uint16_t v, float samples[][2],
                           int requested_num, float rate)
 {
-    /* Linear interpolation in place of libsamplerate. `rate` is the output
-     * to source ratio the VP's pitch encodes (libsamplerate's src_ratio):
-     * 1.088 for 44.1 kHz material at the 48 kHz frame rate, so
-     * each output consumes 1/rate source samples. Fetching one source sample
-     * per output, as the stub before did, played everything a semitone and a
-     * half high, 8.8 % too fast -- and drained each stream buffer faster than
-     * the title filled it, which is where the periodic dropouts came from.
+    /* `rate` is the output to source ratio the VP's pitch encodes
+     * (libsamplerate's src_ratio): 1.088 for 44.1 kHz material at the 48 kHz
+     * frame rate, so each output consumes 1/rate source samples. Fetching one
+     * source sample per output, as an early stub did, played everything a
+     * semitone and a half high, 8.8 % too fast -- and drained each stream
+     * buffer faster than the title filled it (periodic dropouts).
      *
-     * State per voice: the two source samples the output sits between
-     * (rs_last at 0, rs_next at 1) and the output's position rs_pos in
-     * [0,1). Source samples arrive from voice_get_samples in the voice's own
-     * units; a shortfall (the voice ended or its stream ran dry) returns the
-     * outputs that could be made, and a fetch failure with nothing made is
-     * passed through as it was. */
+     * State per voice: the last eight source samples (rs_hist) and the
+     * output's position rs_pos in [0,1) past rs_hist[3]. A voice starts with
+     * three samples of silence in front of its first (the kernel's left
+     * half) and its next four already read (the right half): no delay, but
+     * the last four samples of a voice that ends are not played (0.09 ms at
+     * 44.1 kHz). Source samples arrive from voice_get_samples in the voice's
+     * own units; a shortfall (the voice ended or its stream ran dry) returns
+     * the outputs that could be made, and a fetch failure with nothing made
+     * is passed through as it was. */
     MCPXAPUVoiceFilter *f = &d->vp.filters[v];
-    float src[NUM_SAMPLES_PER_FRAME * 4 + 2][2];
+    float src[NUM_SAMPLES_PER_FRAME * 4 + 4][2];
     const int max_src = (int)(sizeof(src) / sizeof(src[0]));
     float step;
     int need, got, in, out;
 
+    if (!s_rs_kernel_ready) rs_kernel_init();
     if (!(rate > 0.0f)) rate = 1.0f;
     step = 1.0f / rate;
 
     if (!f->rs_have) {
-        got = voice_get_samples(d, v, src, 2);
-        /* A first fetch that gets one sample returns no output and drops
-         * that sample: the next call fetches two afresh. A voice whose
-         * stream starts one sample at a time loses its first sample. */
-        if (got < 2) return got < 0 ? got : 0;
-        f->rs_last[0] = src[0][0]; f->rs_last[1] = src[0][1];
-        f->rs_next[0] = src[1][0]; f->rs_next[1] = src[1][1];
+        int i;
+        got = voice_get_samples(d, v, src, 5);
+        /* A first fetch that gets fewer than five samples returns no output
+         * and drops them: the next call fetches afresh. */
+        if (got < 5) return got < 0 ? got : 0;
+        memset(f->rs_hist, 0, sizeof(f->rs_hist));
+        for (i = 0; i < 5; i++) {
+            f->rs_hist[3 + i][0] = src[i][0];
+            f->rs_hist[3 + i][1] = src[i][1];
+        }
         f->rs_pos = 0.0f;
         f->rs_have = 1;
     }
@@ -1557,10 +1609,9 @@ static int voice_resample(MCPXAPUState *d, uint16_t v, float samples[][2],
      * output's own step is left pending in rs_pos for the next call, so
      * nothing fetched here goes unused -- fetching floor(rs_pos + n * step)
      * instead over-read by up to one sample a frame, which was dropped: the
-     * music came out 3 % fast. A step above about 4.2 (rate below 0.24, a
-     * voice pitched more than two octaves up) wants more than the 130-frame
-     * buffer holds over 31 steps; make fewer outputs rather than lose
-     * source, so such a voice comes out short (and late) each frame. */
+     * music came out 3 % fast. A voice pitched far up wants more than the
+     * buffer holds; make fewer outputs rather than lose source, so such a
+     * voice comes out short (and late) each frame. */
     for (;;) {
         need = (int)floorf(f->rs_pos + (float)(requested_num - 1) * step);
         if (need <= max_src || requested_num <= 1) break;
@@ -1573,15 +1624,30 @@ static int voice_resample(MCPXAPUState *d, uint16_t v, float samples[][2],
     if (got < 0) got = 0;
 
     for (in = 0, out = 0; out < requested_num; out++) {
+        const float *w;
+        float l = 0.0f, r = 0.0f;
+        int k;
         while (f->rs_pos >= 1.0f) {
             if (in >= got) goto done;
-            f->rs_last[0] = f->rs_next[0]; f->rs_last[1] = f->rs_next[1];
-            f->rs_next[0] = src[in][0];    f->rs_next[1] = src[in][1];
+            rs_push(f, src[in]);
             in++;
             f->rs_pos -= 1.0f;
         }
-        samples[out][0] = f->rs_last[0] + f->rs_pos * (f->rs_next[0] - f->rs_last[0]);
-        samples[out][1] = f->rs_last[1] + f->rs_pos * (f->rs_next[1] - f->rs_last[1]);
+        if (f->rs_pos == 0.0f) {
+            /* on a source sample (every output of a 48 kHz voice, whose
+             * step is 1): the kernel is 1 there and 0 on the others */
+            samples[out][0] = f->rs_hist[3][0];
+            samples[out][1] = f->rs_hist[3][1];
+            f->rs_pos += step;
+            continue;
+        }
+        w = s_rs_kernel[(int)(f->rs_pos * RS_PHASES + 0.5f)];
+        for (k = 0; k < RS_TAPS; k++) {
+            l += w[k] * f->rs_hist[k][0];
+            r += w[k] * f->rs_hist[k][1];
+        }
+        samples[out][0] = l;
+        samples[out][1] = r;
         f->rs_pos += step;
     }
 done:

@@ -23,8 +23,16 @@ void xa2_shutdown(void);
 /* Returns 1 if XAudio2 is active. */
 int xa2_is_active(void);
 
-/* Submit interleaved stereo 16-bit samples. Returns 1 if accepted. */
+/* Submit interleaved 16-bit samples, xa2_channels() of them a frame
+ * (stereo, or FL FR C LFE BL BR). Returns 1 if accepted. */
 int xa2_submit_samples(const int16_t *samples, int num_samples);
+
+/* Channels the device voice takes now: 2, or 6 for 5.1. */
+int xa2_channels(void);
+
+/* Ask for 2 or 6 channels; the voice is made again at the next submit.
+ * Backends without 5.1 (SDL) stay at 2. */
+void xa2_set_channels(int channels);
 
 /* Get the preferred buffer size in samples. */
 int xa2_get_buffer_size(void);

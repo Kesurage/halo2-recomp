@@ -33,6 +33,13 @@ typedef struct Halo2Settings {
                            * nvnet_link.c); default on; live; settings.ini [network] xlinkkai */
     int public_server;    /* 0/1: list the public online servers (h2_public_servers.h) in System Link's Available
                            * Games; default on; live; never on a dedicated server; [network] public_server */
+    int vol_master, vol_music, vol_dialogue, vol_effects, vol_ambient;
+                          /* volume percent 0-100 (h2_audio.c): master (all sound), and by the game's sound classes;
+                           * default 100; live; [audio] master, music, dialogue, effects, ambient */
+    int speakers;         /* 0 stereo, 1 headphones (3D), 2 5.1 speakers (h2_audio.c); the output at once, the game's
+                           * own front/back panning at its next start; [audio] speakers */
+    int reverb;           /* 0/1: the game's room reverb send played through a reverb (apu_out.c); default on; live;
+                           * [audio] reverb */
     int motion_blur;      /* 0/1: camera motion blur on the 3D view (d3d11_backend.c motion_blur); default off; live;
                            * [display] motion_blur */
 } Halo2Settings;

@@ -17,6 +17,9 @@
 #include <string.h>
 #include <time.h>
 
+/* XC_AUDIO, the console's audio setting the title reads (see the XC_AUDIO case) */
+volatile unsigned long g_xbox_audio_flags = 0;
+
 /* ============================================================================
  * Exported Data Objects
  *
@@ -257,10 +260,13 @@ NTSTATUS __stdcall xbox_ExQueryNonVolatileSetting(
         break;
 
     case XC_AUDIO:
-        /* Stereo PCM matches the two-channel host output. 1 means mono;
-         * advertising AC3 requires an encoded-output path. */
+        /* The console's audio setting: 0 stereo, 1 mono, 2 surround (Dolby
+         * Pro Logic); 0x10000 Dolby Digital, 0x20000 DTS. g_xbox_audio_flags
+         * is set by the host (a title's speaker setting); RECOMP_XC_AUDIO
+         * overrides it for tests. */
         if (ValueLength >= sizeof(ULONG)) {
-            *(PULONG)Value = 0x00000000;
+            const char *ov = getenv("RECOMP_XC_AUDIO");
+            *(PULONG)Value = ov && *ov ? (ULONG)strtoul(ov, NULL, 0) : (ULONG)g_xbox_audio_flags;
             if (Type) *Type = 4; /* REG_DWORD */
             if (ResultLength) *ResultLength = sizeof(ULONG);
         }

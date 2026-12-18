@@ -941,19 +941,24 @@ static void waveout_submit(MCPXAPUState *d, const int16_t period[][2])
 void mcpx_apu_monitor_frame(MCPXAPUState *d)
 {
     int16_t period[MIXER_FRAME_SAMPLES][2];
+    int16_t period6[MIXER_FRAME_SAMPLES][6];
     int16_t extra[MIXER_FRAME_SAMPLES][2];
+    const int six = xa2_is_active() && xa2_channels() == 6;
 
     if ((d->ep_frame_div + 1) % 8) {
         return;
     }
 
     memcpy(period, d->monitor.frame_buf, sizeof(period));
+    memcpy(period6, d->monitor.frame6_buf, sizeof(period6));
+    memset(d->monitor.frame6_buf, 0, sizeof(d->monitor.frame6_buf));
     /* The VP monitor point accumulates into frame_buf, so the next period
      * has to start from silence. */
     memset(d->monitor.frame_buf, 0, sizeof(d->monitor.frame_buf));
 
     if (g_audio_muted) {
         memset(period, 0, sizeof(period));
+        memset(period6, 0, sizeof(period6));
     } else {
         memset(extra, 0, sizeof(extra));
         if (g_test_tone.active) {
@@ -968,6 +973,12 @@ void mcpx_apu_monitor_frame(MCPXAPUState *d)
         }
         mixer_render(extra, MIXER_FRAME_SAMPLES);
         mix_into(period, (const int16_t (*)[2])extra, MIXER_FRAME_SAMPLES);
+        if (six)
+            for (int i = 0; i < MIXER_FRAME_SAMPLES; i++)
+                for (int c = 0; c < 2; c++) {
+                    int32_t v = period6[i][c] + extra[i][c];
+                    period6[i][c] = (int16_t)(v > 32767 ? 32767 : (v < -32768 ? -32768 : v));
+                }
     }
 
     /* A period dropped while pacing is stalled never reaches the device,
@@ -978,8 +989,9 @@ void mcpx_apu_monitor_frame(MCPXAPUState *d)
     if (xa2_is_active()) {
         if (!d->pace_stalled) {
             int q = hs_poll();
+            /* a six-channel device (the 5.1 speaker setting) takes the 5.1 period */
             hs_submit(MIXER_FRAME_SAMPLES,
-                      xa2_submit_samples((const int16_t *)period,
+                      xa2_submit_samples(six ? (const int16_t *)period6 : (const int16_t *)period,
                                          MIXER_FRAME_SAMPLES), q);
         }
         return;

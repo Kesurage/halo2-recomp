@@ -24,7 +24,9 @@
 
 #include "apu_state.h"
 #include "fpconv.h"
+#include "apu_out.h"
 
+#include <math.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -276,9 +278,35 @@ void mcpx_apu_update_dsp_preference(MCPXAPUState *d)
     (void)d;
 }
 
+/* RECOMP_APU_BINSTATS=1: every 10 s, the level of each mixbin the title fed
+ * (dB of its RMS over the period), to see how a title routes its voices. */
+static void bin_stats(float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME])
+{
+    static int on = -1;
+    static double acc[NUM_MIXBINS];
+    static unsigned frames;
+    int b, i;
+    if (on < 0) { const char *e = getenv("RECOMP_APU_BINSTATS"); on = e && e[0] == '1'; }
+    if (!on) return;
+    for (b = 0; b < NUM_MIXBINS; b++)
+        for (i = 0; i < NUM_SAMPLES_PER_FRAME; i++)
+            acc[b] += (double)mixbins[b][i] * mixbins[b][i];
+    if (++frames < 15000) return;           /* 1,500 frames a second */
+    {
+        char line[600]; int n = 0;
+        for (b = 0; b < NUM_MIXBINS; b++)
+            if (acc[b] > 0.0)
+                n += snprintf(line + n, sizeof line - n, " %d:%.0f", b,
+                              10.0 * log10(acc[b] / (frames * (double)NUM_SAMPLES_PER_FRAME) + 1e-20));
+        fprintf(stderr, "[APU-BIN] dB by bin:%s\n", n ? line : " none");
+    }
+    memset(acc, 0, sizeof acc); frames = 0;
+}
+
 void mcpx_apu_dsp_frame(MCPXAPUState *d,
                          float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME])
 {
+    bin_stats(mixbins);
     /* Bypass DSP: take mixbin 0 (front-left) and mixbin 1 (front-right)
      * and write them directly to the monitor frame buffer as the final
      * EP output.
@@ -296,6 +324,15 @@ void mcpx_apu_dsp_frame(MCPXAPUState *d,
     int off = (d->ep_frame_div % 8) * NUM_SAMPLES_PER_FRAME;
 
     if (d->monitor.point != MCPX_APU_DEBUG_MON_VP) {
+        if (mcpx_apu_mixdown_all()) {
+            /* apu_out.c: the bins as a 5.1 bed (the XDK layout: front, center,
+             * LFE, back, the 3D crosstalk pairs 6-9, the I3DL2 send 10) with a
+             * room reverb, played as stereo, headphones or 5.1. This replaced
+             * the even-left / odd-right sum below, which put the center
+             * (dialogue) and the reverb send in the left ear only. */
+            apu_out_frame((const float (*)[32])mixbins, NUM_MIXBINS,
+                          &d->monitor.frame_buf[off], &d->monitor.frame6_buf[off]);
+        } else
         for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
             /* Bins 2..31 used to be computed and then dropped on the floor.
              * On hardware the GP and EP mix the submixes down; here they are

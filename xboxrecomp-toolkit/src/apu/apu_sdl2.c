@@ -156,6 +156,9 @@ void xa2_shutdown(void)
     g_initialized = 0;
 }
 
+int xa2_channels(void) { return 2; }
+void xa2_set_channels(int channels) { (void)channels; }   /* stereo only here */
+
 int xa2_is_active(void)
 {
     return g_initialized;

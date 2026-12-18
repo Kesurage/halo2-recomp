@@ -593,6 +593,16 @@ static void icon_shape(HDC dc, int icon, int cx, int cy, int size)
         Arc(dc, IX(2), IY(-2), IX(14), IY(6.5f), IX(1), IY(4.5f), IX(15), IY(4.5f));
         Arc(dc, IX(2), IY(9.5f), IX(14), IY(18), IX(15), IY(11.5f), IX(1), IY(11.5f));
         break;
+    case UI_ICON_AUDIO: {           /* a speaker and two sound waves */
+        POINT p[7];
+        static const float g[7][2] = { {1, 6}, {4, 6}, {8, 2.5f}, {8, 13.5f}, {4, 10}, {1, 10}, {1, 6} };
+        int i;
+        for (i = 0; i < 7; i++) { p[i].x = IX(g[i][0]); p[i].y = IY(g[i][1]); }
+        Polyline(dc, p, 7);
+        Arc(dc, IX(6.5f), IY(5), IX(12), IY(11), IX(10), IY(12), IX(10), IY(4));
+        Arc(dc, IX(6), IY(2), IX(15), IY(14), IX(11.5f), IY(15), IX(11.5f), IY(1));
+        break;
+    }
     case UI_ICON_EXTRAS:
         Ellipse(dc, IX(1), IY(1), IX(15), IY(15));
         Ellipse(dc, IX(6.5f), IY(6.5f), IX(9.5f), IY(9.5f));

@@ -2,8 +2,8 @@
 #ifndef H2_SETTINGS_TABLE_H
 #define H2_SETTINGS_TABLE_H
 
-enum { SU_TAB_DISPLAY, SU_TAB_GRAPHICS, SU_TAB_GAMEPLAY, SU_TAB_NETWORK, SU_TAB_CONTROLS, SU_TAB_COUNT };
-enum { SU_SCALE, SU_FULLSCREEN, SU_VSYNC, SU_FRAME_RATE, SU_WIDESCREEN, SU_AA, SU_ANISOTROPY, SU_HIRES, SU_SMOOTH, SU_MOTION_BLUR, SU_DRAW_DISTANCE, SU_FOV, SU_CROSSHAIR, SU_BUTTON_PROMPTS, SU_LANGUAGE, SU_XLINKKAI, SU_PUBLIC_SERVER, SU_SYSLINK, SU_MOUSE_AIM, SU_MOUSE_SENS, SU_MOUSE_INVERT, SU_VIBRATION, SU_COUNT };
+enum { SU_TAB_DISPLAY, SU_TAB_GRAPHICS, SU_TAB_GAMEPLAY, SU_TAB_NETWORK, SU_TAB_AUDIO, SU_TAB_CONTROLS, SU_TAB_COUNT };
+enum { SU_SCALE, SU_FULLSCREEN, SU_VSYNC, SU_FRAME_RATE, SU_WIDESCREEN, SU_AA, SU_ANISOTROPY, SU_HIRES, SU_SMOOTH, SU_MOTION_BLUR, SU_DRAW_DISTANCE, SU_FOV, SU_CROSSHAIR, SU_BUTTON_PROMPTS, SU_LANGUAGE, SU_XLINKKAI, SU_PUBLIC_SERVER, SU_SYSLINK, SU_SPEAKERS, SU_REVERB, SU_VOL_MASTER, SU_VOL_MUSIC, SU_VOL_DIALOGUE, SU_VOL_EFFECTS, SU_VOL_AMBIENT, SU_MOUSE_AIM, SU_MOUSE_SENS, SU_MOUSE_INVERT, SU_VIBRATION, SU_COUNT };
 
 #endif
 
@@ -44,6 +44,20 @@ static const char *const su_txt_public_server[] = { "Off", "On" };
 static const int su_val_public_server[] = { 0, 1 };
 static const char *const su_txt_syslink[] = { "Recomp players", "Xbox and xemu" };
 static const int su_val_syslink[] = { 0, 1 };
+static const char *const su_txt_speakers[] = { "Stereo", "Headphones (3D)", "5.1 surround" };
+static const int su_val_speakers[] = { 0, 1, 2 };
+static const char *const su_txt_reverb[] = { "Off", "On" };
+static const int su_val_reverb[] = { 0, 1 };
+static const char *const su_txt_vol_master[] = { "0%", "10%", "20%", "30%", "40%", "50%", "60%", "70%", "80%", "90%", "100%" };
+static const int su_val_vol_master[] = { 0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100 };
+static const char *const su_txt_vol_music[] = { "0%", "10%", "20%", "30%", "40%", "50%", "60%", "70%", "80%", "90%", "100%" };
+static const int su_val_vol_music[] = { 0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100 };
+static const char *const su_txt_vol_dialogue[] = { "0%", "10%", "20%", "30%", "40%", "50%", "60%", "70%", "80%", "90%", "100%" };
+static const int su_val_vol_dialogue[] = { 0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100 };
+static const char *const su_txt_vol_effects[] = { "0%", "10%", "20%", "30%", "40%", "50%", "60%", "70%", "80%", "90%", "100%" };
+static const int su_val_vol_effects[] = { 0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100 };
+static const char *const su_txt_vol_ambient[] = { "0%", "10%", "20%", "30%", "40%", "50%", "60%", "70%", "80%", "90%", "100%" };
+static const int su_val_vol_ambient[] = { 0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100 };
 static const char *const su_txt_mouse_aim[] = { "Off", "On" };
 static const int su_val_mouse_aim[] = { 0, 1 };
 static const char *const su_txt_mouse_sens[] = { "25%", "50%", "75%", "100%", "125%", "150%", "200%", "250%", "300%", "400%", "500%" };
@@ -52,7 +66,7 @@ static const char *const su_txt_mouse_invert[] = { "Off", "On" };
 static const int su_val_mouse_invert[] = { 0, 1 };
 static const char *const su_txt_vibration[] = { "Off", "On" };
 static const int su_val_vibration[] = { 0, 1 };
-const char *const su_tab_name[SU_TAB_COUNT] = { "DISPLAY", "GRAPHICS", "GAMEPLAY", "NETWORK", "CONTROLS" };
+const char *const su_tab_name[SU_TAB_COUNT] = { "DISPLAY", "GRAPHICS", "GAMEPLAY", "NETWORK", "AUDIO", "CONTROLS" };
 const SuRow su_rows[SU_COUNT] = {
     { SU_TAB_DISPLAY, "Render scale", "display", "resolution_scale", 6, su_txt_scale, su_val_scale, 0, 0, 0,
       "Draws the game sharper. Native matches the window's size; higher needs a faster graphics card." },
@@ -90,6 +104,20 @@ const SuRow su_rows[SU_COUNT] = {
       "Lists USA West Slayer, the public online server, in System Link's Available Games." },
     { SU_TAB_NETWORK, "System Link", "network", "syslink_consoles", 2, su_txt_syslink, su_val_syslink, 0, 1, 1,
       "Who System Link plays with: other Halo 2 Recomp players, or Xbox consoles and xemu." },
+    { SU_TAB_AUDIO, "Speakers", "audio", "speakers", 3, su_txt_speakers, su_val_speakers, 0, 1, 1,
+      "Headphones places the sound all around you; 5.1 sends six channels to a surround system. The game pans sounds front and back from its next start." },
+    { SU_TAB_AUDIO, "Room reverb", "audio", "reverb", 2, su_txt_reverb, su_val_reverb, 1, 0, 1,
+      "The echo of the room you are in, which the game asks for and the Xbox made in its sound chip." },
+    { SU_TAB_AUDIO, "Master volume", "audio", "master", 11, su_txt_vol_master, su_val_vol_master, 10, 0, 0,
+      "All of the game's sound." },
+    { SU_TAB_AUDIO, "Music", "audio", "music", 11, su_txt_vol_music, su_val_vol_music, 10, 0, 0,
+      "The soundtrack, in missions and cutscenes." },
+    { SU_TAB_AUDIO, "Dialogue", "audio", "dialogue", 11, su_txt_vol_dialogue, su_val_vol_dialogue, 10, 0, 0,
+      "Cortana, the Marines, the Covenant and the cutscenes' voices." },
+    { SU_TAB_AUDIO, "Effects", "audio", "effects", 11, su_txt_vol_effects, su_val_vol_effects, 10, 0, 0,
+      "Weapons, explosions, vehicles, footsteps and the menus." },
+    { SU_TAB_AUDIO, "Ambient", "audio", "ambient", 11, su_txt_vol_ambient, su_val_vol_ambient, 10, 0, 0,
+      "Wind, water, machinery and other background sound." },
     { SU_TAB_CONTROLS, "Mouse aim (off in Xbox Live)", "input", "mouse_aim", 2, su_txt_mouse_aim, su_val_mouse_aim, 0, 0, 1,
       "The mouse turns the player. Off in Xbox Live and XLink Kai games (controller only there)." },
     { SU_TAB_CONTROLS, "Sensitivity", "input", "mouse_sens", 11, su_txt_mouse_sens, su_val_mouse_sens, 3, 0, 0,
