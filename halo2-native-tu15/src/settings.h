@@ -15,6 +15,7 @@ typedef struct Halo2Settings {
     int mouse_aim;        /* 0/1: mouse turns the view (h2_mouse.c); off in Xbox Live */
     int mouse_sens;       /* percent, 10..500 */
     int mouse_invert;     /* 0/1: mouse up looks down */
+    int vibration;        /* 0/1: controller rumble (input/vibration; xinput_device.c xbox_input_rumble_off) */
     int frame_rate;       /* 0 Auto (60, or 30 when the PC can't hold 60), 1 60 fps, 2 30 fps; live */
     int smooth_motion;    /* 0/1: smooth motion, the in-between frames for the game's 30 Hz updates (h2_interp.c); default on; live */
     int syslink_consoles; /* System Link with 0: recomp players (the shared key, default), 1: Xbox consoles and xemu

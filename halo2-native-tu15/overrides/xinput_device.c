@@ -439,6 +439,41 @@ static void back_chord(DWORD port, XBOX_INPUT_STATE *s)
     }
 }
 
+/* A menu of ours (F1 settings, Esc quit prompt) owns every input while it is open: the game sees an idle pad on every
+ * port, so in a game that does not pause (multiplayer) nobody moves behind it. When it closes, the buttons, keys and
+ * clicks that closed it (B, A, Enter, a mouse click) are still down: they stay hidden from the game until let go, so
+ * closing the menu with B does not also melee. Sticks come back at once. */
+static int s_menu_seen[XBOX_MAX_CONTROLLERS];
+static WORD s_menu_held[XBOX_MAX_CONTROLLERS];
+static BYTE s_menu_held_an[XBOX_MAX_CONTROLLERS];
+static void menu_owns_input(DWORD port, XBOX_INPUT_STATE *st)
+{
+    int i;
+    if (halo2_overlay_active()) {
+        s_menu_seen[port] = 1;
+        memset(st, 0, sizeof *st);
+        return;
+    }
+    if (s_menu_seen[port]) {
+        s_menu_seen[port] = 0;
+        s_menu_held[port] = st->Gamepad.wButtons;
+        s_menu_held_an[port] = 0;
+        for (i = 0; i < 8; i++)
+            if (st->Gamepad.bAnalogButtons[i] > 30)
+                s_menu_held_an[port] |= (BYTE)(1u << i);
+    }
+    s_menu_held[port] &= st->Gamepad.wButtons;               /* let go: it counts again */
+    st->Gamepad.wButtons &= (WORD)~s_menu_held[port];
+    for (i = 0; i < 8; i++) {
+        if (!(s_menu_held_an[port] & (1u << i)))
+            continue;
+        if (st->Gamepad.bAnalogButtons[i] <= 30)
+            s_menu_held_an[port] &= (BYTE)~(1u << i);
+        else
+            st->Gamepad.bAnalogButtons[i] = 0;
+    }
+}
+
 DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
 {
     DWORD result = ERROR_DEVICE_NOT_CONNECTED;
@@ -468,8 +503,7 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
                 g_controller_connected[dwPort] = TRUE;
             h2_mouse_pad_end(&pState->Gamepad.wButtons, pState->Gamepad.bAnalogButtons);
             if (kb || mkb_enabled()) {
-                if (halo2_overlay_active())
-                    memset(pState, 0, sizeof *pState);
+                menu_owns_input(dwPort, pState);
                 return ERROR_SUCCESS;
             }
         }
@@ -501,8 +535,7 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
      * plugged in first holds port 1). */
     if (pState->Gamepad.wButtons & XBOX_GAMEPAD_BACK)
         pState->Gamepad.wButtons &= (WORD)~XBOX_GAMEPAD_START;
-    if (halo2_overlay_active())
-        memset(pState, 0, sizeof *pState);
+    menu_owns_input(dwPort, pState);
     return ERROR_SUCCESS;
 }
 
@@ -585,13 +618,23 @@ static DWORD xi_rumble(DWORD dwPort, const XBOX_VIBRATION *pVibration)
     return xi_set(dwPort, &xi_vib);
 }
 
+/* Settings > Controls > Controller vibration off (settings.c): every rumble the game asks for is sent as 0, so a
+ * motor that was running stops at the next call (the game sends its rumble state continuously). */
+volatile int g_h2_vibration_off;
+
 DWORD xbox_InputSetState(DWORD dwPort, const XBOX_VIBRATION *pVibration)
 {
+    XBOX_VIBRATION still;
 
     if (dwPort >= XBOX_MAX_CONTROLLERS || !pVibration)
         return ERROR_DEVICE_NOT_CONNECTED;
     if (server_no_pads())
         return ERROR_SUCCESS;                /* the game's rumble goes nowhere */
+    if (g_h2_vibration_off) {
+        still = *pVibration;
+        still.wLeftMotorSpeed = still.wRightMotorSpeed = 0;
+        pVibration = &still;
+    }
 
     ensure_init();
     if (!g_xi_ok[dwPort] && sdlpad_slot_used((int)dwPort)) {

@@ -145,6 +145,37 @@ void h2_mouse_pad_end(unsigned short *buttons, unsigned char *analog)
     if (xbox_FramebufferKeyDown(VK_RBUTTON)) analog[1] = 255;         /* XBOX_BUTTON_B */
 }
 
+/* The campaign pause menu (START) sets the game time's paused byte (game_time_globals at 0x51DF54, +1; see
+ * h2_coop.c patch 35). The control update still runs under it with the stick ignored, so the mouse turned the
+ * player behind the menu (issue #36): drop the mouse while it is set. */
+static int game_time_paused(void)
+{
+    uint32_t gt = MEM32(0x51DF54u);
+    return gt >= 0x10000u && gt < 0x84000000u && MEM8(gt + 1) != 0;
+}
+
+/* In multiplayer the START menu does not pause the clock, and the control update keeps running with the player's pad
+ * given to the menu, so the mouse still turned the player (user, 2026-12-17: menus take the controls until closed).
+ * The menu is screen 195, built by sub_0014A0D9 (TU 1.5): the screen constructor sub_00236071 (this in edi; its entry
+ * hook is h2_diag_screen) and then the menu's own vtable 0x45F568 written over the base one. Its destructor puts the
+ * base vtable back, so the object still carrying 0x45F568 means the menu is up (sub-screens opened from it, such as
+ * its settings, stay on top of it and count too). */
+#define PAUSE_MENU_SCREEN 195u
+#define PAUSE_MENU_VTABLE 0x0045F568u
+static volatile LONG s_pause_screen;   /* guest address of the last START menu built */
+void h2_mouse_screen_opened(uint32_t id)
+{
+    if (id == PAUSE_MENU_SCREEN)
+        InterlockedExchange(&s_pause_screen, (LONG)g_edi);
+}
+static int game_menu_open(void)
+{
+    uint32_t o = (uint32_t)s_pause_screen;
+    if (o < 0x10000u || o >= 0x84000000u)
+        return 0;
+    return MEM32(o) == PAUSE_MENU_VTABLE;
+}
+
 static float getf(uint32_t va) { uint32_t u = MEM32(va); float f; memcpy(&f, &u, 4); return f; }
 static void putf(uint32_t va, float f) { uint32_t u; memcpy(&u, &f, 4); MEM32(va) = u; }
 
@@ -202,10 +233,19 @@ void sub_0018A300_enter(void)
         return;
     InterlockedExchange(&s_play_tick, (LONG)GetTickCount());   /* a player is in control */
     InterlockedIncrement(&s_play_updates);
+    {   /* say when a menu starts or stops holding the mouse back (a test can read the log) */
+        static int said = -1;
+        int held = (game_menu_open() ? 1 : 0) | (game_time_paused() ? 2 : 0);
+        if (held != said) {
+            said = held;
+            fprintf(stderr, "[H2-MOUSE] START menu %s, game time %s\n", held & 1 ? "open" : "closed",
+                    held & 2 ? "paused" : "running");
+        }
+    }
     if (!s_active || g_eax != 0)
         return;
     now = GetTickCount();
-    if (!mkb_take_mouse(&dx, &dy) || halo2_overlay_active()) {
+    if (!mkb_take_mouse(&dx, &dy) || halo2_overlay_active() || game_time_paused() || game_menu_open()) {
         s_last_turn = now;
         return;
     }

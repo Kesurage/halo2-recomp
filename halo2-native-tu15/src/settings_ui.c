@@ -96,6 +96,7 @@ static int *field(struct Halo2Settings *s, int id)
     case SU_MOUSE_AIM: return &s->mouse_aim;
     case SU_MOUSE_SENS: return &s->mouse_sens;
     case SU_MOUSE_INVERT: return &s->mouse_invert;
+    case SU_VIBRATION: return &s->vibration;
     }
     return NULL;
 }

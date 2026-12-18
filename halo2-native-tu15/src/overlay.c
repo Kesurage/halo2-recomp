@@ -707,8 +707,8 @@ static void start_update(void)
 }
 
 #ifndef H2_DOWNLOADER
-/* Whether the game may be paused under a menu: only in single player. In a
- * split-screen, co-op, System Link or Xbox Live game the clock keeps running
+/* Whether the game may be paused under a menu: not in multiplayer. In a
+ * split-screen multiplayer, co-op, System Link or Xbox Live game the clock keeps running
  * while the menu is open (player 1 gets no input meanwhile), because a
  * paused console stops answering the others and drops out of the game.
  *
@@ -719,8 +719,9 @@ static void start_update(void)
  *   on the network's ticks (1.0 0x138840, 1.5 0x13B320);
  * - the controllers, 0x55D770 + 0xC74 * n (1.0 0x54E8E0 + 0xC70 * n), bit 4
  *   set when a profile is signed in there (1.0 0x190565, 1.5 0x19337D).
- * So only a campaign with one local player and no network pauses. Menus
- * (including a System Link or Xbox Live lobby) never do. */
+ * So a campaign that is not played over the network pauses, split screen included (one console: nobody to
+ * drop out). Multiplayer games, networked co-op and menus (including a System Link or Xbox Live lobby) never
+ * do. */
 extern ptrdiff_t g_xbox_mem_offset;
 
 static int game_may_pause(void)
@@ -734,7 +735,8 @@ static int game_may_pause(void)
         int i, local = 0;
         for (i = 0; i < 4; i++)
             local += (*(const volatile uint32_t *)(m + 0x55D770u + 0xC74u * i) >> 4) & 1;
-        if (opt && local <= 1) {
+        (void)local;   /* split-screen campaign pauses too since 2026-12-17 (user: Esc and F1 pause unless multiplayer) */
+        if (opt) {
             int32_t state = *(const volatile int32_t *)(m + opt + 0x08);
             int8_t mode = *(const volatile int8_t *)(m + opt + 0x0C);
             may = state == 1 && !(mode >= 2 && mode <= 5);

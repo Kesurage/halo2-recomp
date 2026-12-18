@@ -73,6 +73,9 @@
      "launcher_label": "Mouse sensitivity", "help": "How far the view turns for each movement of the mouse."},
     {"id": "mouse-invert", "c": "MOUSE_INVERT", "tab": "CONTROLS", "label": "Invert", "ini": "input/mouse_invert",
      "choices": "toggle", "default": 0, "launcher_label": "Invert mouse",
-     "help": "Moving the mouse up looks down."}
+     "help": "Moving the mouse up looks down."},
+    {"id": "vibration", "c": "VIBRATION", "tab": "CONTROLS", "label": "Controller vibration", "ini": "input/vibration",
+     "choices": "toggle", "default": 1,
+     "help": "Lets the controllers rumble. Off keeps every controller still, also one left plugged in while you play with the mouse."}
   ]
 }

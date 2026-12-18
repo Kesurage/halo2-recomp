@@ -3,7 +3,7 @@
 #define H2_SETTINGS_TABLE_H
 
 enum { SU_TAB_DISPLAY, SU_TAB_GRAPHICS, SU_TAB_GAMEPLAY, SU_TAB_NETWORK, SU_TAB_CONTROLS, SU_TAB_COUNT };
-enum { SU_SCALE, SU_FULLSCREEN, SU_VSYNC, SU_FRAME_RATE, SU_WIDESCREEN, SU_AA, SU_ANISOTROPY, SU_HIRES, SU_SMOOTH, SU_MOTION_BLUR, SU_DRAW_DISTANCE, SU_FOV, SU_CROSSHAIR, SU_BUTTON_PROMPTS, SU_LANGUAGE, SU_XLINKKAI, SU_PUBLIC_SERVER, SU_SYSLINK, SU_MOUSE_AIM, SU_MOUSE_SENS, SU_MOUSE_INVERT, SU_COUNT };
+enum { SU_SCALE, SU_FULLSCREEN, SU_VSYNC, SU_FRAME_RATE, SU_WIDESCREEN, SU_AA, SU_ANISOTROPY, SU_HIRES, SU_SMOOTH, SU_MOTION_BLUR, SU_DRAW_DISTANCE, SU_FOV, SU_CROSSHAIR, SU_BUTTON_PROMPTS, SU_LANGUAGE, SU_XLINKKAI, SU_PUBLIC_SERVER, SU_SYSLINK, SU_MOUSE_AIM, SU_MOUSE_SENS, SU_MOUSE_INVERT, SU_VIBRATION, SU_COUNT };
 
 #endif
 
@@ -50,6 +50,8 @@ static const char *const su_txt_mouse_sens[] = { "25%", "50%", "75%", "100%", "1
 static const int su_val_mouse_sens[] = { 25, 50, 75, 100, 125, 150, 200, 250, 300, 400, 500 };
 static const char *const su_txt_mouse_invert[] = { "Off", "On" };
 static const int su_val_mouse_invert[] = { 0, 1 };
+static const char *const su_txt_vibration[] = { "Off", "On" };
+static const int su_val_vibration[] = { 0, 1 };
 const char *const su_tab_name[SU_TAB_COUNT] = { "DISPLAY", "GRAPHICS", "GAMEPLAY", "NETWORK", "CONTROLS" };
 const SuRow su_rows[SU_COUNT] = {
     { SU_TAB_DISPLAY, "Render scale", "display", "resolution_scale", 6, su_txt_scale, su_val_scale, 0, 0, 0,
@@ -94,5 +96,7 @@ const SuRow su_rows[SU_COUNT] = {
       "How far the view turns for each movement of the mouse." },
     { SU_TAB_CONTROLS, "Invert", "input", "mouse_invert", 2, su_txt_mouse_invert, su_val_mouse_invert, 0, 0, 1,
       "Moving the mouse up looks down." },
+    { SU_TAB_CONTROLS, "Controller vibration", "input", "vibration", 2, su_txt_vibration, su_val_vibration, 1, 0, 1,
+      "Lets the controllers rumble. Off keeps every controller still, also one left plugged in while you play with the mouse." },
 };
 #endif

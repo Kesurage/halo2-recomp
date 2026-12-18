@@ -88,6 +88,7 @@ void halo2_settings_defaults(Halo2Settings *s)
     s->mouse_aim = 0;
     s->mouse_sens = 100;
     s->mouse_invert = 0;
+    s->vibration = 1;
     s->frame_rate = 0;     /* Auto */
     s->smooth_motion = 1;  /* on */
     s->syslink_consoles = 0;   /* recomp players */
@@ -111,8 +112,10 @@ extern int g_h2_draw_distance;    /* h2_draw_distance.c */
 static int clamp_draw(int v) { return v < 100 ? 100 : (v > 300 ? 300 : v); }
 /* gpu/d3d11_backend.c: motion blur (read every frame) */
 extern void halo2_gpu_set_motion_blur(int on);
+extern volatile int g_h2_vibration_off;   /* overrides/xinput_device.c */
 static void view_settings(const Halo2Settings *s)
 {
+    g_h2_vibration_off = !s->vibration;
     g_h2_fov = clamp_fov(s->fov);
     g_h2_center_crosshair = s->center_crosshair ? 1 : 0;
     g_h2_button_prompts = s->button_prompts >= 0 && s->button_prompts <= 6 ? s->button_prompts : 0;
@@ -188,6 +191,7 @@ int halo2_settings_load(Halo2Settings *s)
     s->mouse_aim = cfg_get_input("mouse_aim", 0, path) != 0;
     s->mouse_sens = clamp_sens(cfg_get_input("mouse_sens", 100, path));
     s->mouse_invert = cfg_get_input("mouse_invert", 0, path) != 0;
+    s->vibration = cfg_get_input("vibration", 1, path) != 0;
     s->frame_rate = cfg_get("frame_rate", 0, path);
     if (s->frame_rate < 0 || s->frame_rate > 2) s->frame_rate = 0;
     s->smooth_motion = cfg_get("smooth_motion", 1, path) != 0;
@@ -249,6 +253,7 @@ int halo2_settings_save(const Halo2Settings *s)
     cfg_put_in("input", "mouse_aim", s->mouse_aim ? 1 : 0, path);
     cfg_put_in("input", "mouse_sens", clamp_sens(s->mouse_sens), path);
     cfg_put_in("input", "mouse_invert", s->mouse_invert ? 1 : 0, path);
+    cfg_put_in("input", "vibration", s->vibration ? 1 : 0, path);
     return 1;
 }
 
@@ -552,6 +557,7 @@ int halo2_settings_apply(const Halo2Settings *s, int save)
     t.mouse_aim = t.mouse_aim ? 1 : 0;
     t.mouse_sens = clamp_sens(t.mouse_sens);
     t.mouse_invert = t.mouse_invert ? 1 : 0;
+    t.vibration = t.vibration ? 1 : 0;
     if (t.frame_rate < 0 || t.frame_rate > 2) t.frame_rate = 0;
     t.smooth_motion = t.smooth_motion ? 1 : 0;
     t.fov = clamp_fov(t.fov);
