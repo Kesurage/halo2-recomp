@@ -648,6 +648,12 @@ static int los_of(uint32_t unit, DWORD now)
     return r;
 }
 
+/* team games (see "team play"): the variant has teams; this bot's team (player record +0xC0) */
+static int s_team, s_tm_my = -1;
+static float s_tm_pk, s_tm_pd, s_tm_ak, s_tm_ad;   /* learned on this map: kills / deaths paired and alone */
+static void tm_match_end(void);
+static int tm_claimed(V3 p, float my_d, DWORD now);
+
 /* the enemies (through the actors) within `range`, nearest first */
 typedef struct { uint32_t unit, obj; V3 at; float d; int los, slot; } Enemy;   /* slot: player slot, -1 an AI */
 static int s_fire_chances, s_fire_ticks;
@@ -707,7 +713,7 @@ static int find_enemies(V3 me, int my_team, float range, Enemy *out, int max)
             uint32_t e = data + i * size, unit = MEM32(e + 0x2C), obj;
             Enemy en;
             if (!MEM16(e) || !(obj = object_ptr(unit)) || obj == s_mine_obj) continue;
-            if (SET(S_FFA) == 0 && (int16_t)MEM16(obj + 0x138) == my_team) continue;
+            if (s_team ? (int16_t)MEM16(e + 0xC0) == s_tm_my : SET(S_FFA) == 0 && (int16_t)MEM16(obj + 0x138) == my_team) continue;
             if (MEMF(obj + 0xEC) <= 0.0f && MEMF(obj + 0xF0) <= 0.0f) continue;
             en.unit = unit; en.obj = obj; en.at = v3_at(obj + 0x30); en.d = dist3d(en.at, me); en.los = -1; en.slot = (int)i;
             if (MEM32(obj + 0x14) != NONE_IDX) en.at.z += 0.3f;
@@ -749,6 +755,15 @@ static const char *grenade_unsafe(int my_team, uint32_t mine, V3 from, V3 at, fl
         p = v3_at(obj + 0x30);
         if (dist3d(p, at) < r || (seg_dist2d(p, from, at) < 2.5f && fabsf(p.z - at.z) < 4.0f)) return "a friendly is near";
     }
+    if (s_team && pool(0x4F54F4, &size, &hw, &data))   /* team game: teammates */
+        for (i = 0; i < hw; i++) {
+            uint32_t e = data + i * size, obj;
+            V3 p;
+            if (!MEM16(e) || (int16_t)MEM16(e + 0xC0) != s_tm_my || !(obj = object_ptr(MEM32(e + 0x2C))) || obj == mine) continue;
+            if (MEMF(obj + 0xEC) <= 0.0f && MEMF(obj + 0xF0) <= 0.0f) continue;
+            p = v3_at(obj + 0x30);
+            if (dist3d(p, at) < r || (seg_dist2d(p, from, at) < 2.5f && fabsf(p.z - at.z) < 4.0f)) return "a teammate is near";
+        }
     return NULL;
 }
 
@@ -1534,8 +1549,8 @@ static uint32_t find_overturned_vehicle(V3 me, float range, DWORD now, float *ou
  * near spots where it died twice. Each finished run (3+ minutes on the map) also tunes its caution for that map:
  * many deaths per minute -> pushes later and takes cover earlier; none -> a little bolder. A readable text file. */
 #define MEM_SPOTS 512
-enum { SPOT_STUCK, SPOT_FALL, SPOT_DEATH, SPOT_COVER, SPOT_ENEMY, SPOT_TURRET, SPOT_TGOOD, SPOT_TBAD, SPOT_VSTUCK, SPOT_AMMO, SPOT_HSEEN, SPOT_HKILL, SPOT_KINDS };
-static const char *s_spot_names[SPOT_KINDS] = { "stuck", "fall", "death", "cover", "enemy", "turret", "turret_good", "turret_bad", "vstuck", "ammo", "human", "human_kill" };
+enum { SPOT_STUCK, SPOT_FALL, SPOT_DEATH, SPOT_COVER, SPOT_ENEMY, SPOT_TURRET, SPOT_TGOOD, SPOT_TBAD, SPOT_VSTUCK, SPOT_AMMO, SPOT_HSEEN, SPOT_HKILL, SPOT_TSETUP, SPOT_TALONE, SPOT_KINDS };
+static const char *s_spot_names[SPOT_KINDS] = { "stuck", "fall", "death", "cover", "enemy", "turret", "turret_good", "turret_bad", "vstuck", "ammo", "human", "human_kill", "team_setup", "team_alone" };
 /* human / human_kill (deathmatch): where human players are seen, and where a human stood when it killed a bot */
 /* esc (stuck spots): the unstick move that got it out last time (0 jump forward, 1 right, 2 left, 3 back up), -1 none;
  * vstuck (a vehicle stuck on debris): the side it got round on (0 left, 1 right), -1 none */
@@ -2380,7 +2395,7 @@ static int spot_bogus(V3 at) { return fabsf(at.x) < 0.05f && fabsf(at.y) < 0.05f
 static void mem_spot(int kind, V3 at)
 {
     int i, low = 0;
-    float merge = kind == SPOT_ENEMY || kind == SPOT_HSEEN ? 4.0f : kind == SPOT_HKILL ? 3.0f : kind == SPOT_VSTUCK ? 3.0f : kind == SPOT_COVER || kind == SPOT_TGOOD || kind == SPOT_TBAD ? 2.0f : 1.5f;
+    float merge = kind == SPOT_ENEMY || kind == SPOT_HSEEN ? 4.0f : kind == SPOT_HKILL || kind == SPOT_TSETUP || kind == SPOT_TALONE ? 3.0f : kind == SPOT_VSTUCK ? 3.0f : kind == SPOT_COVER || kind == SPOT_TGOOD || kind == SPOT_TBAD ? 2.0f : 1.5f;
     if (!s_mem_map[0] || !LEARN_ON || spot_bogus(at)) return;
     for (i = 0; i < s_spot_n; i++)
         if (s_spots[i].kind == kind && dist3d(v3(s_spots[i].x, s_spots[i].y, s_spots[i].z), at) < merge) {
@@ -3086,6 +3101,7 @@ static void chal_map_reset(void)
 {
     memset(s_wrec_k, 0, sizeof s_wrec_k); memset(s_wrec_d, 0, sizeof s_wrec_d);
     s_wsp_n = 0;
+    s_tm_pk = s_tm_pd = s_tm_ak = s_tm_ad = 0;
 }
 static void chal_write(FILE *f)
 {
@@ -3094,6 +3110,7 @@ static void chal_write(FILE *f)
     for (i = 0; i < s_wsp_n; i++) fprintf(f, "wspot %s %.2f %.2f %.2f %d %.0f\n", s_wk[s_wsp[i].k].key, s_wsp[i].at.x, s_wsp[i].at.y,
                                           s_wsp[i].at.z, s_wsp[i].count, s_wsp[i].resp);
     for (i = 0; i < s_botset_n; i++) fprintf(f, "bot %s\n", s_botset[i]);
+    if (s_tm_pk + s_tm_pd + s_tm_ak + s_tm_ad > 0.05f) fprintf(f, "team %.2f %.2f %.2f %.2f\n", s_tm_pk, s_tm_pd, s_tm_ak, s_tm_ad);
 }
 static WSpot *wsp_find(int k, V3 at, int add)
 {
@@ -3120,6 +3137,10 @@ static int chal_line(const char *line, int merge)
             if (c > w->count) w->count = c;
             if (r > 0 && (w->resp <= 0 || !merge)) w->resp = r;
         }
+        return 1;
+    }
+    if (sscanf(line, "team %f %f %f %f", &a, &b, &x, &y) == 4) {   /* team play: kills/deaths paired, alone */
+        if (!merge || a + b + x + y > s_tm_pk + s_tm_pd + s_tm_ak + s_tm_ad) { s_tm_pk = a; s_tm_pd = b; s_tm_ak = x; s_tm_ad = y; }
         return 1;
     }
     if (!strncmp(line, "bot ", 4)) {
@@ -3182,10 +3203,12 @@ static int dm_power_goal(V3 me, DWORD now, V3 *g)
         WSpot *p = &s_wsp[i];
         float d = dist2d(p->at, me), due;
         if (s_wk[p->k].power < 0.45f || p->k == s_cur_wk || p->k == s_oth_wk || d > 60.0f) continue;
+        if (tm_claimed(p->at, d, now)) continue;   /* a nearer teammate is going for it: split the power weapons */
         if (now - s_match_t < 30000 && p->count >= 2 && !p->taken_t) { if (d < bd) { bd = d; pick = i; w = 1; } continue; }
         if (!p->taken_t || p->resp <= 0) continue;
         due = p->taken_t + p->resp * 1000.0f;
-        if ((float)now + 8000.0f + d * 150.0f >= due && (float)now < due + 15000.0f && d < bd) { bd = d; pick = i; w = 2; }
+        /* the guide: be there 10 s before it comes back */
+        if ((float)now + 10000.0f + d * 150.0f >= due && (float)now < due + 15000.0f && d < bd) { bd = d; pick = i; w = 2; }
     }
     if (pick < 0) return 0;
     going = pick; why = w;
@@ -3248,6 +3271,7 @@ static void chal_match_end(DWORD now, const char *why)
         s_wrec_k[i] = s_wrec_k[i] * 0.9f + s_wk_kills[i];
         s_wrec_d[i] = s_wrec_d[i] * 0.9f + s_wk_deaths[i];
     }
+    tm_match_end();
     s_mem_dirty = 1;
     if (!s_vh_named) {
         bot_log("[BOT] challenge: match over (%s, %.0f min): bots only (%d kills, %d deaths against bots); skill stays %.2f\n",
@@ -3361,6 +3385,320 @@ static void chal_died(DWORD when, DWORD now)
 }
 
 /* the scoreboard, once a second: who leads by how much, and so which plan */
+/* ---- team play (2026-12-19, the user: team bots that play as a team, built on the team strategy guide, that tell
+ * each other where they are and what they are doing). A team game: the variant's team flag (game options + 0x13F);
+ * each player's team: player record + 0xC0 (also while dead). Teammates are never targets, and grenades are not
+ * thrown at them.
+ * The team board (g_h2_tboard): one copy for all the bots in this game (pads 0-3). Each bot writes its own line every
+ * step: where it is, its role, what it is doing, whom it is shooting, where it is going. And its callouts: each enemy
+ * it sees, has on the tracker or hears, by team. A callout reaches the teammates 0.6 s later (a voice callout), and
+ * only what that bot itself knew. Teammates' places are known to everyone (the game shows teammates).
+ * From the guide (priors; its own record on each map overrides them):
+ * - roles: the first bot of a team plays the power weapons and map control, the second backs it up (support), the
+ *   third is a slayer, the fourth backs up the third. Partners: 1+2, 3+4; a bot with no bot partner pairs with the
+ *   nearest teammate. Never fight alone: off its partner by more than the tether, it regroups.
+ * - focus fire: an enemy a teammate is shooting counts nearer; trade kills: the enemy that just killed a teammate
+ *   (its score went up as the teammate died) is the first target for 8 s, and a bot near the death goes there.
+ * - power weapons: split, not two bots for one weapon (the nearer one takes it); be there 10 s before it comes back.
+ * - the score: ahead by 5, the team holds its learned setups (where its kills came with a teammate near) and does
+ *   not chase across the map; behind by 5, it hunts the enemy team's best player; last one alive: it hides and
+ *   fights only with the advantage until a teammate is back.
+ * Learned (map file "team" line, x0.9 a match, like wrec): kills and deaths with a teammate within 15 and alone. When
+ * it does better alone on a map, the tether grows; spots "team_setup" (kills with a teammate near) and "team_alone"
+ * (deaths with no teammate within 20). ---- */
+#define TB_N 4
+#define TB_TEAMS 8
+enum { TA_NONE, TA_ROAM, TA_FIGHT, TA_POWER, TA_WEAPON, TA_REGROUP, TA_HOLD, TA_HIDE, TA_HUNT, TA_TRADE, TA_N };
+static const char *s_ta_names[TA_N] = { "-", "roaming", "fighting", "going for a power weapon", "getting a weapon", "regrouping",
+                                        "holding a setup", "hiding (last one alive)", "hunting", "trading a teammate's death" };
+enum { TR_POWER, TR_SUPPORT, TR_SLAYER, TR_N };
+static const char *s_tr_names[TR_N] = { "power weapons and map control", "support", "slayer" };
+typedef struct { int on, slot, team, role, act, tgt; V3 at, goal; float shield; DWORD t; uint32_t unit; } TBot;
+typedef struct { V3 at; DWORD t; uint32_t unit; int src, by; } TCall;
+typedef struct { TBot bot[TB_N]; TCall call[TB_TEAMS][DM_P]; } TBoard;
+#if BOT_PAD == 0
+TBoard g_h2_tboard;
+#else
+extern TBoard g_h2_tboard;
+#endif
+enum { TS_EVEN, TS_AHEAD, TS_BEHIND };
+static int s_tm_last, s_tm_state = TS_EVEN, s_tm_role = -1, s_tm_act = TA_NONE, s_tm_partner = -1, s_trade_slot = -1;
+static int s_tm_mates, s_tm_alive, s_tm_hold = -1;
+static DWORD s_trade_t, s_tm_goal_t;
+static V3 s_tm_me, s_tm_goal, s_tm_died_at;
+static float s_tm_near = 1e9f;                 /* the nearest live teammate */
+static int s_tm_kp, s_tm_dp, s_tm_ka, s_tm_da;     /* this match */
+
+static const char *dm_src(int src) { return src == 1 ? "seen" : src == 2 ? "on the tracker" : src == 4 ? "called out by a teammate" : "heard"; }
+static int tm_slot_team(int slot)
+{
+    uint32_t e = dm_datum(slot);
+    return e && MEM16(e) ? (int16_t)MEM16(e + 0xC0) : -1;
+}
+static uint32_t tm_slot_obj(int slot)   /* its live body, 0 if dead */
+{
+    uint32_t e = dm_datum(slot), o;
+    if (!e || !MEM16(e) || !(o = object_ptr(MEM32(e + 0x2C)))) return 0;
+    return MEMF(o + 0xEC) > 0.0f || MEMF(o + 0xF0) > 0.0f ? o : 0;
+}
+static V3 tm_obj_at(uint32_t o) { return v3_at(o + (MEM32(o + 0x14) != NONE_IDX ? 0x30 : 0x64)); }
+/* the tether: off its partner by more than this, it regroups. The guide says pairs; its own record decides how tight */
+static float tm_tether(void)
+{
+    float n = s_tm_pk + s_tm_pd + s_tm_ak + s_tm_ad, pr, ar;
+    if (n < 6.0f) return 15.0f;
+    pr = (s_tm_pk + 1.0f) / (s_tm_pd + 1.0f); ar = (s_tm_ak + 1.0f) / (s_tm_ad + 1.0f);
+    return pr >= ar ? 15.0f : ar > pr * 1.5f ? 30.0f : 22.0f;
+}
+/* a sighting for the teammates (dm_aware): src 1 seen, 2 tracker, 3 heard */
+static void tm_spot(int slot, uint32_t unit, V3 at, int src, DWORD now)
+{
+    TCall *c;
+    if (!s_team || s_tm_my < 0 || s_tm_my >= TB_TEAMS || slot < 0 || slot >= DM_P) return;
+    c = &g_h2_tboard.call[s_tm_my][slot];
+    if (c->by == BOT_PAD || now - c->t > 300 || src <= c->src) { c->at = at; c->t = now; c->unit = unit; c->src = src; c->by = BOT_PAD; }
+}
+static void tm_match_end(void)
+{
+    s_tm_pk = s_tm_pk * 0.9f + s_tm_kp; s_tm_pd = s_tm_pd * 0.9f + s_tm_dp;
+    s_tm_ak = s_tm_ak * 0.9f + s_tm_ka; s_tm_ad = s_tm_ad * 0.9f + s_tm_da;
+    if (s_tm_kp + s_tm_dp + s_tm_ka + s_tm_da)
+        bot_log("[BOT] team: this match %d kills / %d deaths with a teammate near, %d / %d alone (learned on this map: %.1f/%.1f paired, %.1f/%.1f alone; tether %.0f)\n",
+                s_tm_kp, s_tm_dp, s_tm_ka, s_tm_da, s_tm_pk, s_tm_pd, s_tm_ak, s_tm_ad, tm_tether());
+    s_tm_kp = s_tm_dp = s_tm_ka = s_tm_da = 0;
+}
+/* its own kill (dm_scores) or death (bot_step): paired or alone, learned */
+static void tm_result(int kill, V3 at)
+{
+    if (!s_team) return;
+    if (kill) {
+        if (s_tm_near < 15.0f) { s_tm_kp++; mem_spot(SPOT_TSETUP, at); } else s_tm_ka++;
+    } else {
+        if (s_tm_near < 20.0f) s_tm_dp++; else { s_tm_da++; mem_spot(SPOT_TALONE, at); }
+    }
+}
+/* the score as a team (dm_scores): 1 if it set the plan */
+static int tm_strategy(int hw)
+{
+    int sum[TB_TEAMS] = { 0 }, i, mine, other = -1000, ot = -1, top = -1, topv = -1000, was = s_tm_state, d, strat;
+    if (!s_team || s_tm_my < 0 || s_tm_my >= TB_TEAMS) return 0;
+    for (i = 0; i < hw && i < DM_P; i++) {
+        int t = tm_slot_team(i);
+        if (s_score[i] < 0 || t < 0 || t >= TB_TEAMS) continue;
+        sum[t] += s_score[i];
+        if (t != s_tm_my && s_score[i] > topv) { topv = s_score[i]; top = i; }
+    }
+    mine = sum[s_tm_my];
+    for (i = 0; i < TB_TEAMS; i++) if (i != s_tm_my && sum[i] > other) { other = sum[i]; ot = i; }
+    d = mine - other;
+    s_tm_state = d >= (was == TS_AHEAD ? 3 : 5) ? TS_AHEAD : d <= (was == TS_BEHIND ? -3 : -5) ? TS_BEHIND : TS_EVEN;
+    s_lead_slot = s_tm_state == TS_BEHIND ? top : -1;
+    s_lead_by = d < 0 ? -d : d;
+    strat = s_tm_state == TS_BEHIND ? (s_tm_role == TR_SUPPORT ? DM_PICK : DM_HUNT) : DM_TIGHT;
+    {   /* the team score whenever it changes (20 s apart at most) */
+        static int sm = -1, so = -1;
+        static DWORD st;
+        if ((mine != sm || other != so) && GetTickCount() - st > 20000) {
+            sm = mine; so = other; st = GetTickCount();
+            bot_log("[BOT] team: score %d to %d (%s)\n", mine, other, s_tm_state == TS_AHEAD ? "ahead" : s_tm_state == TS_BEHIND ? "behind" : "close");
+        }
+    }
+    if (s_tm_state != was || strat != s_dm_strat) {
+        static const char *tn[] = { "red", "blue", "yellow", "green", "purple", "orange", "brown", "pink" };
+        bot_log("[BOT] team: score %s %d, %s %d (we are %s): %s\n", tn[s_tm_my], mine, ot >= 0 ? tn[ot] : "?", other, tn[s_tm_my],
+                s_tm_state == TS_AHEAD ? "ahead: holding our setups together, no chasing across the map" :
+                s_tm_state == TS_BEHIND ? (strat == DM_HUNT ? "behind: hunting their best player together" : "behind: picking off the others while my partner hunts") :
+                "close game: pairs, focus fire, trade kills");
+        s_hide = -1; s_hot = -1;
+    }
+    s_dm_strat = strat;
+    return 1;
+}
+/* each step in a team game: the board, the teammates, callouts, trades */
+static void tm_tick(V3 me, uint32_t mine_idx, int tgt_slot, float shield, DWORD now)
+{
+    static int was_alive[DM_P], was_last = -1, said_role = -1;
+    static DWORD died_t[DM_P], board_said;
+    TBot *b = &g_h2_tboard.bot[BOT_PAD];
+    int i, rank = 0, nbots = 0, mates = 0, alive = 0, pslot = -1;
+    float pd = 1e9f;
+    s_tm_me = me;
+    if (!s_team || s_my_slot < 0 || s_tm_my < 0 || s_tm_my >= TB_TEAMS) { b->on = 0; return; }
+    b->on = 1; b->slot = s_my_slot; b->team = s_tm_my; b->role = s_tm_role; b->act = tgt_slot >= 0 ? TA_FIGHT : s_tm_act;
+    b->tgt = tgt_slot; b->at = me; b->goal = s_tm_goal; b->shield = shield; b->t = now; b->unit = mine_idx;
+    /* role: its place among this team's bots on the board */
+    for (i = 0; i < TB_N; i++) {
+        TBot *o = &g_h2_tboard.bot[i];
+        if (!o->on || o->team != s_tm_my || now - o->t > 3000) continue;
+        if (i < BOT_PAD) rank++;
+        nbots++;
+    }
+    s_tm_role = rank == 0 ? TR_POWER : rank == 2 ? TR_SLAYER : TR_SUPPORT;
+    if (s_tm_role != said_role) {
+        said_role = s_tm_role;
+        bot_log("[BOT] team: %d bot(s) on my team here; my role: %s\n", nbots, s_tr_names[s_tm_role]);
+    }
+    /* partner: the bot next to it in the pairs (1+2, 3+4), else the nearest live teammate */
+    {
+        int want = rank ^ 1, r = 0;
+        for (i = 0; i < TB_N; i++) {
+            TBot *o = &g_h2_tboard.bot[i];
+            if (!o->on || o->team != s_tm_my || now - o->t > 3000) continue;
+            if (r++ == want && i != BOT_PAD && tm_slot_obj(o->slot)) pslot = o->slot;
+        }
+    }
+    s_tm_near = 1e9f;
+    for (i = 0; i < DM_P; i++) {
+        uint32_t o;
+        int al;
+        if (i == s_my_slot || tm_slot_team(i) != s_tm_my || s_score[i] < 0) { was_alive[i] = 0; continue; }
+        mates++;
+        o = tm_slot_obj(i); al = o != 0;
+        if (al) {
+            float d = dist3d(tm_obj_at(o), me);
+            alive++;
+            if (d < s_tm_near) s_tm_near = d;
+            if (pslot < 0 && d < pd) { pd = d; s_tm_partner = i; }
+        }
+        if (was_alive[i] && !al) {   /* a teammate just died */
+            int j;
+            died_t[i] = now;
+            s_tm_died_at = g_h2_tboard.bot[0].at;   /* replaced below with its last place, if known */
+            for (j = 0; j < TB_N; j++) if (g_h2_tboard.bot[j].on && g_h2_tboard.bot[j].slot == i) s_tm_died_at = g_h2_tboard.bot[j].at;
+        }
+        was_alive[i] = al;
+        /* who killed it: the enemy whose score went up within 2.5 s of the death */
+        if (died_t[i] && now - died_t[i] < 4000) {
+            int j, k = -1;
+            for (j = 0; j < DM_P; j++)
+                if (tm_slot_team(j) != s_tm_my && s_up_t[j][0] && (LONG)(s_up_t[j][0] - died_t[i]) > -2500 && (LONG)(s_up_t[j][0] - died_t[i]) < 2500) k = j;
+            if (k >= 0) {
+                s_trade_slot = k; s_trade_t = now; died_t[i] = 0;
+                bot_log("[BOT] team: %s was killed by %s: trading (%s is my first target for 8 s)\n", dm_name(i), dm_name(k), dm_name(k));
+            }
+        } else died_t[i] = 0;
+    }
+    if (pslot >= 0) s_tm_partner = pslot;
+    else if (!alive) s_tm_partner = -1;
+    s_tm_mates = mates; s_tm_alive = alive;
+    /* last one alive: only with two or more teammates down (2026-12-19 test: in a 2 v 2 it hid every time its partner
+     * died, half the match, 3 kills in 6 minutes; a respawn is a few seconds) */
+    s_tm_last = mates >= 2 && alive == 0;
+    if (s_tm_last != was_last) {
+        if (was_last >= 0) bot_log(s_tm_last ? "[BOT] team: I am the last one alive: hiding, fighting only with the advantage until a teammate is back\n"
+                                             : "[BOT] team: a teammate is back: playing together again\n");
+        was_last = s_tm_last; s_hide = -1;
+    }
+    /* callouts: what the teammates knew, 0.6 s on */
+    for (i = 0; i < DM_P; i++) {
+        TCall *c = &g_h2_tboard.call[s_tm_my][i];
+        DmKnow *k = &s_dk[i];
+        static DWORD said_t;
+        if (!c->t || c->by == BOT_PAD || now - c->t < 600 || now - c->t > 8000 || tm_slot_team(i) == s_tm_my) continue;
+        if (k->known_t && (LONG)(k->known_t - c->t) >= 0) continue;
+        if (k->unit && k->unit != c->unit) { k->seen_t = k->fired_t = k->went_t = 0; k->wpn = NONE_IDX; }
+        k->unit = c->unit; k->known = c->at; k->known_t = c->t; k->src = 4;
+        if (now - said_t > 6000) {
+            said_t = now;
+            bot_log("[BOT] team: %s calls out %s at %.1f %.1f %.1f (%s)\n", dm_name(g_h2_tboard.bot[c->by].slot), dm_name(i), c->at.x, c->at.y, c->at.z,
+                    c->src == 1 ? "seen" : c->src == 2 ? "on the tracker" : "heard");
+        }
+    }
+    if (now - board_said > 30000) {   /* what it knows of its teammates, now and then */
+        char line[300];
+        int o = 0;
+        board_said = now;
+        for (i = 0; i < TB_N && o < 260; i++) {
+            TBot *t = &g_h2_tboard.bot[i];
+            if (i == BOT_PAD || !t->on || t->team != s_tm_my || now - t->t > 3000) continue;
+            o += snprintf(line + o, sizeof line - o, "%s%s (%s) %s at %.0f %.0f", o ? "; " : "", dm_name(t->slot),
+                          t->role >= 0 && t->role < TR_N ? s_tr_names[t->role] : "?", t->act >= 0 && t->act < TA_N ? s_ta_names[t->act] : "?", t->at.x, t->at.y);
+        }
+        bot_log("[BOT] team: me %s, %s; %d teammate(s), %d alive%s%s; partner %s\n", s_tr_names[s_tm_role], s_ta_names[b->act], mates, alive,
+                o ? "; board: " : "", o ? line : "", s_tm_partner >= 0 ? dm_name(s_tm_partner) : "none");
+    }
+}
+/* how much nearer an enemy counts (dm_bonus): focus fire and trades */
+static float tm_bonus(int sl, DWORD now)
+{
+    float b = 0;
+    int i;
+    if (!s_team) return 0;
+    if (sl == s_trade_slot && now - s_trade_t < 8000) b += 8.0f;
+    for (i = 0; i < TB_N; i++) {
+        TBot *o = &g_h2_tboard.bot[i];
+        if (i != BOT_PAD && o->on && o->team == s_tm_my && o->tgt == sl && now - o->t < 1000) { b += 6.0f; break; }
+    }
+    return b;
+}
+/* another bot of its team is going for the power weapon at p and is nearer to it */
+static int tm_claimed(V3 p, float my_d, DWORD now)
+{
+    int i;
+    if (!s_team) return 0;
+    for (i = 0; i < TB_N; i++) {
+        TBot *o = &g_h2_tboard.bot[i];
+        if (i == BOT_PAD || !o->on || o->team != s_tm_my || now - o->t > 2000 || o->act != TA_POWER) continue;
+        if (dist3d(o->goal, p) < 3.0f && dist2d(o->at, p) <= my_d) return 1;
+    }
+    return 0;
+}
+/* where to go as a team (dm_goal, after the power weapons): 1 with *g set */
+static int tm_goal(V3 me, DWORD now, V3 *g)
+{
+    static DWORD said;
+    static int said_k;
+    int k = 0;
+    if (!s_team) return 0;
+    /* a trade: near where a teammate just died, go at its killer */
+    if (s_trade_slot >= 0 && now - s_trade_t < 6000 && dist2d(me, s_tm_died_at) < 20.0f) {
+        DmKnow *kk = &s_dk[s_trade_slot];
+        *g = kk->known_t && now - kk->known_t < 4000 ? kk->known : s_tm_died_at;
+        s_tm_act = TA_TRADE; k = 1;
+    }
+    /* regroup with its partner (the power player waits less: its partner follows it) */
+    if (!k && s_tm_partner >= 0) {
+        uint32_t po = tm_slot_obj(s_tm_partner);
+        float teth = tm_tether() * (s_tm_role == TR_POWER ? 2.5f : 1.0f);
+        if (po) {
+            V3 pa = tm_obj_at(po);
+            if (dist2d(pa, me) > teth) { *g = pa; s_tm_act = TA_REGROUP; k = 2; }
+        }
+    }
+    /* ahead: hold a learned setup (kills came there with a teammate near) */
+    if (!k && s_tm_state == TS_AHEAD) {
+        int i, best = -1;
+        float bs = 1e9f;
+        if (s_tm_hold >= 0 && (s_tm_hold >= s_spot_n || s_spots[s_tm_hold].kind != SPOT_TSETUP)) s_tm_hold = -1;
+        if (s_tm_hold < 0 || now - s_tm_goal_t > 45000) {
+            for (i = 0; i < s_spot_n; i++) {
+                Spot *sp = &s_spots[i];
+                float d = dist2d(v3(sp->x, sp->y, 0), me), sc;
+                if (sp->kind != SPOT_TSETUP || sp->count < 2 || d > 40.0f || fabsf(sp->z - me.z) > 8.0f) continue;
+                if (nav_find(v3(sp->x, sp->y, sp->z), 4.0f, 2.0f) < 0) continue;
+                sc = d - 3.0f * sp->count + (i == s_tm_hold ? 15.0f : 0.0f);
+                if (sc < bs) { bs = sc; best = i; }
+            }
+            if (best >= 0 && best != s_tm_hold) { s_tm_hold = best; s_tm_goal_t = now; }
+        }
+        if (s_tm_hold >= 0) {
+            Spot *sp = &s_spots[s_tm_hold];
+            *g = v3(sp->x, sp->y, sp->z); s_tm_act = TA_HOLD; k = 3;
+        }
+    }
+    if (k) {
+        s_tm_goal = *g;
+        if (k != said_k && now - said > 4000) {
+            said = now;
+            if (k == 1) bot_log("[BOT] team: going to trade %s's kill at %.1f %.1f\n", dm_name(s_trade_slot), g->x, g->y);
+            else if (k == 2) bot_log("[BOT] team: %.0f from %s (tether %.0f): regrouping\n", dist2d(*g, me), dm_name(s_tm_partner), tm_tether());
+            else bot_log("[BOT] team: ahead: holding our setup at %.1f %.1f (kills there with a teammate %d times)\n", g->x, g->y, s_spots[s_tm_hold].count);
+        }
+    }
+    said_k = k;
+    return k != 0;
+}
+
 static void dm_scores(uint32_t mine_idx, DWORD now)
 {
     static DWORD t;
@@ -3403,6 +3741,7 @@ static void dm_scores(uint32_t mine_idx, DWORD now)
         if (!s_last_kill_t) s_last_kill_t = now;
         if (mv >= 0 && mine_was >= 0 && mv > mine_was && mv - mine_was < 5) {
             if (s_cur_wk >= 0) s_wk_kills[s_cur_wk] += mv - mine_was;
+            tm_result(1, s_tm_me);
             if (now - s_in_veh_t < 1500) { s_veh_kills += mv - mine_was; bot_log("[BOT] vehicles: a kill from a vehicle (%d kills, %d deaths in vehicles this match)\n", s_veh_kills, s_veh_deaths); }
             s_last_kill_t = now;
             if (s_tgt_slot >= 0 && now - s_tgt_slot_t < 3000) {
@@ -3420,7 +3759,9 @@ static void dm_scores(uint32_t mine_idx, DWORD now)
     }
     /* scores back down: a new match. Not any drop: a suicide (-1) or a player leaving takes a little off the total
      * (2026-12-09 auto173: "match over" after 3 and 1 minutes on champ) */
-    if (sum < s_score_sum && (sum <= 2 || sum * 3 < s_score_sum)) {
+    /* 2026-12-19 team test: a suicide early on (3 -> 2) was taken for a new match. A new match puts every score back
+     * to 0; a big drop late (players leaving) still counts */
+    if (sum < s_score_sum && (sum == 0 || (s_score_sum >= 6 && sum * 3 < s_score_sum))) {
         memset(s_dk, 0, sizeof s_dk); s_hide = -1; s_hot = -1;
         chal_match_end(now, "a new match");
         s_my_slot = -1;
@@ -3450,6 +3791,7 @@ static void dm_scores(uint32_t mine_idx, DWORD now)
             bot_log("[BOT] challenge: humans in this match: %s\n", h ? who : "none (bots only)");
         }
     }
+    if (tm_strategy((int)hw)) return;   /* a team game: the plan goes by the team scores */
     s_lead_by = topv - second;
     s_lead_slot = s_lead_by > 0 ? top : -1;
     if (s_lead_by >= (s_dm_strat == DM_TIGHT ? 5 : 3))
@@ -3582,10 +3924,11 @@ static int dm_aware(Enemy *en, int n, V3 eye, V3 fwd, DWORD now)
                 k->style_t = now;
             }
             k->seen_t = now; k->known = e.at; k->known_t = now; k->src = 1;
+            tm_spot(e.slot, e.unit, e.at, 1, now);
             en[m++] = e;
             continue;
         }
-        if (track || heard) { k->known = e.at; k->known_t = now; k->src = track ? 2 : 3; }
+        if (track || heard) { k->known = e.at; k->known_t = now; k->src = track ? 2 : 3; tm_spot(e.slot, e.unit, e.at, k->src, now); }
         if (k->known_t && now - k->known_t < 6000) {
             e.at = k->known; e.d = dist3d(e.at, eye); e.los = 0;
             en[m++] = e;
@@ -3620,7 +3963,7 @@ static float dm_bonus(const Enemy *t, V3 eye, DWORD now)
         if (MEMF(t->obj + 0xF0) < 0.3f) b += s_dm_strat == DM_PICK ? 6.0f : 3.0f;   /* shields popped: the cleanup */
         if (dm_busy(t, eye, now)) b += s_dm_strat == DM_PICK ? 5.0f : 2.0f;         /* fighting someone else */
     } else if (s_dk[sl].style == 2) b -= 5.0f;                                        /* a camper out of sight */
-    return b;
+    return b + tm_bonus(sl, now);
 }
 /* the leader takes a fight only with a clear advantage */
 static int dm_advantage(const Enemy *t, V3 eye, float sh)
@@ -3638,7 +3981,7 @@ static int dm_mode(Enemy *target, Enemy *hidden, V3 me, V3 eye, float shield, DW
     static int said_k;
     int k = 0, r = -1;
     Enemy *who = target ? target : hidden;
-    if (s_dm_strat == DM_LEADER) {
+    if (s_dm_strat == DM_LEADER || s_tm_last) {   /* the leader, or the last one of its team alive */
         if (target && dm_advantage(target, eye, shield)) { k = 1; r = BOT_ATTACK; }
         else if (target) { k = 2; r = BOT_AUTO; }
         else if (s_hide >= 0 && dist2d(me, v3(s_nav[s_hide].x, s_nav[s_hide].y, 0)) < 2.5f) {
@@ -3679,9 +4022,12 @@ static int dm_goal(V3 me, DWORD now, V3 *g)
 {
     static DWORD said;
     int i, j;
-    if (dm_power_goal(me, now, g)) return 1;
-    if (dm_weapon_goal(me, now, g)) return 1;
-    if (s_dm_strat == DM_LEADER) {
+    s_tm_act = TA_ROAM;
+    if (!s_tm_last && dm_power_goal(me, now, g)) { s_tm_act = TA_POWER; s_tm_goal = *g; return 1; }
+    if (!s_tm_last && dm_weapon_goal(me, now, g)) { s_tm_act = TA_WEAPON; s_tm_goal = *g; return 1; }
+    if (!s_tm_last && tm_goal(me, now, g)) return 1;
+    if (s_dm_strat == DM_LEADER || s_tm_last) {
+        s_tm_act = TA_HIDE;
         int hunted = now - s_hunted_t < 3000;
         static int recent[4], ri;
         static int bad[8], bi;
@@ -3732,6 +4078,7 @@ static int dm_goal(V3 me, DWORD now, V3 *g)
         }
         if (s_hide < 0) return 0;
         *g = v3(s_nav[s_hide].x, s_nav[s_hide].y, s_nav[s_hide].z);
+        s_tm_goal = *g;
         return 1;
     }
     s_hide = -1;
@@ -3741,8 +4088,8 @@ static int dm_goal(V3 me, DWORD now, V3 *g)
             if (dist2d(k->known, me) < 4.0f) { k->went_t = k->known_t; if (now - said > 8000) { said = now; bot_log("[BOT] slayer: %s isn't where I last knew them\n", dm_name(s_lead_slot)); } }
             else {
                 if (now - said > 8000) { said = now; bot_log("[BOT] slayer: hunting %s: going where they were %s %.0f s ago (%.0f away)\n", dm_name(s_lead_slot),
-                                                              k->src == 1 ? "seen" : k->src == 2 ? "on the tracker" : "heard", (now - k->known_t) / 1000.0f, dist2d(k->known, me)); }
-                *g = k->known;
+                                                              dm_src(k->src), (now - k->known_t) / 1000.0f, dist2d(k->known, me)); }
+                *g = k->known; s_tm_act = TA_HUNT; s_tm_goal = *g;
                 return 1;
             }
         }
@@ -3753,6 +4100,7 @@ static int dm_goal(V3 me, DWORD now, V3 *g)
             DmKnow *k = &s_dk[j];
             if (!k->known_t || k->went_t == k->known_t || now - k->known_t > 15000) continue;
             if (s_dm_strat == DM_PICK && j == s_lead_slot) continue;
+            if (s_team && s_tm_state == TS_AHEAD && dist2d(k->known, me) > 35.0f) continue;   /* ahead: no chasing across the map */
             if (bj < 0 || k->known_t > s_dk[bj].known_t) bj = j;
         }
         if (bj >= 0) {
@@ -3760,7 +4108,7 @@ static int dm_goal(V3 me, DWORD now, V3 *g)
             if (dist2d(k->known, me) < 4.0f) k->went_t = k->known_t;
             else {
                 if (now - said > 8000) { said = now; bot_log("[BOT] slayer: going to where %s was %s %.0f s ago (%.0f away)\n", dm_name(bj),
-                                                              k->src == 1 ? "seen" : k->src == 2 ? "on the tracker" : "heard", (now - k->known_t) / 1000.0f, dist2d(k->known, me)); }
+                                                              dm_src(k->src), (now - k->known_t) / 1000.0f, dist2d(k->known, me)); }
                 *g = k->known;
                 return 1;
             }
@@ -4820,6 +5168,11 @@ static void bot_step(DWORD now)
                                              "fight, take cover only to get shields back" : "campaign");
         if (mp && !s_mp) s_adapt_push = s_adapt_cover = 0;   /* no campaign caution in slayer */
         s_mp = mp;
+        {   /* a team game: the variant's team flag */
+            int tg = mp && MEM8(gopt + 0x13F) != 0;
+            if (tg != s_team) bot_log("[BOT] team: %s\n", tg ? "a team game: teammates are never targets; pairs, callouts, focus fire, trades (the team guide)" : "no teams (free-for-all)");
+            s_team = tg;
+        }
         if (s_mp && s_prog_n) {
             /* 2026-12-07 Origin: 1024 way-forward points on Ivory Tower and Lockout, a campaign idea with no meaning
              * in a deathmatch. Dropped (the file loses them at the next save); it roams the route map instead */
@@ -4832,7 +5185,7 @@ static void bot_step(DWORD now)
     if (s_mp) dm_scores(NONE_IDX, now);   /* also while dead: who killed it is read from the score times */
     if (!find_units(&mine, &leader, &mine_idx, &leader_idx, cam)) return;
     s_mine_obj = mine;
-    if (s_mp && leader && (SET(S_FFA) != 0 || MEM16(leader + 0x138) != MEM16(mine + 0x138))) { leader = 0; leader_idx = NONE_IDX; }
+    if (s_mp && leader && (s_team || SET(S_FFA) != 0 || MEM16(leader + 0x138) != MEM16(mine + 0x138))) { leader = 0; leader_idx = NONE_IDX; }
     /* the other player dead (no unit, or a body with no health and no shields): on its own until they respawn */
     {
         static int was_alone = -1;
@@ -4857,6 +5210,7 @@ static void bot_step(DWORD now)
     eye = in_vehicle ? v3_at(mine + 0x30) : cam;
     if (in_vehicle) eye.z += 0.3f;
     my_team = (int16_t)MEM16(mine + 0x138);
+    if (s_team) { int st = s_my_slot >= 0 ? tm_slot_team(s_my_slot) : -1; s_tm_my = st >= 0 ? st : my_team; }
     /* where the weapon points: the unit's aim vector (+0x15C). The camera looks about 5 degrees higher (the
      * reticle sits below the screen's centre), so steering the camera onto a target shot under it. */
     {
@@ -4883,6 +5237,7 @@ static void bot_step(DWORD now)
                             s_wk_kills[s_cur_wk], s_wk_deaths[s_cur_wk]);
                 }
                 mem_spot(SPOT_DEATH, last_me);
+                if (s_mp) tm_result(0, last_me);
                 if (s_mp) chal_died(last_ok, now);
             }
             s_trail_n = 0; s_crumb_n = 0; s_retreat = 0; s_hold_set = 0;
@@ -4977,6 +5332,7 @@ static void bot_step(DWORD now)
             float sh = MEMF(mine + 0xF0);
             dm_scores(mine_idx, now);
             n_en = dm_aware(en, n_en, eye, fwd, now);
+            tm_tick(me, mine_idx, now - s_tgt_slot_t < 1000 ? s_tgt_slot : -1, sh, now);
             if (sh < psh - 0.05f) s_hunted_t = now;                     /* shot at */
             psh = sh;
             for (i = 0; i < n_en; i++)

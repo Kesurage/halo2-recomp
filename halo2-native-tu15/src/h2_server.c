@@ -105,6 +105,7 @@ static int srv_next_entry(void)
 }
 static int s_join;           /* [server] join=1: a client with bots, not a host */
 static int s_trace_player;   /* dev: [server] trace_player=1 */
+static volatile LONG s_team_game;   /* the playlist entry is a team game (game type +3) */
 static int s_bots;           /* [server] bots=0..4: bot players on this PC (pads 2-4; 4 = the server's own player too) */
 static int s_bot_limit = 16; /* [server] bot_limit=2..16: bots fill the lobby up to this many players and leave to make
                               * room for people (the server's own player counts; one seat is always kept free) */
@@ -241,7 +242,7 @@ static void list_tables(void)
         for (k = 0; k < n && k < 200; k++) {
             char nm[64];
             wide_to_ascii(t + 4 + k * 0x1E4 + 8, 32, nm, sizeof nm);
-            if (nm[0]) o += snprintf(line + o, sizeof line - o, " %s,", nm);
+            if (nm[0]) o += snprintf(line + o, sizeof line - o, " %s%s,", nm, MEM8(t + 4 + k * 0x1E4 + 4 + 3) ? " (teams)" : "");
         }
         srv_log("%s\n", line);
     }
@@ -966,6 +967,7 @@ static void do_setup(void)
     }
     var = find_type(e->type);
     if (!listed) { listed = 1; list_tables(); }
+    InterlockedExchange(&s_team_game, var && MEM8(var + 3) ? 1 : 0);
     if (var) {
         /* the lobby copies the game type, so a changed copy can live on the guest stack for the call:
          * +0x50 score to win, +0x54 time limit in seconds (traced 2026-12-07: 25 and 480 = 8 minutes) */
@@ -1058,11 +1060,13 @@ static void trace_player(void)
 }
 
 /* the network update, every frame on the game thread */
+static void balance_teams(void);
 void h2_server_frame(void)
 {
     if (s_on != 1) return;   /* h2_server_init (co-op setup) set it up */
     if (s_trace_player) trace_player();
     if (s_want_setup && !s_setup_done && s_in_lobby) { do_setup(); InterlockedExchange(&s_setup_done, 1); }
+    if (s_in_lobby) balance_teams();
     if (s_want_start && !s_start_done && s_in_lobby) {
         do_start();
         InterlockedExchange(&s_start_t, (LONG)(GetTickCount() | 1));
@@ -1092,6 +1096,50 @@ void h2_server_frame(void)
         } else { in_match_t = 0; counted = 0; }
     }
     web_frame();
+}
+
+/* ---- teams (2026-12-19): in a team game the lobby put every player on red, so the bots had nobody to fight.
+ * Each local player's own properties (what the game sends to the session every ~2 s, sub_00066D40) are at
+ * 0x4DA13C + user * 0xD0: name (UTF-16) at +0, requested team (byte, 0xFF none) at +0x7C. In a team game the
+ * session's current team is the requested one (sub_00066DE0), so setting it there is what a person's own team
+ * choice does, and the game sends it to every PC itself. The session's players: MEM32(0x535F34) + 0x1138 + k * 0x13C
+ * (requested properties at +0, current at +0x90, team at +0x7C of each; the machine id at -0x14). People keep the
+ * team they picked; the players on this PC (its bots, and its own player when it is a bot) go, one by one, to
+ * whichever of red and blue has fewer. ---- */
+static void balance_teams(void)
+{
+    static DWORD t;
+    static char said[200];
+    uint32_t s = MEM32(0x535F34), k, me_id;
+    int cnt[2] = { 0, 0 }, o = 0;
+    char line[200];
+    DWORD now = GetTickCount();
+    if (!s || !s_team_game || now - t < 500) return;
+    t = now;
+    me_id = MEM32(s + 0x1138 - 0x14);
+    for (k = 0; k < 16; k++) {                    /* the people (players on other PCs) */
+        uint32_t n = s + 0x1138 + k * 0x13C;
+        int tm = MEM8(n + 0x90 + 0x7C);
+        if (!MEM16(n) || MEM32(n - 0x14) == me_id) continue;
+        if (tm == 0 || tm == 1) cnt[tm]++;
+    }
+    line[0] = 0;
+    for (k = 0; k < 4; k++) {                     /* the players on this PC */
+        uint32_t u = 0x4DA13C + k * 0xD0;
+        int want;
+        char nm[20];
+        if (!MEM16(u)) continue;
+        if (k == 0 && s_bots < 4) continue;        /* the server's own player, not a bot: left alone */
+        want = cnt[1] < cnt[0] ? 1 : 0;
+        cnt[want]++;
+        if (MEM8(u + 0x7C) != want) MEM8(u + 0x7C) = (uint8_t)want;
+        wide_to_ascii(u, 16, nm, sizeof nm);
+        if (o < 180) o += snprintf(line + o, sizeof line - o, "%s%s %s", o ? ", " : "", nm, want ? "blue" : "red");
+    }
+    if (strcmp(line, said)) {
+        snprintf(said, sizeof said, "%s", line);
+        srv_log("teams: %s (red %d, blue %d in all)\n", line[0] ? line : "no bots on this PC", cnt[0], cnt[1]);
+    }
 }
 
 static uint32_t lobby_players(void)
