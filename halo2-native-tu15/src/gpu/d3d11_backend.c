@@ -13147,7 +13147,7 @@ void bruteforce_d3d11_test_finish_work(void)
 /* Debug: a RenderDoc capture of one guest frame. The rendering process never presents, so RenderDoc's own capture
  * key has no frame to take there; when RenderDoc is injected (renderdoccmd --opt-hook-children) and
  * data\rdoc.trigger appears, the frame between two flips is captured through RenderDoc's in-app API. */
-#ifndef H2_RELEASE   /* never in a player build */
+#if !defined(H2_RELEASE) || defined(H2_BUGCAPTURE)   /* never in a player release; the capture build only acts with RenderDoc injected */
 #include "renderdoc_app.h"
 static void rdoc_frame_hook(void)
 {

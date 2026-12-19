@@ -184,8 +184,9 @@ static void put_src(Buf *b, const char *var, const uint32_t *ins, int which,
  * shape in the middle 4:3. A triangle that spans the whole screen across
  * (a fade, a full-screen effect) is left as it is. wideinfo.z, from the
  * draw's texture (d3d11_backend.c, wide_kind_of): 1, a marker over a point
- * of the 3D view, is squeezed about its own centre instead (a quad's two
- * triangles share it), so it stays on its target; 2, a zoom overlay, is
+ * of the 3D view, is squeezed about its own centre instead (the middle of
+ * the quad's diagonal, which its two triangles share, also when the game
+ * turns it: issue #41's glows), so it stays on its target; 2, a zoom overlay, is
  * squeezed about the screen centre whatever its depth test; 3, a box drawn
  * around a point of the 3D view from stretched line pieces, is left as
  * drawn (squeezed, each piece would shrink about its own centre and the box
@@ -211,7 +212,12 @@ const char gpu_vsh_gs_hlsl[] =
     "    float lo = min(v[0].p.x, min(v[1].p.x, v[2].p.x)) / w0;\n"
     "    float hi = max(v[0].p.x, max(v[1].p.x, v[2].p.x)) / w0;\n"
     "    if (hi - lo < 1.9 * splitinfo.y) {\n"
-    "      float c = wideinfo.z > 0.5 ? (lo + hi) * 0.5 * w0 : splitinfo.x * w0;\n"
+    /* a marker: about the middle of the triangle's longest edge (in the 640x480 screen's pixels), the quad's diagonal,
+     * which both its triangles share; the middle of each triangle's own width split a rotated quad (a glow) in two */
+    "      float2 ma = v[0].p.xy / w0, mb = v[1].p.xy / w0, md = v[2].p.xy / w0, mk = float2(1.3333333, 1.0);\n"
+    "      float lab = dot((ma - mb) * mk, (ma - mb) * mk), lbd = dot((mb - md) * mk, (mb - md) * mk), lda = dot((md - ma) * mk, (md - ma) * mk);\n"
+    "      float mx = (lab >= lbd && lab >= lda) ? ma.x + mb.x : (lbd >= lda ? mb.x + md.x : md.x + ma.x);\n"
+    "      float c = wideinfo.z > 0.5 ? mx * 0.5 * w0 : splitinfo.x * w0;\n"
     /* HUD at the screen's edges (d3d11_backend.c hud_anchor): 2 out to the left edge, 3 to the right */
     "      float e = wideinfo.y > 2.5 ? 1.0 : (wideinfo.y > 1.5 ? -1.0 : 0.0);\n"
     "      float a = e * (1.0 - wideinfo.x) * splitinfo.y * w0;\n"
