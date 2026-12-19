@@ -1361,7 +1361,7 @@ static void *lcd_thread(void *arg)
         if (!lcd_hub_poll(s_rot)) {             /* the hub or another server has the screen: wait */
             if (held) { held = 0; home(); s_unlocked = 0; s_has_pending = 0; s_ed.kind = E_NONE; }
             (void)injected();                   /* the test hook still works, for a shot */
-            tick.tv_nsec = 100000000;
+            tick.tv_nsec = 25000000;     /* answer a hand-off quickly (smooth swaps) */
             nanosleep(&tick, NULL);
             continue;
         }

@@ -400,6 +400,189 @@ static void write_marker(const WCHAR *data, int videos)
     fclose(f);
 }
 
+/* A zip laid out like a game folder's data\ (data/TDATA/4d530064/$c/<package>/..., data/mappack.txt): a copy of
+ * another install's map packages. Unpacked with Windows' own tar.exe into <data dir>, and into the server folder's
+ * TDATA beside it when there is one. Returns -1 when source is not such a zip, else an exit code. */
+#ifdef _WIN32
+static int run_tar(const WCHAR *args, char *out, size_t cap)
+{
+    WCHAR exe[MAX_PATH];
+    static WCHAR cmd[16384 + MAX_PATH];
+    SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    HANDLE rd = NULL, wr = NULL;
+    DWORD code = 1, n;
+    size_t len = 0;
+    char buf[4096];
+    if (!GetSystemDirectoryW(exe, MAX_PATH) || wcscat_s(exe, MAX_PATH, L"\\tar.exe")) return 1;
+    if (_snwprintf_s(cmd, 16384 + MAX_PATH, _TRUNCATE, L"\"%s\" %s", exe, args) < 0) return 1;
+    if (!CreatePipe(&rd, &wr, &sa, 0)) return 1;
+    SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
+    memset(&si, 0, sizeof si);
+    si.cb = sizeof si;
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdOutput = si.hStdError = wr;
+    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    if (!CreateProcessW(exe, cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+        CloseHandle(rd); CloseHandle(wr);
+        return 1;
+    }
+    CloseHandle(wr);
+    while (ReadFile(rd, buf, sizeof buf, &n, NULL) && n)
+        if (out && len + n < cap) { memcpy(out + len, buf, n); len += n; }
+    if (out) out[len] = 0;
+    CloseHandle(rd);
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    return (int)code;
+}
+
+#include "mapzip_manifest.h"
+#define MZ_N (sizeof MZ_MANIFEST / sizeof MZ_MANIFEST[0])
+
+/* <base>\<rel>, rel's forward slashes made backslashes */
+static void mz_path(const WCHAR *base, const char *rel, WCHAR *out)
+{
+    WCHAR w[MAX_PATH], *q;
+    MultiByteToWideChar(CP_UTF8, 0, rel, -1, w, MAX_PATH);
+    for (q = w; *q; q++) if (*q == L'/') *q = L'\\';
+    _snwprintf_s(out, MAX_PATH, _TRUNCATE, L"%s\\%s", base, w);
+}
+
+/* every folder on the way to file (not the file itself) */
+static void mz_mkdirs(const WCHAR *file)
+{
+    WCHAR t[MAX_PATH], *q;
+    wcscpy_s(t, MAX_PATH, file);
+    for (q = t + 3; *q; q++)
+        if (*q == L'\\') { *q = 0; CreateDirectoryW(t, NULL); *q = L'\\'; }
+}
+
+/* the staging folder: the files the manifest names, the marker, then its folders bottom up */
+static void mz_cleanup(const WCHAR *stage)
+{
+    WCHAR f[MAX_PATH], *q;
+    size_t k;
+    for (k = 0; k < MZ_N; k++) {
+        mz_path(stage, MZ_MANIFEST[k].path, f);
+        DeleteFileW(f);
+        while ((q = wcsrchr(f, L'\\')) != NULL && wcslen(f) > wcslen(stage)) { *q = 0; RemoveDirectoryW(f); }
+    }
+    _snwprintf_s(f, MAX_PATH, _TRUNCATE, L"%s\\mappack.txt", stage);
+    DeleteFileW(f);
+    RemoveDirectoryW(stage);
+}
+
+/* A maps zip (data/TDATA/4d530064/$c/<package>/..., data/mappack.txt): a copy of a working install's map packages.
+ * Only the files in mapzip_manifest.h are unpacked, into a staging folder, and each must match its size and SHA-256
+ * before any of them is moved into <data dir>\TDATA (and copied into the server folder's TDATA when there is one).
+ * Returns -1 when source is not a .zip, else an exit code. */
+static int from_zip(const WCHAR *zip, const WCHAR *data)
+{
+    static char list[1 << 20];
+    static WCHAR args[16384];
+    WCHAR stage[MAX_PATH], tdata[MAX_PATH], root[MAX_PATH], server[MAX_PATH], src[MAX_PATH], dst[MAX_PATH], *sl;
+    size_t n = wcslen(zip), k, len;
+    int has_marker, has_server = 0;
+    char want[MAX_PATH];
+    if (n < 4 || _wcsicmp(zip + n - 4, L".zip")) return -1;
+    if (GetFileAttributesW(zip) == INVALID_FILE_ATTRIBUTES) {
+        printf("ERROR The Map Pack disc image or folder was not found.\n");
+        return 2;
+    }
+    _snwprintf_s(args, 16384, _TRUNCATE, L"-tf \"%s\"", zip);
+    if (run_tar(args, list, sizeof list) || !strstr(list, "data/TDATA/4d530064/$c/4d5300640000")) {
+        printf("ERROR This is not the Halo 2 Multiplayer Map Pack disc, or the image is incomplete.\n");
+        return 4;
+    }
+    for (k = 0; k < MZ_N; k++) {
+        _snprintf_s(want, MAX_PATH, _TRUNCATE, "data/TDATA/4d530064/$c/%s", MZ_MANIFEST[k].path);
+        if (!strstr(list, want)) {
+            printf("ERROR A Map Pack file is missing or damaged: %s\n", MZ_MANIFEST[k].path);
+            return 5;
+        }
+    }
+    has_marker = strstr(list, "data/mappack.txt") != NULL;
+    printf("PROGRESS 0 %u\n", (unsigned)(MZ_N + 2));
+    fflush(stdout);
+
+    /* unpack only the listed files into <data>\mappack-zip.<pid> */
+    CreateDirectoryW(data, NULL);
+    _snwprintf_s(stage, MAX_PATH, _TRUNCATE, L"%s\\mappack-zip.%lu", data, GetCurrentProcessId());
+    CreateDirectoryW(stage, NULL);
+    len = (size_t)_snwprintf_s(args, 16384, _TRUNCATE, L"-xf \"%s\" -C \"%s\" --strip-components 4", zip, stage);
+    for (k = 0; k < MZ_N && len < 16000; k++) {
+        WCHAR w[MAX_PATH];
+        MultiByteToWideChar(CP_UTF8, 0, MZ_MANIFEST[k].path, -1, w, MAX_PATH);
+        len += (size_t)_snwprintf_s(args + len, 16384 - len, _TRUNCATE, L" \"data/TDATA/4d530064/$c/%s\"", w);
+    }
+    if (run_tar(args, NULL, 0)) {
+        mz_cleanup(stage);
+        printf("ERROR The Map Pack files could not be written to the install folder.\n");
+        return 6;
+    }
+    if (has_marker) {
+        _snwprintf_s(args, 16384, _TRUNCATE, L"-xf \"%s\" -C \"%s\" --strip-components 1 data/mappack.txt", zip, stage);
+        run_tar(args, NULL, 0);
+    }
+    printf("PROGRESS 1 %u\n", (unsigned)(MZ_N + 2));
+    fflush(stdout);
+
+    /* every file must match before anything is installed */
+    for (k = 0; k < MZ_N; k++) {
+        mz_path(stage, MZ_MANIFEST[k].path, src);
+        if (!file_matches(src, MZ_MANIFEST[k].size, MZ_MANIFEST[k].sha256)) {
+            mz_cleanup(stage);
+            printf("ERROR A Map Pack file is missing or damaged: %s\n", MZ_MANIFEST[k].path);
+            return 5;
+        }
+        printf("PROGRESS %u %u\n", (unsigned)(k + 2), (unsigned)(MZ_N + 2));
+        fflush(stdout);
+    }
+
+    /* the dedicated server's own copy (server\TDATA beside data\), when this install has one */
+    wcscpy_s(root, MAX_PATH, data);
+    n = wcslen(root);
+    while (n && (root[n - 1] == L'\\' || root[n - 1] == L'/')) root[--n] = 0;
+    if ((sl = wcsrchr(root, L'\\')) != NULL) {
+        *sl = 0;
+        _snwprintf_s(server, MAX_PATH, _TRUNCATE, L"%s\\server\\TDATA\\4d530064\\$c", root);
+        _snwprintf_s(dst, MAX_PATH, _TRUNCATE, L"%s\\server\\TDATA", root);
+        has_server = GetFileAttributesW(dst) != INVALID_FILE_ATTRIBUTES;
+    }
+    _snwprintf_s(tdata, MAX_PATH, _TRUNCATE, L"%s\\TDATA\\4d530064\\$c", data);
+    for (k = 0; k < MZ_N; k++) {
+        mz_path(stage, MZ_MANIFEST[k].path, src);
+        mz_path(tdata, MZ_MANIFEST[k].path, dst);
+        mz_mkdirs(dst);
+        if (!MoveFileExW(src, dst, MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED)) {
+            mz_cleanup(stage);
+            printf("ERROR The Map Pack files could not be written to the install folder.\n");
+            return 6;
+        }
+        if (has_server) {
+            mz_path(server, MZ_MANIFEST[k].path, src);
+            mz_mkdirs(src);
+            CopyFileW(dst, src, FALSE);
+        }
+    }
+    if (has_marker) {
+        _snwprintf_s(src, MAX_PATH, _TRUNCATE, L"%s\\mappack.txt", stage);
+        _snwprintf_s(dst, MAX_PATH, _TRUNCATE, L"%s\\mappack.txt", data);
+        MoveFileExW(src, dst, MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED);
+    }
+    mz_cleanup(stage);
+    printf("PROGRESS %u %u\n", (unsigned)(MZ_N + 2), (unsigned)(MZ_N + 2));
+    return 0;
+}
+
+#else
+static int from_zip(const WCHAR *zip, const WCHAR *data) { (void)zip; (void)data; return -1; }   /* Windows only */
+#endif
+
 int wmain(int argc, wchar_t **argv)
 {
     const WCHAR *source, *data, *extras = NULL;
@@ -419,6 +602,7 @@ int wmain(int argc, wchar_t **argv)
         else if (!wcscmp(argv[i], L"--langs") && i + 1 < argc)
             WideCharToMultiByte(CP_ACP, 0, argv[++i], -1, langs, sizeof langs, NULL, NULL);
     }
+    if ((r = from_zip(source, data)) >= 0) return r;
     if ((r = open_source(source)) != 0) return r;
     /* the right disc: every map pack file there at its pinned size */
     for (k = 0; k < MP_MANIFEST_COUNT; k++)

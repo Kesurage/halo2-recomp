@@ -19,7 +19,8 @@ var
   TexturePackInstalled: Boolean;
   TexturePackAlreadyCurrent: Boolean;
   TextureUsedCache, TextureCacheChoiceAsked, TextureDeleteCacheOnExit: Boolean;
-  TexturePartPaths, TexturePartCaches: array[0..4] of String;  { 0 = the update archive }
+  TextureSkipped: Boolean;  { the player chose to install without the pack after a failed download }
+  TexturePartPaths, TexturePartCaches: array[0..8] of String;  { 0 = the update archive; parts 1..8 (MAX_PARTS of build_texture_pack.py) }
   TextureUsePatch: Boolean;
   TexturePart: Integer;
   TextureLastUiTick: LongWord;
@@ -65,6 +66,18 @@ begin
 #if TexturePartCount >= 4
     4: Result := '{#TextureURL4}';
 #endif
+#if TexturePartCount >= 5
+    5: Result := '{#TextureURL5}';
+#endif
+#if TexturePartCount >= 6
+    6: Result := '{#TextureURL6}';
+#endif
+#if TexturePartCount >= 7
+    7: Result := '{#TextureURL7}';
+#endif
+#if TexturePartCount >= 8
+    8: Result := '{#TextureURL8}';
+#endif
   else Result := '';
   end;
 end;
@@ -82,6 +95,18 @@ begin
 #if TexturePartCount >= 4
     4: Result := '{#TextureSHA2564}';
 #endif
+#if TexturePartCount >= 5
+    5: Result := '{#TextureSHA2565}';
+#endif
+#if TexturePartCount >= 6
+    6: Result := '{#TextureSHA2566}';
+#endif
+#if TexturePartCount >= 7
+    7: Result := '{#TextureSHA2567}';
+#endif
+#if TexturePartCount >= 8
+    8: Result := '{#TextureSHA2568}';
+#endif
   else Result := '';
   end;
 end;
@@ -98,6 +123,18 @@ begin
 #endif
 #if TexturePartCount >= 4
     4: Result := {#TextureBytes4};
+#endif
+#if TexturePartCount >= 5
+    5: Result := {#TextureBytes5};
+#endif
+#if TexturePartCount >= 6
+    6: Result := {#TextureBytes6};
+#endif
+#if TexturePartCount >= 7
+    7: Result := {#TextureBytes7};
+#endif
+#if TexturePartCount >= 8
+    8: Result := {#TextureBytes8};
 #endif
   else Result := 0;
   end;
@@ -227,6 +264,7 @@ end;
 
 function WantTexturePack: Boolean;
 begin
+  if TextureSkipped then begin Result := False; Exit; end;
 #ifdef TextureOptional
   Result := WizardIsTaskSelected('hires') or WizardIsTaskSelected('hiresupdate') or
     (CompareText(ExpandConstant('{param:HIRES|no}'), 'yes') = 0);

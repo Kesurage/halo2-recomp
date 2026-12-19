@@ -14,6 +14,8 @@
 #include <string.h>
 #include "texture_job.h"
 #include "h2_layout.h"
+#include <bcrypt.h>
+#include "texture_payload.h"   /* TP_OLDER_MANIFESTS: the earlier official revisions' manifest SHA-256s */
 
 static CRITICAL_SECTION s_cs;
 static LONG s_cs_ready;
@@ -23,6 +25,7 @@ static unsigned long long s_done, s_total, s_rate_done;
 static DWORD s_rate_t;
 static double s_rate;            /* bytes per second while downloading */
 static wchar_t s_flag[MAX_PATH];
+static volatile LONG s_outdated = -1;    /* tj_pack_outdated: -1 not read yet */
 
 static void lock(void)
 {
@@ -55,6 +58,7 @@ static void line(const char *l)
             strcpy(s_phase, ph);
         }
     } else if (!strncmp(l, "DONE", 4)) {
+        InterlockedExchange(&s_outdated, -1);   /* the folder was replaced: read it again */
         InterlockedExchange(&s_state, TJ_DONE);
     } else if (!strncmp(l, "ERROR ", 6)) {
         snprintf(s_err, sizeof s_err, "%s", l + 6);
@@ -100,6 +104,40 @@ static void fail(const char *why)
     snprintf(s_err, sizeof s_err, "%s", why);
     unlock();
     InterlockedExchange(&s_state, TJ_FAILED);
+}
+
+
+int tj_pack_outdated(const char *root)
+{
+    char path[MAX_PATH + 32];
+    wchar_t hex[65] = L"";
+    unsigned char buf[65536], out[32];
+    BCRYPT_ALG_HANDLE alg = NULL;
+    BCRYPT_HASH_HANDLE hash = NULL;
+    HANDLE f;
+    DWORD got;
+    int ok = 0, r = 0;
+    if (s_outdated >= 0) return s_outdated;
+    if (!root || snprintf(path, sizeof path, "%s\\textures\\manifest.txt", root) < 0) return 0;
+    f = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
+    if (f != INVALID_HANDLE_VALUE) {
+        if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, NULL, 0) >= 0 &&
+            BCryptCreateHash(alg, &hash, NULL, 0, NULL, 0, 0) >= 0) {
+            ok = 1;
+            while (ok && ReadFile(f, buf, sizeof buf, &got, NULL) && got) ok = BCryptHashData(hash, buf, got, 0) >= 0;
+            ok = ok && BCryptFinishHash(hash, out, 32, 0) >= 0;
+        }
+        if (hash) BCryptDestroyHash(hash);
+        if (alg) BCryptCloseAlgorithmProvider(alg, 0);
+        CloseHandle(f);
+        if (ok) {
+            for (int i = 0; i < 32; ++i) swprintf_s(hex + i * 2, 65 - i * 2, L"%02x", out[i]);
+            r = TP_OLDER_MANIFESTS[0] && wcsstr(TP_OLDER_MANIFESTS, hex) != NULL;
+        }
+    }
+    InterlockedExchange(&s_outdated, r);
+    if (r) fprintf(stderr, "[TEXTURES] the installed pack is an earlier revision: %ls is offered\n", TP_DISPLAY_VERSION);
+    return r;
 }
 
 void tj_start(const char *root)

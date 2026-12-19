@@ -480,7 +480,9 @@ static DWORD WINAPI run_install(void *unused)
     }
     if (GetFileAttributesW(pack) != INVALID_FILE_ATTRIBUTES) {
         keep_old = !pack_is_older(pack);     /* not one of ours (an unfinished copy, the player's own): kept */
-        if (!MoveFileW(pack, backup)) {
+        int tries = 0;
+        while (!MoveFileW(pack, backup) && ++tries < 20) Sleep(250);   /* the game may be reading a file in it */
+        if (tries >= 20) {
             del_tree(stage);
             error_text = "The old textures folder could not be moved (is a file in it open?).";
             code = 3;

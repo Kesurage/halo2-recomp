@@ -698,6 +698,17 @@ begin
     Result := PrepareTexturePayload(104857600)
   else
     Result := PrepareTexturePayload(4800000000);
+  { A failed or stopped download need not stop the game install (2026-12-18, the user): say why, and offer to go on
+    without the pack. It can be downloaded later from the game (F1) or config.exe; an installed pack is kept. }
+  if (Result <> '') and not WizardSilent then
+    if MsgBox(Result + #13#10#13#10 +
+              'Install Halo 2 Recomp without the hi-res texture pack?' + #13#10 +
+              'You can download it later in the game (F1 menu) or in config.exe.' + #13#10#13#10 +
+              'Choose No to go back and retry the download.', mbConfirmation, MB_YESNO) = IDYES then begin
+      Log('Texture pack skipped after: ' + Result);
+      TextureSkipped := True;
+      Result := '';
+    end;
 #endif
 end;
 
@@ -743,7 +754,7 @@ begin
 #ifdef HasTextures
   { An earlier official texture pack is not kept (2026-11-26, the user's rule): with the update
     unticked it is removed here; with it ticked the new revision replaces it (texture_download_code.iss). }
-  if (CurStep = ssPostInstall) and TextureOlderPackInstalled and not WantTexturePack then
+  if (CurStep = ssPostInstall) and TextureOlderPackInstalled and not WantTexturePack and not TextureSkipped then
   begin
     if DelTree(ExpandConstant('{app}\textures'), True, True, True) then
       Log('The earlier official texture pack was removed (the update was not chosen).')

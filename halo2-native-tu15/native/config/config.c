@@ -180,6 +180,13 @@ static const char *row_off(int id)
 }
 
 /* The hi-res texture pack (the texture addon) is in <install>\textures, where the game loads it. */
+static int hires_outdated_cfg(void)
+{
+    char root[MAX_PATH];
+    install_root(root, sizeof root);
+    return tj_pack_outdated(root);
+}
+
 static int hires_installed(void)
 {
     char root[MAX_PATH], dir[MAX_PATH + 16];
@@ -187,7 +194,7 @@ static int hires_installed(void)
     install_root(root, sizeof root);
     snprintf(dir, sizeof dir, "%s\\textures", root);
     a = GetFileAttributesA(dir);
-    return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY);
+    return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY) && !tj_pack_outdated(root);
 }
 
 /* ---- XBOX LIVE (identity.c) ------------------------------------------------------------------------------------ */
@@ -399,7 +406,7 @@ static void draw(HDC dc, int w, int h)
             if (off) flags |= UI_ROW_OFF;
             if (su_rows[id].next_start) flags |= UI_ROW_NEXT_START;
             ui_setting_row(dc, &f, &row, su_rows[id].label,
-                           id == SU_HIRES && !hires_installed() ? "Not installed" : su_text(id, s_v[id]),
+                           id == SU_HIRES && !hires_installed() ? (hires_outdated_cfg() ? "Update available" : "Not installed") : su_text(id, s_v[id]),
                            0, s_hover_row == i, flags, &l, &rr);
             if (off) continue;                 /* greyed: no arrows */
             s_hits[s_nhits].row = i; s_hits[s_nhits].col = UI_HIT_PREV; s_hits[s_nhits++].r = l;

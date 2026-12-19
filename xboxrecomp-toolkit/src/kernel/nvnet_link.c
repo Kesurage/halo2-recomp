@@ -628,11 +628,16 @@ static void add_peer_list_pub(const char *peers, int pub)
         memset(&hints, 0, sizeof hints);
         hints.ai_family = AF_INET; hints.ai_socktype = SOCK_DGRAM;
         if (getaddrinfo(tok, NULL, &hints, &res) == 0 && res) {
-            uint32_t ip = ((struct sockaddr_in *)res->ai_addr)->sin_addr.s_addr;
-            add_dest_uni(ip, port, 1);
-            if (pub && !is_public_ip(ip) && s_pub_n < PUB_MAX) {
-                s_pub_ip[s_pub_n] = ip;
-                InterlockedIncrement(&s_pub_n);
+            /* every address a name has: a public server name with several A records is several servers, so one
+             * can be added later with a DNS record and no new release (2026-12-18) */
+            struct addrinfo *r;
+            for (r = res; r; r = r->ai_next) {
+                uint32_t ip = ((struct sockaddr_in *)r->ai_addr)->sin_addr.s_addr;
+                add_dest_uni(ip, port, 1);
+                if (pub && !is_public_ip(ip) && s_pub_n < PUB_MAX) {
+                    s_pub_ip[s_pub_n] = ip;
+                    InterlockedIncrement(&s_pub_n);
+                }
             }
             freeaddrinfo(res);
         }

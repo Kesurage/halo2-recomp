@@ -44,9 +44,9 @@ SolidCompression=yes
 [Messages]
 WelcomeLabel1=Halo 2 Recomp Hi-Res Textures
 #ifdef TexturePatchFrom
-WelcomeLabel2=Add the hi-res texture pack revision {#TextureVersion} ({#TextureFileCount} textures, upscaled 4x) to Halo 2 Recomp.%n%nIf texture pack revision {#TexturePatchFrom} is already installed, Setup downloads only a small update (about {#TexturePatchBytes / 1000000 + 1} MB) and replaces the changed textures. Otherwise it uses the texture-*.bin files beside this EXE, or downloads the full pack ({#TexturePartCount} parts, about {#TextureDownloadBytes / 1000000} MB in all). An interrupted download resumes when you run Setup again.%n%nRequires Halo 2 Recomp 1.0.0 or newer.
+WelcomeLabel2=Add the hi-res texture pack revision {#TextureVersion} ({#TextureFileCount} textures, repainted at 4x, characters and weapons at 8x) to Halo 2 Recomp.%n%nIf texture pack revision {#TexturePatchFrom} is already installed, Setup downloads only a small update (about {#TexturePatchBytes / 1000000 + 1} MB) and replaces the changed textures. Otherwise it uses the texture-*.bin files beside this EXE, or downloads the full pack ({#TexturePartCount} parts, about {#TextureDownloadBytes / 1000000} MB in all). An interrupted download resumes when you run Setup again.%n%nRequires Halo 2 Recomp 1.0.0 or newer.
 #else
-WelcomeLabel2=Add the hi-res texture pack ({#TextureFileCount} textures, upscaled 4x) to Halo 2 Recomp.%n%nSetup uses the texture-*.bin files beside this EXE if they are there; otherwise it downloads them ({#TexturePartCount} parts, about {#TextureDownloadBytes / 1000000} MB in all). An interrupted download resumes when you run Setup again.%n%nRequires Halo 2 Recomp 1.0.0 or newer.
+WelcomeLabel2=Add the hi-res texture pack ({#TextureFileCount} textures, repainted at 4x, characters and weapons at 8x) to Halo 2 Recomp.%n%nSetup uses the texture-*.bin files beside this EXE if they are there; otherwise it downloads them ({#TexturePartCount} parts, about {#TextureDownloadBytes / 1000000} MB in all). An interrupted download resumes when you run Setup again.%n%nRequires Halo 2 Recomp 1.0.0 or newer.
 #endif
 SelectDirLabel3=Choose your installed Halo 2 Recomp folder (the one with halo2_recomp.exe).
 ButtonInstall=&Extract

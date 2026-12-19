@@ -18,3 +18,7 @@ void tj_text(char *out, size_t n);
 void tj_short(char *out, size_t n);
 /* 0..1000, or -1 while there is no measure. */
 int tj_permille(void);
+/* The textures folder under root holds an earlier official revision of the pack (its manifest.txt is one listed in
+ * texture_payload.iss TextureOlderManifests): an update is offered, and the install replaces that folder. Read once and
+ * kept; tj_start and a finished install read it again. */
+int tj_pack_outdated(const char *root);

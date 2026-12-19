@@ -1123,10 +1123,18 @@ static void set_page(int page)
 }
 
 /* The hi-res texture pack (the texture addon) is in <game folder>\textures, where src/gpu/tex_pack.c loads it. */
+static int hires_outdated(void)
+{
+    char root[MAX_PATH];
+    halo2_install_root(root, sizeof root);
+    return tj_pack_outdated(root);
+}
+
+/* A pack is there and it is the current revision (an earlier official one: the row offers the update). */
 static int hires_installed(void)
 {
     DWORD a = GetFileAttributesA("textures");
-    return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY);
+    return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY) && !hires_outdated();
 }
 
 /* Why a setting can't be changed now (NULL: it can). */
@@ -1163,7 +1171,7 @@ static void value_text(int id, char *out, size_t n)
             int st = tj_state();
             if (st == TJ_RUNNING) tj_short(out, n);
             else snprintf(out, n, "%s", st == TJ_FAILED ? "Retry download" : st == TJ_STOPPED ? "Resume download"
-                                                        : "Download");
+                                                        : hires_outdated() ? "Update" : "Download");
             return;
         }
         break;

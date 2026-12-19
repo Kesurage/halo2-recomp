@@ -199,6 +199,7 @@ endif()
 target_include_directories(${PROJECT_NAME} PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
     ${CMAKE_CURRENT_SOURCE_DIR}/installer
+    ${CMAKE_CURRENT_BINARY_DIR}/generated
     ${CMAKE_CURRENT_SOURCE_DIR}/src/recomp
     ${XBOXRECOMP_DIR}/include
     ${XBOXRECOMP_DIR}/src
@@ -286,7 +287,7 @@ endif()
 add_executable(halo2_config WIN32 native/config/config.c native/config/extras.c native/config/media.c
     src/keybinds.c src/halo_ui.c src/h2_lang.c src/settings_ui.c src/update_check.c installer/texture_job.c
     native/config/identity.c res/config.rc)
-target_include_directories(halo2_config PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/installer)
+target_include_directories(halo2_config PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/installer ${CMAKE_CURRENT_BINARY_DIR}/generated)
 set_target_properties(halo2_config PROPERTIES OUTPUT_NAME "Config")
 target_link_libraries(halo2_config PRIVATE user32 gdi32 comctl32 shell32 winhttp version advapi32 bcrypt
     comdlg32 winmm mfplat mfreadwrite mfuuid ole32)
@@ -405,6 +406,7 @@ if(RECOMP_DEBUG_TOOLS)
 endif()
 target_include_directories(halo2_downloader PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/installer
+    ${CMAKE_CURRENT_BINARY_DIR}/generated
     ${CMAKE_CURRENT_SOURCE_DIR}/src
     ${CMAKE_CURRENT_SOURCE_DIR}/src/downloader
     ${XBOXRECOMP_DIR}/include

@@ -6,6 +6,7 @@ mountpoint -q $J/proc || mount -t proc proc $J/proc
 mountpoint -q $J/dev || mount --bind /dev $J/dev
 chroot $J bash -c '
 export CC=clang-15
+export CXX=clang++-15
 S=/mnt/c/Recomp/Halo2-Insig/halo2-native-tu15/linux-server
 B=/root/jbuild
 mkdir -p $B

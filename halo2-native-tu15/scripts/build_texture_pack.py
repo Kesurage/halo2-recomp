@@ -42,7 +42,7 @@ REPO = 'dalves408/halo2-recomp'
 PART_LIMIT = 2_000_000_000          # GitHub's per-asset ceiling is 2 GiB; stay under 2 GB
 PART_TARGET = 1_850_000_000         # uncompressed bytes per part: BC7 barely compresses, so plan as if it did not
 PACK_GUID = '7E3A9C15-4B2D-4F86-9A61-D58C0B7E2F43'
-MAX_PARTS = 4                       # what texture_download_code.iss is written for
+MAX_PARTS = 8                       # what texture_download_code.iss is written for (cases 1-8)
 PACK_DIR = 'textures'               # the folder beside the game that src/gpu/tex_pack.c loads
 SEVENZIP_ARGS = ['-t7z', '-m0=LZMA2', '-mx=7', '-md=64m', '-ms=on', '-mmt=on',
                  '-mtc=off', '-mta=off', '-mtm=off', '-bsp0', '-bso0']
@@ -141,7 +141,7 @@ def main():
     (pack_root / 'manifest.txt').write_text(manifest, encoding='ascii', newline='\n')
     (pack_root / 'README.txt').write_text(
         f'Halo 2 Recomp hi-res texture pack, revision {args.revision}.\n'
-        f'{len(entries)} files, 4x upscaled, BC7'
+        f'{len(entries)} files, ' + ('repainted at 4x (characters and weapons 8x)' if args.revision >= 4 else '4x upscaled') + ', BC7'
         + (' (zoom overlays and water masks uncompressed, transparency exact)' if args.overlay else '') +
         '.\nThe game loads this folder at start; Hi-res textures in F1 settings switches it off.\n'
         'Made for the PC recompilation at https://github.com/' + REPO + '\n',

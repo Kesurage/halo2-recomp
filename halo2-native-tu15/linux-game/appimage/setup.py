@@ -615,15 +615,23 @@ class Installer:
         full = report
         if textures:        # the game files and Map Pack take the first half of the bar, the textures the rest
             report = lambda pct, text: full(None if pct is None else pct * 0.45, text)
-        need = (GAME_BYTES if game else 0) + (PACK_BYTES if pack else 0) + 340_000_000 + \
-            (TEXTURES['unpacked'] + max(p['bytes'] for p in TEXTURES['parts']) if textures else 0)
+        need = (GAME_BYTES if game else 0) + (PACK_BYTES if pack else 0) + 340_000_000
+        tex_need = TEXTURES['unpacked'] + max(p['bytes'] for p in TEXTURES['parts']) if textures else 0
         if free_space(dest) < need:
             raise ValueError('At least %.1f GB of free space is needed in %s.' % (need / 1e9, dest))
+        skipped = ''
+        if textures and free_space(dest) < need + tex_need:
+            # room for the game but not the pack: the game is installed without it (2026-12-18, the user)
+            textures, report = False, full
+            skipped = ('The hi-res texture pack was not installed: it needs %.1f GB more free space in %s. The game '
+                       'works without it; free some space and run Setup again to add it.' % (tex_need / 1e9, dest))
         (dest / 'data' / 'logs').mkdir(parents=True, exist_ok=True)
         log_path = dest / 'data' / 'logs' / time.strftime('setup-%Y%m%d-%H%M%S.log')
         self.log_file = log_path.open('w', encoding='utf-8')
         self.log('Halo 2 Recomp Setup %s: %s' % (VERSION, dest))
-        warnings = []
+        warnings = [skipped] if skipped else []
+        if skipped:
+            self.log('textures: skipped, not enough free space')
         try:
             if game:
                 had = (dest / 'game_files').exists()
@@ -680,6 +688,7 @@ class Installer:
                     self.log('hi-res texture pack revision %s installed' % TEXTURES['version'])
                 except (OSError, ValueError) as exc:
                     self.log('textures: ' + str(exc))
+                    shutil.rmtree(dest / 'textures.new', ignore_errors=True)    # an installed pack is kept
                     warnings.append('The hi-res texture pack could not be installed: ' + str(exc) + ' The game '
                                     'works without it; run Setup again to try again (a download goes on where it '
                                     'stopped).')
