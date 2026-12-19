@@ -353,7 +353,9 @@ static int looks_like_object(uint32_t data, uint32_t off, uint32_t nodes)
                   fabsf(root[0]) > 1e5f || fabsf(root[1]) > 1e5f || fabsf(root[2]) > 1e5f))
         return s_dbg_rej[0]++, 0;
     for (j = 0; j < nodes; j++, m += NODE_FLOATS) {
-        if (!(m[0] > 0.01f && m[0] < 100.0f))
+        /* a cutscene can draw a miniature right in front of its camera (2026-12-18, Delta Halo
+         * intro: the In Amber Clad flying past is one node at scale 0.00075); 0 is a hidden object */
+        if (!(m[0] > 0.0001f && m[0] < 100.0f))
             return s_dbg_rej[1]++, 0;
         for (a = 1; a < 10; a += 3) {
             float l = m[a] * m[a] + m[a + 1] * m[a + 1] + m[a + 2] * m[a + 2];
