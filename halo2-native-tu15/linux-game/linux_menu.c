@@ -33,6 +33,7 @@
 #include "menu_font.h"
 #include "keybinds.h"
 #include "../src/h2_lang.h"     /* T(): the menu's text in the Language setting's language (h2_lang.c) */
+#include "../installer/texture_job.h"  /* the hi-res pack's download from the menu (texture_job_linux.c, #43) */
 #include <dirent.h>
 #include <stddef.h>
 #include <sys/stat.h>
@@ -176,6 +177,79 @@ static void install_root(char *out, size_t n)
     snprintf(out, n, "%s", d && *d ? d : ".");
 }
 
+/* ---- the hi-res texture pack (issue #43): with no pack, or an earlier official revision of it, the Hi-res textures
+ * row downloads and installs the current one while the game runs (texture_job_linux.c runs the AppImage's Setup),
+ * as the Windows F1 menu does ---- */
+int tj_pack_sizes(double *download_gb, double *installed_gb);
+static int s_tex_update;        /* the running or finished install replaces an earlier revision */
+
+static int hires_outdated(void)
+{
+    char root[2048];
+    install_root(root, sizeof root);
+    return tj_pack_outdated(root);
+}
+
+/* a pack is there and it is not an earlier official revision (that one: the row offers the update) */
+static int hires_installed(void)
+{
+    char root[2048], p[2100];
+    struct stat st;
+    install_root(root, sizeof root);
+    snprintf(p, sizeof p, "%s/textures", root);
+    return stat(p, &st) == 0 && S_ISDIR(st.st_mode) && !hires_outdated();
+}
+
+static int is_hires_row(int r)
+{
+    return r >= 0 && r < s_nrows && s_rows[r].kind == R_SETTING
+        && !strcmp(app_menu_setting(s_rows[r].setting, NULL, NULL, NULL, NULL), "hires_textures");
+}
+
+/* Enter, A, a click or left/right on the row with no current pack: start the download, or stop it */
+static void hires_press(void)
+{
+    char root[2048];
+    if (tj_state() == TJ_RUNNING) {
+        tj_stop();
+        fprintf(stderr, "[TEXTURES] stop asked from the F1 menu\n");
+        return;
+    }
+    install_root(root, sizeof root);
+    s_tex_update = hires_outdated();
+    tj_start(root);
+    fprintf(stderr, "[TEXTURES] %s from the F1 menu\n", s_tex_update ? "update" : "download");
+}
+
+/* the row's help while the pack is missing, downloading, or just installed (NULL: its usual help) */
+static const char *hires_help(void)
+{
+    static char h[600];
+    char status[220];
+    double dl = 0, inst = 0;
+    int st = tj_state();
+    if (st == TJ_DONE)
+        return T(s_tex_update ? "The hi-res texture pack is installed. The game uses it the next time it starts."
+                              : "The hi-res texture pack is installed. The game uses it from the next level.");
+    if (hires_installed()) return NULL;
+    if (st == TJ_RUNNING || st == TJ_FAILED || st == TJ_STOPPED) {
+        tj_text(status, sizeof status);
+        snprintf(h, sizeof h, "%s%s %s", status, status[0] && status[strlen(status) - 1] != '.' ? "." : "",
+                 T(st == TJ_RUNNING
+                 ? "Enter, A or a click stops it; the download so far is kept for next time."
+                 : "Enter, A or a click starts it again; the download so far is kept."));
+        return h;
+    }
+    tj_pack_sizes(&dl, &inst);
+    if (hires_outdated())
+        snprintf(h, sizeof h, T("An earlier revision of the hi-res texture pack is installed. Enter, A or a click "
+                 "downloads the new one (%.1f GB) while you play; the game uses it from its next start."), dl);
+    else
+        snprintf(h, sizeof h, T("The hi-res texture pack is not installed. Enter, A or a click downloads it (%.1f GB) "
+                 "and installs it (%.1f GB) while you play; the game uses it from the next level."), dl, inst);
+    return h;
+}
+
 static void rows_build(void)
 {
     int i;
@@ -246,6 +320,7 @@ static const Text *row_text(int r)
     t.name = e->name;
     t.label = T(e->label);
     t.help = T(e->help);
+    if (is_hires_row(r) && hires_help()) t.help = hires_help();
     return &t;
 }
 
@@ -258,6 +333,13 @@ static void value_text(int r, char *out, size_t n)
     if (s_rows[r].kind == R_GEAR) { snprintf(out, n, "%s", app_menu_value("touch_gear") ? T("On") : T("Off")); return; }
     if (s_rows[r].kind != R_SETTING) return;
     name = app_menu_setting(s_rows[r].setting, &v, &lo, &hi, &step);
+    if (!strcmp(name, "hires_textures") && !hires_installed()) {     /* the download's state, short */
+        int st = tj_state();
+        if (st == TJ_RUNNING) tj_short(out, n);
+        else snprintf(out, n, "%s", T(st == TJ_FAILED ? "Retry download" : st == TJ_STOPPED ? "Resume download"
+                                      : hires_outdated() ? "Update" : "Download"));
+        return;
+    }
     if (!strcmp(name, "resolution")) {
         if (v == 1) snprintf(out, n, T("Match display (%.2fx)"), app_menu_match_display_x100() / 100.0);
         else if (v >= 2 && !(v & 1)) snprintf(out, n, "%d.5x", v / 2);     /* 2 = 1.5x, 4 = 2.5x ... */
@@ -1084,6 +1166,11 @@ static void keys_reset(void)
 static void change(int dir)
 {
     Row *row = &s_rows[s_sel];
+    if (is_hires_row(s_sel) && !hires_installed()) {
+        hires_press();
+        s_dirty = 1;
+        return;
+    }
     if (row->kind == R_SETTING) {
         int v, lo, hi, step;
         const char *name = app_menu_setting(row->setting, &v, &lo, &hi, &step);
@@ -1659,6 +1746,18 @@ int vkr_desktop_overlay(uint32_t sw, uint32_t sh, VkrOverlay *o, int max)
             s_dirty = 1;
         }
         s_u = u;
+        {   /* the texture download moves on: the row and its help follow */
+            static int last_st = -1;
+            static char last[220];
+            char now[220] = "";
+            int st = tj_state();
+            if (st == TJ_RUNNING) tj_text(now, sizeof now);
+            if (st != last_st || strcmp(now, last)) {
+                last_st = st;
+                snprintf(last, sizeof last, "%s", now);
+                s_dirty = 1;
+            }
+        }
         if (s_px) {
             VkrOverlay *ov = &o[n++];
             if (s_dirty) draw_menu();

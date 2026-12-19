@@ -1686,6 +1686,105 @@ def default_folder():
     return DEFAULT_FOLDER
 
 
+def textures_job(args):
+    """--textures-job <folder>: the game's F1 menu (linux-game/texture_job_linux.c) installs or updates the hi-res
+    texture pack while the game runs. No window; for the game to read: "PROGRESS <permille> 1000 <PHASE> <text>",
+    then "DONE" or "ERROR <why>". Exit 0 done, 2 stopped (--cancel <file> appeared, or the game (--parent) ended;
+    the download so far is kept for the next run), 1 failed."""
+    dest = Path(args.textures_job).expanduser().resolve()
+    inst = Installer()
+    state = {'last': None}
+
+    def say(line):
+        try:
+            print(line, flush=True)
+        except (BrokenPipeError, OSError):     # the game is gone: stop
+            inst.stop()
+
+    def report(pct, text):
+        text = (text or '').splitlines()[0] if text else ''
+        phase = ('VERIFYING' if text.startswith('Checking') else 'EXTRACTING' if text.startswith('Unpacking')
+                 else 'DOWNLOADING' if text.startswith('Downloading') else 'STARTING')
+        pm = max(0, min(1000, int((pct or 0) * 10)))
+        line = 'PROGRESS %d 1000 %s %s' % (pm, phase, text)
+        if line != state['last']:
+            state['last'] = line
+            say(line)
+
+    def watch():
+        while not inst.stopped:
+            if args.cancel and os.path.exists(args.cancel):
+                inst.stop()
+                break
+            if args.parent:
+                try:
+                    os.kill(args.parent, 0)
+                except ProcessLookupError:
+                    inst.stop()
+                    break
+                except OSError:
+                    pass
+            time.sleep(0.5)
+
+    threading.Thread(target=watch, daemon=True).start()
+    try:
+        if not TEXTURES:
+            raise ValueError('This build carries no texture pack list.')
+        if not (dest / 'game_files').is_dir():
+            raise ValueError('No installed game in ' + str(dest) + '.')
+        if textures_installed(dest):
+            say('DONE')
+            return 0
+        need = TEXTURES['unpacked'] + max(p['bytes'] for p in TEXTURES['parts']) + 200_000_000
+        if free_space(dest) < need:
+            raise ValueError('It needs %.1f GB of free space in %s.' % (need / 1e9, dest))
+        (dest / 'data' / 'logs').mkdir(parents=True, exist_ok=True)
+        inst.log_file = (dest / 'data' / 'logs' / time.strftime('textures-%Y%m%d-%H%M%S.log')).open(
+            'w', encoding='utf-8')
+        inst.log('Halo 2 Recomp %s: the hi-res texture pack (revision %s) into %s' % (VERSION, TEXTURES['version'],
+                                                                                     dest))
+        report(0, 'Starting')
+        inst.install_textures(dest, report, 0, 100)
+        inst.log('installed')
+        say('DONE')
+        return 0
+    except InterruptedError:
+        inst.log('stopped')
+        shutil.rmtree(dest / 'textures.new', ignore_errors=True)     # half unpacked: the downloads stay
+        return 2
+    except Exception as e:      # noqa: BLE001 (any failure is shown in the menu)
+        if inst.stopped:
+            shutil.rmtree(dest / 'textures.new', ignore_errors=True)
+            return 2
+        why = str(e).splitlines()[0] if str(e) else type(e).__name__
+        if isinstance(e, (urllib.error.URLError, ConnectionError, TimeoutError)):
+            why = 'No connection to the download server (%s).' % why
+        inst.log('failed: ' + why)
+        say('ERROR ' + why)
+        return 1
+    finally:
+        if args.cancel:
+            try:
+                os.unlink(args.cancel)
+            except OSError:
+                pass
+
+
+def textures_status(args):
+    """--textures-status <folder>: one line, "current", "older", "other" (a folder that is not an official pack)
+    or "none"."""
+    dest = Path(args.textures_status).expanduser().resolve()
+    if not (dest / 'textures').is_dir():
+        print('none')
+    elif textures_installed(dest):
+        print('current')
+    elif textures_older(dest):
+        print('older')
+    else:
+        print('other')
+    return 0
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--install', metavar='FOLDER', help='install without a window (headless)')
@@ -1698,7 +1797,15 @@ def main():
                         '%.1f GB download)' % ((TEXTURES or {}).get('download', 0) / 1e9))
     parser.add_argument('--server', action='store_true', help='the server AppImage\'s Setup')
     parser.add_argument('--service', action='store_true', help='the server package\'s Setup (installs the service)')
+    parser.add_argument('--textures-job', metavar='FOLDER', help=argparse.SUPPRESS)      # the game's F1 menu
+    parser.add_argument('--textures-status', metavar='FOLDER', help=argparse.SUPPRESS)
+    parser.add_argument('--parent', type=int, default=0, help=argparse.SUPPRESS)
+    parser.add_argument('--cancel', help=argparse.SUPPRESS)
     args, _ = parser.parse_known_args()
+    if args.textures_job:
+        return textures_job(args)
+    if args.textures_status:
+        return textures_status(args)
     if args.server or args.service:
         set_mode('service' if args.service else 'server')
     if args.service:

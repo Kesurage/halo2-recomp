@@ -114,6 +114,7 @@ set(H2_GAME_SOURCES
     ${H2_ROOT}/android/app_menu.c
     ${CMAKE_CURRENT_SOURCE_DIR}/app_linux.c
     ${CMAKE_CURRENT_SOURCE_DIR}/linux_menu.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/texture_job_linux.c
     ${CMAKE_CURRENT_SOURCE_DIR}/linux_mouse.c
     ${H2_ROOT}/src/keybinds.c
     ${H2_ROOT}/src/h2_keys.c
