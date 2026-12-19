@@ -1428,8 +1428,11 @@ static unsigned s_tex_lod_extra;
  *     lights and headlights): squeezed about its own centre, so it keeps its
  *     shape and stays on its target, which the wider camera already placed.
  *     Lens flares are 2D sprites with depth testing off; squeezed toward the
- *     screen centre like the HUD, a weapon's glow sat beside the weapon, the
- *     further off the further from the centre (GitHub issue #13);
+ *     screen centre like the HUD, a weapon's glow sat beside the weapon (GitHub issue #13).
+ *     The lens flares (the list's second part and every small alias) are WIDE_KEEP: the game
+ *     sizes them by the widened camera's aspect, so they are round as drawn, and squeezing
+ *     them again made them tall ovals in play (GitHub issue #42; cutscenes, not squeezed, were
+ *     round);
  *   WIDE_SCOPE -- the zoom overlays (scope masks, binoculars): squeezed
  *     about the screen centre like the HUD, which they do not pass as;
  *   WIDE_KEEP -- the box over a vehicle or object to go to (icon_border, stretched into line
@@ -1501,9 +1504,9 @@ static uint8_t wide_kind_of(uint64_t h)
         0xf25c6a41d132cc5cull, 0xf4bd387f553fc2e1ull, 0xf53a8c5baf0ffd78ull };
     size_t i;
     for (i = 0; i < sizeof marker / sizeof marker[0]; i++)
-        if (marker[i] == h) return WIDE_MARKER;
+        if (marker[i] == h) return i < 13 ? WIDE_MARKER : WIDE_KEEP;   /* the 13 HUD markers first, then lens flares */
     for (i = 0; i < sizeof marker_small / sizeof marker_small[0]; i++)
-        if (marker_small[i] == h) return WIDE_MARKER;
+        if (marker_small[i] == h) return WIDE_KEEP;                    /* all of them are lens flares */
     for (i = 0; i < sizeof scope / sizeof scope[0]; i++)
         if (scope[i] == h) return WIDE_SCOPE;
     if (h == keep)
