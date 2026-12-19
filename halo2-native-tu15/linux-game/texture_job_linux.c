@@ -187,12 +187,41 @@ static void fail(const char *why)
     __atomic_store_n(&s_state, TJ_FAILED, __ATOMIC_SEQ_CST);
 }
 
+/* Starts Setup (setup.py) with `args` (NULL-ended, at most 12) and stdin from /dev/null; returns the read end of
+ * its stdout + stderr, or -1 (why: the reason). Shared with update_linux.c. */
+int h2_setup_spawn(char *const args[], pid_t *pid_out, const char **why)
+{
+    char dir[PATH_MAX], setup[PATH_MAX + 32], py[PATH_MAX];
+    char *argv[16];
+    int fds[2], devnull, i, n = 0;
+    posix_spawn_file_actions_t fa;
+    setup_dir(dir, sizeof dir);
+    snprintf(setup, sizeof setup, "%s/setup.py", dir);
+    if (access(setup, R_OK)) { *why = "Setup is missing (start the game from its AppImage)."; return -1; }
+    python_path(py, sizeof py);
+    argv[n++] = py; argv[n++] = "-u"; argv[n++] = setup;
+    for (i = 0; args[i] && n < 15; i++) argv[n++] = args[i];
+    argv[n] = NULL;
+    if (pipe2(fds, O_CLOEXEC)) { *why = "It could not be started."; return -1; }
+    devnull = open("/dev/null", O_RDONLY | O_CLOEXEC);
+    posix_spawn_file_actions_init(&fa);
+    if (devnull >= 0) posix_spawn_file_actions_adddup2(&fa, devnull, 0);
+    posix_spawn_file_actions_adddup2(&fa, fds[1], 1);
+    posix_spawn_file_actions_adddup2(&fa, fds[1], 2);
+    i = posix_spawnp(pid_out, py, &fa, NULL, argv, environ);
+    posix_spawn_file_actions_destroy(&fa);
+    close(fds[1]);
+    if (devnull >= 0) close(devnull);
+    if (i) { close(fds[0]); *why = "It could not be started (no Python)."; return -1; }
+    return fds[0];
+}
+
 void tj_start(const char *root)
 {
-    char dir[PATH_MAX], setup[PATH_MAX + 32], py[PATH_MAX], data[PATH_MAX], parent[24];
-    char *argv[12];
-    int fds[2], devnull;
-    posix_spawn_file_actions_t fa;
+    char data[PATH_MAX], parent[24];
+    char *args[8];
+    const char *why = "";
+    int fd;
     pid_t pid;
     pthread_t th;
     Job *j;
@@ -202,41 +231,27 @@ void tj_start(const char *root)
     s_err[0] = 0; s_phase[0] = 0; s_text[0] = 0; s_pm = -1;
     pthread_mutex_unlock(&s_lock);
     if (!root || !*root) { fail("The game folder was not found."); return; }
-    setup_dir(dir, sizeof dir);
-    snprintf(setup, sizeof setup, "%s/setup.py", dir);
-    if (access(setup, R_OK)) { fail("Setup is missing (start the game from its AppImage)."); return; }
-    python_path(py, sizeof py);
     snprintf(data, sizeof data, "%s/data", root);
     mkdir(data, 0755);
     snprintf(s_flag, sizeof s_flag, "%s/stop-texture-install", data);
     unlink(s_flag);
     snprintf(parent, sizeof parent, "%d", (int)getpid());
-    argv[0] = py; argv[1] = "-u"; argv[2] = setup; argv[3] = "--textures-job"; argv[4] = (char *)root;
-    argv[5] = "--parent"; argv[6] = parent; argv[7] = "--cancel"; argv[8] = s_flag; argv[9] = NULL;
-    if (pipe2(fds, O_CLOEXEC)) { fail("The texture download could not be started."); return; }
-    devnull = open("/dev/null", O_RDONLY | O_CLOEXEC);
-    posix_spawn_file_actions_init(&fa);
-    if (devnull >= 0) posix_spawn_file_actions_adddup2(&fa, devnull, 0);
-    posix_spawn_file_actions_adddup2(&fa, fds[1], 1);
-    posix_spawn_file_actions_adddup2(&fa, fds[1], 2);
-    if (posix_spawnp(&pid, py, &fa, NULL, argv, environ)) {
-        posix_spawn_file_actions_destroy(&fa);
-        close(fds[0]); close(fds[1]);
-        if (devnull >= 0) close(devnull);
-        fail("The texture download could not be started (no Python).");
+    args[0] = "--textures-job"; args[1] = (char *)root; args[2] = "--parent"; args[3] = parent;
+    args[4] = "--cancel"; args[5] = s_flag; args[6] = NULL;
+    if ((fd = h2_setup_spawn(args, &pid, &why)) < 0) {
+        char m[200];
+        snprintf(m, sizeof m, "The texture download: %s", why);
+        fail(m);
         return;
     }
-    posix_spawn_file_actions_destroy(&fa);
-    close(fds[1]);
-    if (devnull >= 0) close(devnull);
     j = (Job *)malloc(sizeof *j);
-    if (!j) { kill(pid, SIGTERM); close(fds[0]); fail("Out of memory."); return; }
-    j->fd = fds[0];
+    if (!j) { kill(pid, SIGTERM); close(fd); fail("Out of memory."); return; }
+    j->fd = fd;
     j->pid = pid;
     __atomic_store_n(&s_state, TJ_RUNNING, __ATOMIC_SEQ_CST);
-    fprintf(stderr, "[TEXTURES] download started (Setup %s, pid %d)\n", setup, (int)pid);
+    fprintf(stderr, "[TEXTURES] download started (Setup, pid %d)\n", (int)pid);
     if (pthread_create(&th, NULL, reader, j)) {
-        kill(pid, SIGTERM); close(fds[0]); free(j);
+        kill(pid, SIGTERM); close(fd); free(j);
         fail("The texture download could not be started.");
         return;
     }

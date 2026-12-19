@@ -34,6 +34,8 @@
 #include "keybinds.h"
 #include "../src/h2_lang.h"     /* T(): the menu's text in the Language setting's language (h2_lang.c) */
 #include "../installer/texture_job.h"  /* the hi-res pack's download from the menu (texture_job_linux.c, #43) */
+#include "update_linux.h"      /* the game's own update from the menu (update_linux.c) */
+#include "../src/version.h"    /* H2N_VERSION */
 #include <dirent.h>
 #include <stddef.h>
 #include <sys/stat.h>
@@ -63,7 +65,7 @@ int halo2_shader_build_status(int *done, int *total);
 void halo2_shader_build_background(void);
 
 /* ---- the rows ---- */
-enum { R_SETTING, R_FULLSCREEN, R_GEAR, R_KEY, R_KEYS_RESET, R_CLOSE, R_QUIT };
+enum { R_SETTING, R_FULLSCREEN, R_GEAR, R_KEY, R_KEYS_RESET, R_CLOSE, R_QUIT, R_UPDATE };
 typedef struct { int kind, setting; } Row;     /* setting: the app_menu setting, or the key action (R_KEY) */
 static Row s_rows[64];
 static int s_nrows;
@@ -250,6 +252,56 @@ static const char *hires_help(void)
     return h;
 }
 
+/* ---- the game's own update (update_linux.c): with a newer release out, a "Game update" row above CLOSE MENU in
+ * every tab downloads it and puts it in place of the AppImage, as the Windows F1 menu's UPDATE ---- */
+static int s_restart_update;    /* the restart prompt (s_quit 4) is the update's, not the language's */
+static int s_quit, s_quit_yes, s_dirty;        /* defined with the menu's state below */
+
+static int update_row_shown(void) { return ul_state() >= UL_AVAILABLE; }
+
+static void update_press(void)
+{
+    char root[2048];
+    int st = ul_state();
+    if (st == UL_RUNNING) {
+        ul_stop();
+        fprintf(stderr, "[UPDATE] stop asked from the F1 menu\n");
+    } else if (st == UL_DONE) {
+        s_quit = 4;                     /* "Restart Halo 2 now to use version X?" */
+        s_quit_yes = 1;
+        s_restart_update = 1;
+    } else {
+        install_root(root, sizeof root);
+        ul_install(root);
+    }
+    s_dirty = 1;
+}
+
+static const char *update_help(void)
+{
+    static char h[700];
+    char ver[32], status[220], m[400];
+    int st = ul_state();
+    ul_version(ver, sizeof ver);
+    if (st == UL_DONE) {
+        snprintf(h, sizeof h, T("Version %s is installed and starts the next time the game starts. Enter, A or a "
+                 "click restarts Halo 2 now (a campaign saves first)."), ver);
+    } else if (st == UL_RUNNING || st == UL_FAILED) {
+        ul_text(status, sizeof status);
+        snprintf(h, sizeof h, "%s%s %s", status, status[0] && status[strlen(status) - 1] != '.' ? "." : "",
+                 T(st == UL_RUNNING ? "Enter, A or a click stops it; the download so far is kept for next time."
+                                    : "Enter, A or a click starts it again; the download so far is kept."));
+    } else if (st == UL_STOPPED) {
+        snprintf(h, sizeof h, "%s", T("Enter, A or a click starts it again; the download so far is kept."));
+    } else {
+        snprintf(m, sizeof m, T("Version %s is available (you have %s)."), ver, H2N_VERSION);
+        snprintf(h, sizeof h, "%s ", m);
+        snprintf(h + strlen(h), sizeof h - strlen(h), T("Enter, A or a click downloads it (%.0f MB) while you play "
+                 "and puts it in place of this AppImage. Saves and settings stay."), ul_mb());
+    }
+    return h;
+}
+
 static void rows_build(void)
 {
     int i;
@@ -281,6 +333,7 @@ static void rows_build(void)
         }
         s_rows[s_nrows++].kind = R_KEYS_RESET;
     }
+    if (update_row_shown()) s_rows[s_nrows++].kind = R_UPDATE;
     s_rows[s_nrows++].kind = R_CLOSE;
     s_rows[s_nrows++].kind = R_QUIT;
 }
@@ -308,6 +361,11 @@ static const Text *row_text_en(int r)
         key.help = help;
         return &key;
     }
+    if (s_rows[r].kind == R_UPDATE) {
+        static Text upd = { "", "Game update", "" };
+        upd.help = update_help();
+        return &upd;
+    }
     return s_rows[r].kind == R_CLOSE ? &T_CLOSE : &T_QUIT;
 }
 
@@ -331,6 +389,13 @@ static void value_text(int r, char *out, size_t n)
     out[0] = 0;
     if (s_rows[r].kind == R_FULLSCREEN) { snprintf(out, n, "%s", app_linux_fullscreen(-1) > 0 ? T("On") : T("Off")); return; }
     if (s_rows[r].kind == R_GEAR) { snprintf(out, n, "%s", app_menu_value("touch_gear") ? T("On") : T("Off")); return; }
+    if (s_rows[r].kind == R_UPDATE) {
+        int st = ul_state();
+        if (st == UL_RUNNING) ul_short(out, n);
+        else snprintf(out, n, "%s", T(st == UL_DONE ? "Restart" : st == UL_FAILED ? "Retry download"
+                                      : st == UL_STOPPED ? "Resume download" : "Update"));
+        return;
+    }
     if (s_rows[r].kind != R_SETTING) return;
     name = app_menu_setting(s_rows[r].setting, &v, &lo, &hi, &step);
     if (!strcmp(name, "hires_textures") && !hires_installed()) {     /* the download's state, short */
@@ -602,8 +667,11 @@ static void draw_prompt_box(int bx, int by, int bw, int bh)
                  "games and servers do not show here. Yes opens UDP port 30740 for the game."), h2_fw_tool());
         text_wrap(bx + U(30), by + U(66), bw - U(60), m, (float)U(17), C_TEXT, U(23), 3);
     } else if (rs) {
-        text_wrap(bx + U(30), by + U(72), bw - U(60), T("Restart Halo 2 now to use the new language?"), (float)U(20),
-                  C_TEXT, U(27), 2);
+        char m[200], ver[32];
+        ul_version(ver, sizeof ver);
+        if (s_restart_update) snprintf(m, sizeof m, T("Restart Halo 2 now to use version %s?"), ver);
+        else snprintf(m, sizeof m, "%s", T("Restart Halo 2 now to use the new language?"));
+        text_wrap(bx + U(30), by + U(72), bw - U(60), m, (float)U(20), C_TEXT, U(27), 2);
     } else if (s_quit_only) {
         const char *m = T("A campaign saves first.");
         text(bx + (bw - text_w(m, (float)U(16))) / 2, by + U(58), m, (float)U(16), C_DIM);
@@ -1050,6 +1118,7 @@ static void close_menu_player(void)
     int lang = app_menu_value("language");
     if (s_open && !s_quit && s_lang_running >= 0 && lang != s_lang_running && lang != s_lang_asked) {
         s_quit = 4;
+        s_restart_update = 0;
         s_quit_yes = 1;
         s_lang_asked = lang;            /* NO: not asked again for this language */
         s_dirty = 1;
@@ -1334,7 +1403,7 @@ static void press(void)
     if (s_quit == 4) {
         if (s_quit_yes) {
             s_restart_wanted = 1;
-            fprintf(stderr, "[MENU] restart confirmed (new language)\n");
+            fprintf(stderr, "[MENU] restart confirmed (%s)\n", s_restart_update ? "game update" : "new language");
             s_quit = 0;
             quit_game();
             return;
@@ -1354,6 +1423,7 @@ static void press(void)
     case R_QUIT: s_quit = 1; s_quit_yes = 0; s_dirty = 1; break;
     case R_KEY: s_listen = 1; s_key_note[0] = 0; s_dirty = 1; break;
     case R_KEYS_RESET: keys_reset(); break;
+    case R_UPDATE: update_press(); break;
     default: change(+1); break;
     }
 }
@@ -1707,6 +1777,13 @@ int linux_menu_event(const SDL_Event *e)
 int vkr_desktop_overlay(uint32_t sw, uint32_t sh, VkrOverlay *o, int max)
 {
     int n = 0;
+    static int asked;
+    if (!asked) {   /* the game's update check, once, at the first frame (Setup asks GitHub in the background) */
+        char root[2048];
+        asked = 1;
+        install_root(root, sizeof root);
+        ul_check(root);
+    }
     pthread_mutex_lock(&s_lock);
     if (s_releasing && !s_open) {   /* the pad may be let go with no event (a disconnect): look again */
         static uint64_t next;
@@ -1746,6 +1823,24 @@ int vkr_desktop_overlay(uint32_t sw, uint32_t sh, VkrOverlay *o, int max)
             s_dirty = 1;
         }
         s_u = u;
+        {   /* the game's update: asked once at the start; its row comes (or goes) and follows the download */
+            static int last_ust = -1;
+            static char ulast[220];
+            char now[220] = "";
+            int ust = ul_state();
+            if (ust == UL_RUNNING) ul_text(now, sizeof now);
+            if (ust != last_ust || strcmp(now, ulast)) {
+                if (s_open && (last_ust >= UL_AVAILABLE) != (ust >= UL_AVAILABLE)) {
+                    int kind = s_sel < s_nrows ? s_rows[s_sel].kind : R_CLOSE, set = s_rows[s_sel].setting, i;
+                    rows_build();
+                    for (i = 0; i < s_nrows; i++)
+                        if (s_rows[i].kind == kind && s_rows[i].setting == set) { s_sel = i; break; }
+                }
+                last_ust = ust;
+                snprintf(ulast, sizeof ulast, "%s", now);
+                s_dirty = 1;
+            }
+        }
         {   /* the texture download moves on: the row and its help follow */
             static int last_st = -1;
             static char last[220];

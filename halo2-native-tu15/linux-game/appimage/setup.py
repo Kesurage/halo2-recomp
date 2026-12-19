@@ -19,6 +19,7 @@ District: halo2_vista builds them on this machine (installer/halo2_vista.cpp), o
 import argparse
 import configparser
 import hashlib
+import json
 import os
 from pathlib import Path
 import queue
@@ -552,9 +553,11 @@ class Installer:
                         if now - last > 0.25 or count == part['bytes']:
                             last = now
                             speed = (count - start_count) / max(0.001, now - start)
+                            unit, div = ('GB', 1e9) if part['bytes'] >= 1e9 else ('MB', 1e6)
                             report(lo + (hi - lo - 1) * count / part['bytes'],
-                                   'Downloading %s: %.2f of %.2f GB (%.1f MB/s)' % (
-                                       part['name'], count / 1e9, part['bytes'] / 1e9, speed / 1e6))
+                                   'Downloading %s: %.*f of %.*f %s (%.1f MB/s)' % (
+                                       part['name'], 2 if div == 1e9 else 0, count / div, 2 if div == 1e9 else 0,
+                                       part['bytes'] / div, unit, speed / 1e6))
         if not self._verify_part(partial, part, report, hi - 1, hi):
             partial.unlink()
             raise ValueError(part['name'] + ' did not download correctly (its check failed). Run Setup again to '
@@ -1785,6 +1788,223 @@ def textures_status(args):
     return 0
 
 
+# ---- the game's own update (the Linux F1 menu, linux-game/update_linux.c), as the Windows game's update check and
+# Halo2 Updater.exe: the newest GitHub release's AppImage replaces the one the game runs from ----
+UPDATE_REPO = 'dalves408/halo2-recomp'
+UPDATE_EVERY = 2 * 60 * 60          # seconds between two looks at GitHub (data/update.ini keeps the last answer)
+
+
+def _version_parts(text):
+    """"v1.2.3" or "1.2" -> (1, 2, 3) / (1, 2, 0)."""
+    nums = [int(n) for n in re.findall(r'\d+', text or '')[:3]]
+    return tuple(nums + [0] * (3 - len(nums)))
+
+
+def _update_ini(dest):
+    return dest / 'data' / 'update.ini'
+
+
+def _update_off(dest):
+    """Why this copy is not updated by the game (None: it is): RecompLauncher looks after it (started by it, or a
+    folder it installed, as the Windows game's upd_launcher_managed), or it is not run from an AppImage."""
+    if os.environ.get('RECOMPLAUNCHER') == '1' or (dest / 'recompdata').is_dir():
+        return 'RecompLauncher updates this copy'
+    if not running_image():
+        return 'not started from its AppImage'
+    return None
+
+
+def _github_json(url):
+    request = urllib.request.Request(url, headers={'User-Agent': 'Halo2-Recomp-Linux-UpdateCheck',
+                                                   'Accept': 'application/vnd.github+json'})
+    with urllib.request.urlopen(request, timeout=10, context=_ssl_context()) as response:
+        return json.loads(response.read(1 << 20).decode('utf-8'))
+
+
+def _latest_release():
+    """{'version', 'name', 'url', 'bytes', 'sha256'} of the newest release's game AppImage for this machine, or None
+    when it has none."""
+    repo = os.environ.get('RECOMP_UPDATE_REPO') or UPDATE_REPO
+    release = _github_json('https://api.github.com/repos/%s/releases/latest' % repo)
+    tag = release.get('tag_name') or ''
+    pattern = re.compile(r'Halo2-Recomp-[0-9.]+-%s\.AppImage' % re.escape(os.uname().machine))
+    assets = release.get('assets') or []
+    for asset in assets:
+        name = asset.get('name') or ''
+        if not pattern.fullmatch(name):
+            continue
+        url = asset.get('browser_download_url') or ''
+        if not url.startswith('https://github.com/%s/releases/download/' % repo):
+            continue
+        digest = asset.get('digest') or ''
+        sha = digest[7:] if digest.startswith('sha256:') else ''
+        if not sha:     # an older release with no digest: its .sha256 file
+            for other in assets:
+                if other.get('name') == name + '.sha256':
+                    request = urllib.request.Request(other.get('browser_download_url') or '',
+                                                     headers={'User-Agent': 'Halo2-Recomp-Linux-UpdateCheck'})
+                    with urllib.request.urlopen(request, timeout=10, context=_ssl_context()) as response:
+                        sha = response.read(4096).decode('ascii', 'replace').split()[0]
+        if not re.fullmatch(r'[0-9a-fA-F]{64}', sha or ''):
+            return None
+        return {'version': tag.lstrip('vV'), 'name': name, 'url': url, 'bytes': int(asset.get('size') or 0),
+                'sha256': sha.lower()}
+    return None
+
+
+def update_check(args):
+    """--update-check <folder>: one line for the game's F1 menu: "AVAILABLE <version> <bytes>", "CURRENT <version>",
+    "OFF <why>" or "FAILED <why>". GitHub is asked at most once every 2 hours (the answer is kept in
+    data/update.ini). RECOMP_UPDATE_REPO=owner/name asks another repository (tests)."""
+    dest = Path(args.update_check).expanduser().resolve()
+    why = _update_off(dest)
+    if why:
+        print('OFF ' + why, flush=True)
+        return 0
+    ini = configparser.ConfigParser(interpolation=None)
+    try:
+        ini.read(_update_ini(dest), encoding='utf-8')
+    except (OSError, configparser.Error):
+        pass
+    sec = ini['update'] if ini.has_section('update') else {}
+    try:
+        then = int(sec.get('last_check', '0'))
+    except ValueError:
+        then = 0
+    now = int(time.time())
+    if not (then > 0 and 0 <= now - then < UPDATE_EVERY and sec.get('repo', '') == (
+            os.environ.get('RECOMP_UPDATE_REPO') or UPDATE_REPO)):
+        try:
+            latest = _latest_release()
+        except Exception as e:      # noqa: BLE001 (offline, GitHub's limit: asked again at the next start)
+            print('FAILED %s' % (str(e).splitlines()[0] if str(e) else type(e).__name__), flush=True)
+            return 0
+        ini['update'] = {'last_check': str(now), 'repo': os.environ.get('RECOMP_UPDATE_REPO') or UPDATE_REPO}
+        if latest:
+            ini['update'].update({k: str(v) for k, v in latest.items()})
+        try:
+            _update_ini(dest).parent.mkdir(parents=True, exist_ok=True)
+            with _update_ini(dest).open('w', encoding='utf-8') as f:
+                ini.write(f)
+        except OSError:
+            pass
+        sec = ini['update']
+    if sec.get('url') and _version_parts(sec.get('version')) > _version_parts(VERSION):
+        print('AVAILABLE %s %s' % (sec.get('version'), sec.get('bytes', '0')), flush=True)
+    else:
+        print('CURRENT %s' % VERSION, flush=True)
+    return 0
+
+
+def _watch(inst, args):
+    """Stops inst when the --cancel file appears or the game (--parent) has ended."""
+    def run():
+        while not inst.stopped:
+            if args.cancel and os.path.exists(args.cancel):
+                inst.stop()
+                break
+            if args.parent:
+                try:
+                    os.kill(args.parent, 0)
+                except ProcessLookupError:
+                    inst.stop()
+                    break
+                except OSError:
+                    pass
+            time.sleep(0.5)
+    threading.Thread(target=run, daemon=True).start()
+
+
+def update_job(args):
+    """--update-job <folder>: downloads the release update_check found (data/update.ini), checks its SHA-256 and
+    that it is an AppImage, and puts it in place of the AppImage the game runs from ($APPIMAGE; the running game
+    keeps the old one open, so the new one starts with the next start). The game files, data/ (saves, settings,
+    keys) and textures/ are not touched. Prints "PROGRESS <permille> 1000 <PHASE> <text>", then "DONE <version>" or
+    "ERROR <why>"; exit 0 done, 2 stopped (the download so far is kept), 1 failed."""
+    dest = Path(args.update_job).expanduser().resolve()
+    inst = Installer()
+    state = {'last': None}
+
+    def say(line):
+        try:
+            print(line, flush=True)
+        except (BrokenPipeError, OSError):
+            inst.stop()
+
+    def report(pct, text):
+        text = (text or '').splitlines()[0] if text else ''
+        phase = 'VERIFYING' if text.startswith('Checking') else 'DOWNLOADING' if text.startswith('Downloading') \
+            else 'STARTING'
+        line = 'PROGRESS %d 1000 %s %s' % (max(0, min(1000, int((pct or 0) * 10))), phase, text)
+        if line != state['last']:
+            state['last'] = line
+            say(line)
+
+    _watch(inst, args)
+    try:
+        why = _update_off(dest)
+        if why:
+            raise ValueError('No update here: %s.' % why)
+        ini = configparser.ConfigParser(interpolation=None)
+        ini.read(_update_ini(dest), encoding='utf-8')
+        sec = ini['update'] if ini.has_section('update') else {}
+        part = {'name': sec.get('name', ''), 'url': sec.get('url', ''), 'sha256': sec.get('sha256', ''),
+                'bytes': int(sec.get('bytes', '0') or 0)}
+        version = sec.get('version', '')
+        if not (part['name'] and part['url'] and part['bytes'] > 0 and _version_parts(version) >
+                _version_parts(VERSION)):
+            raise ValueError('No newer version was found.')
+        image = running_image()
+        if not os.access(image.parent, os.W_OK) or not os.access(image, os.W_OK):
+            raise ValueError('%s cannot be replaced here (no permission to write to %s).' % (image.name,
+                                                                                           image.parent))
+        if free_space(image.parent) < part['bytes'] * 2 + 50_000_000:
+            raise ValueError('It needs %.0f MB of free space in %s.' % (part['bytes'] * 2 / 1e6, image.parent))
+        (dest / 'data' / 'logs').mkdir(parents=True, exist_ok=True)
+        inst.log_file = (dest / 'data' / 'logs' / time.strftime('update-%Y%m%d-%H%M%S.log')).open('w',
+                                                                                                encoding='utf-8')
+        inst.log('Halo 2 Recomp %s: version %s (%s) in place of %s' % (VERSION, version, part['url'], image))
+        report(0, 'Starting')
+        cache = dest / 'data' / 'Downloads'
+        got = inst._download_part(part, cache, report, 0, 98)
+        with got.open('rb') as f:
+            head = f.read(11)
+        if head[:4] != b'\x7fELF' or head[8:11] != b'AI\x02':
+            raise ValueError('The download is not an AppImage.')
+        report(99, 'Checking ' + part['name'])
+        new = image.parent / ('.%s.new' % image.name)
+        shutil.copyfile(got, new)
+        os.chmod(new, (image.stat().st_mode & 0o777) | 0o755)
+        with new.open('rb') as f:
+            os.fsync(f.fileno())
+        if inst.stopped:
+            new.unlink()
+            raise InterruptedError('stopped')
+        os.replace(new, image)          # the running game keeps the old file open
+        shutil.rmtree(got.parent, ignore_errors=True)
+        inst.log('installed: %s is now version %s' % (image, version))
+        say('DONE ' + version)
+        return 0
+    except InterruptedError:
+        inst.log('stopped')
+        return 2
+    except Exception as e:      # noqa: BLE001 (any failure is shown in the menu)
+        if inst.stopped:
+            return 2
+        why = str(e).splitlines()[0] if str(e) else type(e).__name__
+        if isinstance(e, (urllib.error.URLError, ConnectionError, TimeoutError)):
+            why = 'No connection to the download server (%s).' % why
+        inst.log('failed: ' + why)
+        say('ERROR ' + why)
+        return 1
+    finally:
+        if args.cancel:
+            try:
+                os.unlink(args.cancel)
+            except OSError:
+                pass
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--install', metavar='FOLDER', help='install without a window (headless)')
@@ -1799,6 +2019,8 @@ def main():
     parser.add_argument('--service', action='store_true', help='the server package\'s Setup (installs the service)')
     parser.add_argument('--textures-job', metavar='FOLDER', help=argparse.SUPPRESS)      # the game's F1 menu
     parser.add_argument('--textures-status', metavar='FOLDER', help=argparse.SUPPRESS)
+    parser.add_argument('--update-check', metavar='FOLDER', help=argparse.SUPPRESS)      # the game's F1 menu
+    parser.add_argument('--update-job', metavar='FOLDER', help=argparse.SUPPRESS)
     parser.add_argument('--parent', type=int, default=0, help=argparse.SUPPRESS)
     parser.add_argument('--cancel', help=argparse.SUPPRESS)
     args, _ = parser.parse_known_args()
@@ -1806,6 +2028,10 @@ def main():
         return textures_job(args)
     if args.textures_status:
         return textures_status(args)
+    if args.update_check:
+        return update_check(args)
+    if args.update_job:
+        return update_job(args)
     if args.server or args.service:
         set_mode('service' if args.service else 'server')
     if args.service:
