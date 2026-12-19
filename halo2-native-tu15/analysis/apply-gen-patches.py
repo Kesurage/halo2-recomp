@@ -1244,3 +1244,15 @@ for va56 in ("0021F780", "0021F7F0"):
     p56.write_text(s56[:a56] + body + s56[b56:], encoding="utf-8"); print(f"{p56.name}: patched (sound class volume {va56})")
 patch(find("void sub_0021F780(void)\n{"), "#include <math.h>\n",
       "#include <math.h>\n\nextern uint8_t g_h2_snd_cls;\nextern float g_h2_class_db[64];\n", "extern float g_h2_class_db[64];")
+
+# 57. MCC's separate keys (src/h2_keys.c, issue #22): sub_001898A0, the per-player control update, has
+#     sub_001889D0 build the player's control bits in a struct at esp+0x18 (its X/Y tap-or-hold bits at +0x1C/+0x20);
+#     right after that call a hook sets them from the reload, action, switch weapon and dual wield keys, and steps
+#     the zoom level (ebp, the player's control entry, +0x2E) for zoom out and Hold zoom.
+patch(find("void sub_001898A0(void)\n{"),
+      "loc_0018990B: ;\n    eax = MEM32(esi + 0x24);\n",
+      "loc_0018990B: ;\n"
+      "    { extern void h2_keys_controls(uint32_t ctl, uint32_t pc);\n"
+      "      h2_keys_controls(esp + 0x18, ebp); }   /* MCC keys (hand hook, src/h2_keys.c) */\n"
+      "    eax = MEM32(esi + 0x24);\n",
+      "h2_keys_controls(esp + 0x18, ebp);")

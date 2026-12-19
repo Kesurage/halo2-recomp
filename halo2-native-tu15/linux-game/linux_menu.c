@@ -105,6 +105,11 @@ static const Text TEXTS[] = {
       "games (controller only there)." },
     { "mouse_sens", "Mouse sensitivity", "How far the view turns for each movement of the mouse." },
     { "mouse_invert", "Invert mouse", "Moving the mouse up looks down." },
+    { "crouch_toggle", "Crouch",
+      "Hold crouches while the crouch key is down. Toggle crouches at one press and stands up at the next." },
+    { "zoom_hold", "Zoom",
+      "Toggle zooms in a step at each press of the zoom key, as Halo 2 does. Hold zooms in while the key is down and "
+      "back out when you let go." },
     { "vibration", "Controller vibration",
       "Lets the controllers rumble. Off keeps every controller still, also one left plugged in while you play with "
       "the mouse." },
@@ -130,7 +135,7 @@ static const char *const TAB_ROWS[TAB_COUNT][8] = {
     { "hires_textures", "anisotropy", "smooth_motion", "motion_blur", "draw_distance" },
     { "fov", "center_crosshair", "button_prompts", "language", "public_server", "*gear" },
     { "speakers", "reverb", "vol_master", "vol_music", "vol_dialogue", "vol_effects", "vol_ambient" },
-    { "vibration", "mouse_aim", "mouse_sens", "mouse_invert" },
+    { "vibration", "mouse_aim", "mouse_sens", "mouse_invert", "crouch_toggle", "zoom_hold" },
 };
 static const int PROMPT_ORDER[] = { 0, 1, 2, 5, 3, 6, 4 };
 static const char *const PROMPT_NAMES[] = { "Match device", "Xbox", "PlayStation 4", "Switch Pro", "Keyboard",
@@ -263,6 +268,8 @@ static void value_text(int r, char *out, size_t n)
     else if (!strcmp(name, "draw_distance") || !strcmp(name, "mouse_sens") || !strncmp(name, "vol_", 4))
         snprintf(out, n, "%d%%", v);
     else if (!strcmp(name, "speakers")) snprintf(out, n, "%s", T(v ? "Headphones (3D)" : "Stereo"));
+    else if (!strcmp(name, "crouch_toggle")) snprintf(out, n, "%s", T(v ? "Toggle" : "Hold"));
+    else if (!strcmp(name, "zoom_hold")) snprintf(out, n, "%s", T(v ? "Hold" : "Toggle"));
     else if (!strcmp(name, "button_prompts")) snprintf(out, n, "%s", v >= 0 && v <= 6 ? T(PROMPT_NAMES[v]) : "?");
     else if (!strcmp(name, "language")) snprintf(out, n, "%s", v >= 0 && v <= 7 ? LANG_NAMES[v] : "?");
     else if (lo == 0 && hi == 1) snprintf(out, n, "%s", v ? T("On") : T("Off"));

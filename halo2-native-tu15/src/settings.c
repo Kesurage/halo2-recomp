@@ -89,6 +89,8 @@ void halo2_settings_defaults(Halo2Settings *s)
     s->mouse_sens = 100;
     s->mouse_invert = 0;
     s->vibration = 1;
+    s->crouch_toggle = 0;
+    s->zoom_hold = 0;
     s->frame_rate = 0;     /* Auto */
     s->smooth_motion = 1;  /* on */
     s->syslink_consoles = 0;   /* recomp players */
@@ -200,6 +202,8 @@ int halo2_settings_load(Halo2Settings *s)
     s->mouse_sens = clamp_sens(cfg_get_input("mouse_sens", 100, path));
     s->mouse_invert = cfg_get_input("mouse_invert", 0, path) != 0;
     s->vibration = cfg_get_input("vibration", 1, path) != 0;
+    s->crouch_toggle = cfg_get_input("crouch_toggle", 0, path) != 0;
+    s->zoom_hold = cfg_get_input("zoom_hold", 0, path) != 0;
     s->frame_rate = cfg_get("frame_rate", 0, path);
     if (s->frame_rate < 0 || s->frame_rate > 2) s->frame_rate = 0;
     s->smooth_motion = cfg_get("smooth_motion", 1, path) != 0;
@@ -270,6 +274,8 @@ int halo2_settings_save(const Halo2Settings *s)
     cfg_put_in("input", "mouse_sens", clamp_sens(s->mouse_sens), path);
     cfg_put_in("input", "mouse_invert", s->mouse_invert ? 1 : 0, path);
     cfg_put_in("input", "vibration", s->vibration ? 1 : 0, path);
+    cfg_put_in("input", "crouch_toggle", s->crouch_toggle ? 1 : 0, path);
+    cfg_put_in("input", "zoom_hold", s->zoom_hold ? 1 : 0, path);
     cfg_put_in("audio", "master", clamp_vol(s->vol_master), path);
     cfg_put_in("audio", "music", clamp_vol(s->vol_music), path);
     cfg_put_in("audio", "dialogue", clamp_vol(s->vol_dialogue), path);
@@ -581,6 +587,8 @@ int halo2_settings_apply(const Halo2Settings *s, int save)
     t.mouse_sens = clamp_sens(t.mouse_sens);
     t.mouse_invert = t.mouse_invert ? 1 : 0;
     t.vibration = t.vibration ? 1 : 0;
+    t.crouch_toggle = t.crouch_toggle ? 1 : 0;
+    t.zoom_hold = t.zoom_hold ? 1 : 0;
     if (t.frame_rate < 0 || t.frame_rate > 2) t.frame_rate = 0;
     t.smooth_motion = t.smooth_motion ? 1 : 0;
     t.fov = clamp_fov(t.fov);

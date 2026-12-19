@@ -58,6 +58,8 @@ extern void xbox_InputSetMouseKeys(int on);
 extern int  xbox_FramebufferKeyDown(int vk);
 extern int  nat_live_match_recent(unsigned ms);
 extern int  nvlink_kai_playing(unsigned ms);   /* kernel/nvnet_link.h */
+void h2_keys_pad(unsigned short *buttons, unsigned char *analog, int mouse_keys);   /* h2_keys.c */
+void h2_keys_reload(void);
 
 #define TURN_FROM_CONTROL_UPDATE 0x00189BF3u    /* return address of the look-stick call */
 /* One count turns 0.066 degrees at 100% (Half-Life's 0.022 x 3, as
@@ -139,6 +141,11 @@ void h2_mouse_live_menu(int live)
 
 void h2_mouse_pad_end(unsigned short *buttons, unsigned char *analog)
 {
+#ifndef H2_DOWNLOADER
+    /* The grenade and left weapon keys (h2_keys.c); s_inited: the game, not the downloader. */
+    if (s_inited && !halo2_overlay_active())
+        h2_keys_pad(buttons, analog, s_active && in_play());
+#endif
     if (!s_active || in_play())
         return;
     if (xbox_FramebufferKeyDown(VK_LBUTTON)) *buttons |= 0x0010;      /* XBOX_GAMEPAD_START */
@@ -297,6 +304,9 @@ void h2_mouse_binds_changed(void)
     h2_data_path(root, "keymap.ini", km, sizeof km);
     _putenv_s("RECOMP_KEYMAP", km);
     xbox_InputKeymapReload();
+#ifndef H2_DOWNLOADER
+    h2_keys_reload();
+#endif
 }
 
 void h2_mouse_init(void)

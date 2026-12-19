@@ -71,9 +71,10 @@ void ui_update_banner(HDC dc, const UiFonts *f, const RECT *r, const char *text,
 
 /* The controls page. Rows 0..kb_action_count-1 are actions (columns 0..2 are
  * key slots); the next UI_MOUSE_ROWS are the mouse settings. */
-#define UI_MOUSE_ROWS 3
+#define UI_MOUSE_ROWS 5
 #define UI_HIT_PREV  (-1)            /* a setting's "<" */
 #define UI_HIT_NEXT  (-2)            /* a setting's ">" */
+#define UI_HIT_BUTTON (-3)           /* the button row (UiControls.button) */
 typedef struct { int row, col; RECT r; } UiHit;
 typedef struct {
     const KbMap *map;
@@ -83,6 +84,7 @@ typedef struct {
     const char *opt_label[UI_MOUSE_ROWS];
     const char *opt_val[UI_MOUSE_ROWS];
     int opt_flags[UI_MOUSE_ROWS];    /* UI_ROW_* */
+    const char *button;              /* a button under the mouse rows (row kb_action_count + UI_MOUSE_ROWS); NULL: none */
 } UiControls;
 int ui_controls_rows(void);
 int ui_controls(HDC dc, const UiFonts *f, const RECT *area, const UiControls *c, UiHit *hits, int max);

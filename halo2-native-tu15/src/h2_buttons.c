@@ -2,7 +2,7 @@
  * h2_buttons.c -- button prompts for the device in use (GitHub issue #29).
  *
  * The game draws its button icons ("Press <A> to ...") as characters of its own fonts, in the private-use
- * range; the strings' U+E44x tokens resolve to them through the control layout. Seen on hpvictus 2026-12-14
+ * range; the strings' U+E44x tokens resolve to them through the control layout. Seen on a test PC 2026-12-14
  * (data\buttons.dump):
  *   U+E100 A, E101 B, E102 X, E103 Y (round, 16x18), E104 black, E105 white (16x18),
  *   E106 left trigger, E107 right trigger (45x19: a pair of triggers, one lit), E10C start, E10D back (16x18),
@@ -103,6 +103,17 @@ void h2_btn_char(uint32_t ch, uint32_t font)
     static DWORD s_tick;
     int st = style_now();
     DWORD now = GetTickCount();
+#ifndef H2_DOWNLOADER
+    {   /* the keyboard prompts' keys follow the hand (h2_keys.c: the left trigger is the grenade or the left weapon) */
+        extern long h2_keys_prompt_gen(void);
+        static long gen = -1;
+        long g = h2_keys_prompt_gen();
+        if (g != gen) {
+            gen = g;
+            if (st == ST_KEY && st == s_style_drawn) glyph_cache_flush();
+        }
+    }
+#endif
     if (st != s_style_drawn) {
         s_style_drawn = st;
         glyph_cache_flush();
@@ -399,6 +410,7 @@ int h2_btn_key_label(int control, char *out, size_t n)
         { "lcontrol", "CTL" }, { "rcontrol", "CTL" }, { "control", "CTL" }, { "lctrl", "CTL" }, { "rctrl", "CTL" },
         { "lalt", "ALT" }, { "ralt", "ALT" }, { "alt", "ALT" }, { "mouse1", "M1" }, { "mouse2", "M2" },
         { "mouse3", "M3" }, { "mouse4", "M4" }, { "mouse5", "M5" }, { "wheelup", "WHU" }, { "wheeldown", "WHD" },
+        { "mwheelup", "WHU" }, { "mwheeldown", "WHD" },
         { "capslock", "CAP" }, { "insert", "INS" }, { "delete", "DEL" }, { "home", "HOM" }, { "end", "END" },
         { "pageup", "PGU" }, { "pagedown", "PGD" }, { "up", "UP" }, { "down", "DN" }, { "left", "LT" },
         { "right", "RT" },
@@ -408,11 +420,20 @@ int h2_btn_key_label(int control, char *out, size_t n)
     size_t i;
     if (control < 0)
         return 0;
-    memset(&b, 0, sizeof b);
-    xbox_InputKeyboardBindings(&b);
-    if (!b.count[control])
-        return 0;
-    name = xbox_InputMap_KeyName(b.key[control][0]);
+    name = NULL;
+#ifndef H2_DOWNLOADER
+    {   /* X, Y and the left trigger: the keys that do their job on the keyboard (h2_keys.c, MCC's layout) */
+        extern const char *h2_keys_prompt_key(int which);
+        name = h2_keys_prompt_key(control == INPUT_X ? 0 : control == INPUT_Y ? 1 : control == INPUT_LEFT_TRIGGER ? 2 : -1);
+    }
+#endif
+    if (!name) {
+        memset(&b, 0, sizeof b);
+        xbox_InputKeyboardBindings(&b);
+        if (!b.count[control])
+            return 0;
+        name = xbox_InputMap_KeyName(b.key[control][0]);
+    }
     if (!name || !*name)
         return 0;
     for (i = 0; i < sizeof shorts / sizeof shorts[0]; i++)

@@ -33,6 +33,8 @@ extern int halo2_overlay_active(void);                  /* android/app_menu.c */
 extern int halo2_in_play(void);                         /* linux-server/server_stubs.c */
 extern volatile int32_t g_h2_input_kind;                /* overrides/xinput_device.c: 3 keyboard and mouse */
 int linux_menu_open(void);                              /* linux_menu.c */
+void h2_keys_pad(unsigned short *buttons, unsigned char *analog, int mouse_keys);   /* src/h2_keys.c */
+void h2_keys_reload(void);
 
 #define VK_LBUTTON 0x01
 #define VK_RBUTTON 0x02
@@ -85,9 +87,12 @@ void h2_mouse_pad_begin(void)
     xbox_InputSetMouseKeys(s_capture);
 }
 
-/* after the pads: outside play left click is START, right click B (h2_mouse.c) */
+/* after the pads: the grenade and left weapon keys (src/h2_keys.c); outside play left click is START, right click B
+ * (h2_mouse.c) */
 void h2_mouse_pad_end(unsigned short *buttons, unsigned char *analog)
 {
+    if (!halo2_overlay_active() && !linux_menu_open())
+        h2_keys_pad(buttons, analog, s_active && halo2_in_play());
     if (!s_active || halo2_in_play())
         return;
     if (xbox_FramebufferKeyDown(VK_LBUTTON)) *buttons |= 0x0010;      /* XBOX_GAMEPAD_START */
@@ -170,7 +175,7 @@ void linux_mouse_tick(SDL_Window *w)
 /* ---- the keys ---- */
 /* The PC game's keymap.ini (the install's defaults), as Config.exe and the F1 menu know it. */
 static const char DEFAULT_KEYMAP[] =
-    "; Halo 2 keyboard and mouse layout: the defaults (the PC game's). Your own copy, from the settings menu's\n"
+    "; Halo 2 keyboard and mouse layout: the defaults (Halo MCC's Halo 2 on PC). Your own copy, from the settings menu's\n"
     "; key rows, is data/keymap.ini. Up to four keys per Xbox controller input, comma separated; \"none\" leaves\n"
     "; it unbound. Mouse buttons and the wheel count only while Mouse aim is on.\n"
     "; Fixed keys: Esc = quit prompt, F1 = settings, F11 or Alt+Enter = full screen. With mouse aim on, outside\n"
@@ -178,12 +183,20 @@ static const char DEFAULT_KEYMAP[] =
     "\n[keys]\n"
     "left_stick_up    = W\nleft_stick_down  = S\nleft_stick_left  = A\nleft_stick_right = D\n"
     "right_stick_up    = I\nright_stick_down  = K\nright_stick_left  = J\nright_stick_right = L\n"
-    "a = space\nb = F, backspace\nx = E\ny = Q, mwheelup, mwheeldown\n"
-    "right_trigger = mouse1\nleft_trigger  = mouse2, tab\n"
-    "left_thumb  = lshift\nright_thumb = Z, mouse3\n"
-    "white = X\nblack = capslock, mouse4\n"
-    "back  = C\nstart = enter\n"
-    "dpad_up    = up\ndpad_down  = down\ndpad_left  = left\ndpad_right = right\n";
+    "a = space\nb = Q, backspace\nx = none\ny = mwheelup\n"
+    "right_trigger = mouse1\nleft_trigger  = none\n"
+    "left_thumb  = lctrl\nright_thumb = mouse2, Z\n"
+    "white = 4\nblack = 2\n"
+    "back  = tab\nstart = enter\n"
+    "dpad_up    = up\ndpad_down  = down\ndpad_left  = left\ndpad_right = right\n"
+    "\n[game]\n"
+    "; grenade throws a grenade (not while dual wielding), left_weapon fires the left weapon (only while dual\n"
+    "; wielding): Halo 2's left trigger does both, these let them be different keys. left_weapon may share a key\n"
+    "; with Zoom (right_thumb) or grenade. In a vehicle both are its left trigger (boost, the Banshee's bomb).\n"
+    "grenade     = F\nleft_weapon = mouse2\n"
+    "; MCC's separate keys for Halo 2's tap or hold of X and Y: reload never picks anything up, action never reloads,\n"
+    "; switch_weapon never dual wields, dual_wield never switches; zoom_out steps one zoom level back.\n"
+    "reload        = R\naction        = E\nswitch_weapon = 1\ndual_wield    = C\nzoom_out      = X\n";
 
 static void install_dir(char *out, size_t n)
 {
@@ -233,6 +246,7 @@ void linux_keys_changed(void)
 {
     keymap_point();
     xbox_InputKeymapReload();
+    h2_keys_reload();
 }
 
 

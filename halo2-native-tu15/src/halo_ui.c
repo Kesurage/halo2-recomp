@@ -471,9 +471,9 @@ static void action_label(HDC dc, const UiFonts *f, const RECT *r, const KbAction
 int ui_controls(HDC dc, const UiFonts *f, const RECT *area, const UiControls *c, UiHit *hits, int max)
 {
     /* Left column: Movement, Look, Combat. Right column: Actions, Menus, Mouse. */
-    int split = 14, nh = 0, col, gap = ui_px(f, 28);
+    int split = 17, nh = 0, col, gap = ui_px(f, 28);
     int cw = (area->right - area->left - gap) / 2;
-    int rows_l = split + 3, rows_r = (kb_action_count - split) + UI_MOUSE_ROWS + 3;
+    int rows_l = split + 3, rows_r = (kb_action_count - split) + UI_MOUSE_ROWS + 3 + (c->button ? 1 : 0);
     int units = rows_l > rows_r ? rows_l : rows_r;
     int rh = (area->bottom - area->top) / units;
     if (rh > ui_px(f, 30)) rh = ui_px(f, 30);
@@ -528,6 +528,13 @@ int ui_controls(HDC dc, const UiFonts *f, const RECT *area, const UiControls *c,
                     hits[nh].row = id; hits[nh].col = UI_HIT_NEXT; hits[nh].r = r; nh++;
                 }
                 y += rh;
+            }
+            if (c->button) {
+                RECT b;
+                int id = kb_action_count + UI_MOUSE_ROWS;
+                SetRect(&b, x0 + labw, y + ui_px(f, 2), x1, y + rh - ui_px(f, 3));
+                ui_button(dc, f, &b, c->button, c->sel_row == id, c->hover_row == id);
+                if (hits && nh < max) { hits[nh].row = id; hits[nh].col = UI_HIT_BUTTON; hits[nh].r = b; nh++; }
             }
         }
     }

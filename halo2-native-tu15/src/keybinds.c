@@ -18,6 +18,8 @@ static const char *const k_control[KB_NCTRL] = {
     "left_trigger", "right_trigger",
     "left_stick_up", "left_stick_down", "left_stick_left", "left_stick_right",
     "right_stick_up", "right_stick_down", "right_stick_left", "right_stick_right",
+    "grenade", "left_weapon",       /* the game's own ([game] section; h2_keys.c) */
+    "reload", "action", "switch_weapon", "dual_wield", "zoom_out",
 };
 
 /* After the Halo 2 for Windows manual's "Keyboard controls". */
@@ -31,15 +33,20 @@ const KbAction kb_actions[] = {
     { NULL,       "Look left",             NULL, 0, 22 },
     { NULL,       "Look right",            NULL, 0, 23 },
     { "Combat",   "Fire weapon",           "right weapon", 0, 15 },
-    { NULL,       "Throw grenade",         "left weapon", 1, 14 },
+    { NULL,       "Throw grenade",         NULL, 1, KB_GRENADE },
+    { NULL,       "Fire left weapon",      "dual wield", 0, KB_LEFTGUN },
     { NULL,       "Switch grenade",        NULL, 0, 12 },
     { NULL,       "Melee attack",          NULL, 0, 9 },
-    { NULL,       "Reload / pick up (hold)", NULL, 0, 10 },
-    { NULL,       "Switch weapon",         "hold to dual", 0, 11 },
+    { NULL,       "Reload",                NULL, 0, KB_RELOAD },
+    { NULL,       "Switch weapon",         NULL, 0, KB_SWITCH },
+    { NULL,       "Dual wield",            NULL, 1, KB_DUAL },
+    { NULL,       "Next weapon",           "hold to dual", 0, 11 },
     { "Actions",  "Jump",                  NULL, 0, 8 },
     { NULL,       "Crouch",                NULL, 0, 6 },
+    { NULL,       "Action / pick up",      NULL, 0, KB_ACTION },
     { NULL,       "Flashlight",            NULL, 0, 13 },
-    { NULL,       "Zoom",                  NULL, 0, 7 },
+    { NULL,       "Zoom in",               NULL, 0, 7 },
+    { NULL,       "Zoom out",              NULL, 0, KB_ZOOMOUT },
     { NULL,       "Multiplayer score",     NULL, 0, 5 },
     { NULL,       "Pause",                 NULL, 0, 4 },
     { "Menus",    "Menu up",               NULL, 0, 0 },
@@ -67,23 +74,26 @@ static int control_ix(const char *name)
     return -1;
 }
 
-static int read_map(const char *path, KbMap *m)
+/* seen (may be NULL): bit 0 a grenade line, bit 1 a left_trigger line */
+static int read_map(const char *path, KbMap *m, int *seen)
 {
     FILE *f = fopen(path, "r");
     char line[512];
     int in_keys = 0;
+    if (seen) *seen = 0;
     if (!f) return 0;
     while (fgets(line, sizeof line, f)) {
         char *p = line, *eq, *tok, *ctx = NULL, *name;
         int c;
         trim(&p);
         if (!*p || *p == ';' || *p == '#') continue;
-        if (*p == '[') { in_keys = !_strnicmp(p, "[keys]", 6); continue; }
+        if (*p == '[') { in_keys = !_strnicmp(p, "[keys]", 6) ? 1 : !_strnicmp(p, "[game]", 6) ? 2 : 0; continue; }
         if (!in_keys || !(eq = strchr(p, '='))) continue;
         *eq = 0;
         name = p;
         trim(&name);
-        if ((c = control_ix(name)) < 0) continue;
+        if ((c = control_ix(name)) < 0 || (in_keys == 2) != (c >= KB_NXBOX)) continue;
+        if (seen) *seen |= c == KB_GRENADE ? 1 : c == 14 ? 2 : c == KB_RELOAD ? 4 : 0;
         m->count[c] = 0;
         p = eq + 1;
         for (tok = strtok_s(p, ",", &ctx); tok; tok = strtok_s(NULL, ",", &ctx)) {
@@ -97,22 +107,77 @@ static int read_map(const char *path, KbMap *m)
     return 1;
 }
 
+/* A key map from before the grenade and left weapon keys (a left_trigger line, no grenade line): its left
+ * trigger keys threw grenades and fired the left weapon, so they now do both. Returns 1 when it moved them. */
+static int migrate(KbMap *m, int seen)
+{
+    if ((seen & 1) || !(seen & 2)) return 0;
+    memcpy(m->key[KB_GRENADE], m->key[14], sizeof m->key[14]);
+    memcpy(m->key[KB_LEFTGUN], m->key[14], sizeof m->key[14]);
+    m->count[KB_GRENADE] = m->count[KB_LEFTGUN] = m->count[14];
+    m->count[14] = 0;
+    return 1;
+}
+
+static int same_keys(const KbMap *m, int c, const char *const *keys, int n)
+{
+    int k;
+    if (m->count[c] != n) return 0;
+    for (k = 0; k < n; k++)
+        if (_stricmp(m->key[c][k], keys[k])) return 0;
+    return 1;
+}
+
+/* A key map from before MCC's separate keys (no reload line): Reload, Action, Switch weapon, Dual wield and Zoom out
+ * come from the defaults. The old defaults on X (R, E) and Y (1, C, wheel) move off them, so those keys do only their
+ * MCC job; a player's own X and Y keys stay (they keep Halo 2's tap-or-hold). A default key that the player's file
+ * has on another control is left out, so no key does two jobs. Returns 1 when it changed the map. */
+static int migrate_mcc(KbMap *m, const KbMap *def, int seen)
+{
+    static const char *const OLD_X[] = { "R", "E" }, *const OLD_Y[] = { "1", "C", "mwheelup" };
+    int t, k, c, j;
+    if (seen & 4) return 0;
+    if (same_keys(m, 10, OLD_X, 2)) m->count[10] = 0;
+    if (same_keys(m, 11, OLD_Y, 3)) { m->count[11] = 1; strncpy_s(m->key[11][0], sizeof m->key[11][0], "mwheelup", _TRUNCATE); }
+    for (t = KB_RELOAD; t <= KB_ZOOMOUT; t++) {
+        m->count[t] = 0;
+        for (k = 0; k < def->count[t]; k++) {
+            int used = 0;
+            for (c = 0; c < KB_RELOAD && !used; c++)
+                for (j = 0; j < m->count[c]; j++)
+                    if (!_stricmp(m->key[c][j], def->key[t][k])) used = 1;
+            if (!used) strncpy_s(m->key[t][m->count[t]++], sizeof m->key[t][0], def->key[t][k], _TRUNCATE);
+        }
+    }
+    return 1;
+}
+
 int kb_load_defaults(const char *root, KbMap *m)
 {
     char path[MAX_PATH];
+    int seen = 0, r;
     memset(m, 0, sizeof *m);
     snprintf(path, sizeof path, "%s\\keymap.ini", root);
-    return read_map(path, m);
+    r = read_map(path, m, &seen);
+    migrate(m, seen);
+    return r;
 }
 
 int kb_load(const char *root, KbMap *m)
 {
     char path[MAX_PATH];
+    int seen = 0;
     /* The defaults first, so a control the player's file leaves out keeps them. */
     kb_load_defaults(root, m);
+    static KbMap def;
+    int r;
     h2_data_path(root, "keymap.ini", path, sizeof path);
-    read_map(path, m);
-    return 1;
+    def = *m;
+    if (!read_map(path, m, &seen))
+        return 1;
+    r = migrate(m, seen);
+    r |= migrate_mcc(m, &def, seen);
+    return r ? 2 : 1;
 }
 
 int kb_save(const char *root, const KbMap *m)
@@ -129,6 +194,9 @@ int kb_save(const char *root, const KbMap *m)
                "; Up to four keys per Xbox controller input, comma separated; \"none\" leaves\n"
                "; it unbound. Mouse buttons and the wheel count only while Mouse aim is on.\n\n[keys]\n");
     for (c = 0; c < KB_NCTRL; c++) {
+        if (c == KB_NXBOX)
+            fprintf(f, "\n[game]\n; grenade throws only while not dual wielding, left_weapon fires only while dual wielding;\n"
+                       "; reload, action, switch_weapon, dual_wield and zoom_out each do only their own job (as in MCC)\n");
         fprintf(f, "%s = ", k_control[c]);
         if (!m->count[c]) fprintf(f, "none");
         for (k = 0; k < m->count[c]; k++) fprintf(f, "%s%s", k ? ", " : "", m->key[c][k]);
@@ -144,6 +212,13 @@ const char *kb_slot(const KbMap *m, int action, int slot)
     if (action < 0 || action >= kb_action_count || slot < 0 || slot >= KB_MAXKEYS) return NULL;
     c = kb_actions[action].ctrl;
     return slot < m->count[c] ? m->key[c][slot] : NULL;
+}
+
+int kb_may_share(int a, int b)
+{
+    if (a == b) return 0;
+    if (a == KB_LEFTGUN) a = b, b = KB_LEFTGUN;
+    return b == KB_LEFTGUN && (a == 7 || a == KB_GRENADE);   /* 7: right_thumb, Zoom */
 }
 
 static void remove_at(KbMap *m, int c, int k)
@@ -166,10 +241,11 @@ int kb_bind(KbMap *m, int action, int slot, const char *name)
     int c, k, from = -1, i, target;
     if (action < 0 || action >= kb_action_count || !name || !*name) return -1;
     target = kb_actions[action].ctrl;
-    /* Off every control first (the same key twice on one action included). */
+    /* Off every control first (the same key twice on one action included),
+     * but the left weapon key may share with Zoom or the grenade key. */
     for (c = 0; c < KB_NCTRL; c++)
         for (k = 0; k < m->count[c]; k++)
-            if (!_stricmp(m->key[c][k], name)) {
+            if (!_stricmp(m->key[c][k], name) && !kb_may_share(c, target)) {
                 if (c != target)
                     for (i = 0; i < kb_action_count; i++)
                         if (kb_actions[i].ctrl == c) { from = i; break; }

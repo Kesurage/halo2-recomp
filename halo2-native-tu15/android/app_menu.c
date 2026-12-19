@@ -68,7 +68,7 @@ typedef struct { const char *name; int value, lo, hi, step; } Setting;
 enum { S_RES, S_FPS, S_SHOWFPS, S_HIRES, S_FOV, S_CROSS, S_BLUR, S_CUT, S_BOT, S_SHARE, S_LANG, S_PUBLIC,
        S_TOUCH, S_TOUCH_ALPHA, S_TOUCH_SIZE, S_TOUCH_LOOK, S_COUNT, S_ASKED = S_COUNT, S_GEAR, S_HINT,
        S_MOUSE, S_MSENS, S_MINV, S_DRAW, S_PROMPTS, S_SMOOTH, S_ANISO,
-       S_SPEAKERS, S_REVERB, S_VMASTER, S_VMUSIC, S_VDIALOGUE, S_VEFFECTS, S_VAMBIENT, S_VIBRATION, S_ALL };
+       S_SPEAKERS, S_REVERB, S_VMASTER, S_VMUSIC, S_VDIALOGUE, S_VEFFECTS, S_VAMBIENT, S_VIBRATION, S_CROUCH, S_ZOOM, S_ALL };
 /* vibration (the user, 2026-12-17; the PC's Controller vibration, #36): 0 keeps every pad still
  * (overrides/xinput_device.c g_h2_vibration_off, which the Linux game builds too). */
 /* The Linux game's AUDIO tab (the user, 2026-12-17; the PC's AUDIO tab, settings_table.json): speakers (0 stereo,
@@ -121,6 +121,8 @@ static Setting s_set[S_ALL] = {
     { "vol_effects", 100, 0, 100, 10 },
     { "vol_ambient", 100, 0, 100, 10 },
     { "vibration", 1, 0, 1, 1 },
+    { "crouch_toggle", 0, 0, 1, 1 },    /* the keyboard's crouch keys: 0 hold, 1 toggle (h2_keys.c) */
+    { "zoom_hold", 0, 0, 1, 1 },        /* the keyboard's zoom keys: 0 step in (Halo 2), 1 zoom while held */
 };
 static volatile int s_res_pending;              /* scale x100, 0 = none: made by app_menu_frame */
 static volatile int s_hires_pending;            /* 1 off, 2 on: made by app_menu_frame */

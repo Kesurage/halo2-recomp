@@ -3,7 +3,7 @@
 #define H2_SETTINGS_TABLE_H
 
 enum { SU_TAB_DISPLAY, SU_TAB_GRAPHICS, SU_TAB_GAMEPLAY, SU_TAB_NETWORK, SU_TAB_AUDIO, SU_TAB_CONTROLS, SU_TAB_COUNT };
-enum { SU_SCALE, SU_FULLSCREEN, SU_VSYNC, SU_FRAME_RATE, SU_WIDESCREEN, SU_AA, SU_ANISOTROPY, SU_HIRES, SU_SMOOTH, SU_MOTION_BLUR, SU_DRAW_DISTANCE, SU_FOV, SU_CROSSHAIR, SU_BUTTON_PROMPTS, SU_LANGUAGE, SU_XLINKKAI, SU_PUBLIC_SERVER, SU_SYSLINK, SU_SPEAKERS, SU_REVERB, SU_VOL_MASTER, SU_VOL_MUSIC, SU_VOL_DIALOGUE, SU_VOL_EFFECTS, SU_VOL_AMBIENT, SU_MOUSE_AIM, SU_MOUSE_SENS, SU_MOUSE_INVERT, SU_VIBRATION, SU_COUNT };
+enum { SU_SCALE, SU_FULLSCREEN, SU_VSYNC, SU_FRAME_RATE, SU_WIDESCREEN, SU_AA, SU_ANISOTROPY, SU_HIRES, SU_SMOOTH, SU_MOTION_BLUR, SU_DRAW_DISTANCE, SU_FOV, SU_CROSSHAIR, SU_BUTTON_PROMPTS, SU_LANGUAGE, SU_XLINKKAI, SU_PUBLIC_SERVER, SU_SYSLINK, SU_SPEAKERS, SU_REVERB, SU_VOL_MASTER, SU_VOL_MUSIC, SU_VOL_DIALOGUE, SU_VOL_EFFECTS, SU_VOL_AMBIENT, SU_MOUSE_AIM, SU_MOUSE_SENS, SU_MOUSE_INVERT, SU_CROUCH_TOGGLE, SU_ZOOM_HOLD, SU_VIBRATION, SU_COUNT };
 
 #endif
 
@@ -64,6 +64,10 @@ static const char *const su_txt_mouse_sens[] = { "25%", "50%", "75%", "100%", "1
 static const int su_val_mouse_sens[] = { 25, 50, 75, 100, 125, 150, 200, 250, 300, 400, 500 };
 static const char *const su_txt_mouse_invert[] = { "Off", "On" };
 static const int su_val_mouse_invert[] = { 0, 1 };
+static const char *const su_txt_crouch_toggle[] = { "Hold", "Toggle" };
+static const int su_val_crouch_toggle[] = { 0, 1 };
+static const char *const su_txt_zoom_hold[] = { "Toggle", "Hold" };
+static const int su_val_zoom_hold[] = { 0, 1 };
 static const char *const su_txt_vibration[] = { "Off", "On" };
 static const int su_val_vibration[] = { 0, 1 };
 const char *const su_tab_name[SU_TAB_COUNT] = { "DISPLAY", "GRAPHICS", "GAMEPLAY", "NETWORK", "AUDIO", "CONTROLS" };
@@ -124,6 +128,10 @@ const SuRow su_rows[SU_COUNT] = {
       "How far the view turns for each movement of the mouse." },
     { SU_TAB_CONTROLS, "Invert", "input", "mouse_invert", 2, su_txt_mouse_invert, su_val_mouse_invert, 0, 0, 1,
       "Moving the mouse up looks down." },
+    { SU_TAB_CONTROLS, "Crouch", "input", "crouch_toggle", 2, su_txt_crouch_toggle, su_val_crouch_toggle, 0, 0, 1,
+      "Hold crouches while the crouch key is down. Toggle crouches at one press and stands up at the next." },
+    { SU_TAB_CONTROLS, "Zoom", "input", "zoom_hold", 2, su_txt_zoom_hold, su_val_zoom_hold, 0, 0, 1,
+      "Toggle zooms in a step at each press of the zoom key, as Halo 2 does. Hold zooms in while the key is down and back out when you let go." },
     { SU_TAB_CONTROLS, "Controller vibration", "input", "vibration", 2, su_txt_vibration, su_val_vibration, 1, 0, 1,
       "Lets the controllers rumble. Off keeps every controller still, also one left plugged in while you play with the mouse." },
 };

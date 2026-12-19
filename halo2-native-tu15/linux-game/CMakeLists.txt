@@ -116,6 +116,7 @@ set(H2_GAME_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/linux_menu.c
     ${CMAKE_CURRENT_SOURCE_DIR}/linux_mouse.c
     ${H2_ROOT}/src/keybinds.c
+    ${H2_ROOT}/src/h2_keys.c
     ${CMAKE_CURRENT_SOURCE_DIR}/game_stubs.c
 )
 add_executable(halo2 ${H2_GAME_SOURCES} $<TARGET_OBJECTS:h2_gen> $<TARGET_OBJECTS:h2_vk> $<TARGET_OBJECTS:h2_vk_hlsl>)

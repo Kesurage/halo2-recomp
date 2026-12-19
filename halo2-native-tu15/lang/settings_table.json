@@ -95,6 +95,12 @@
     {"id": "mouse-invert", "c": "MOUSE_INVERT", "tab": "CONTROLS", "label": "Invert", "ini": "input/mouse_invert",
      "choices": "toggle", "default": 0, "launcher_label": "Invert mouse",
      "help": "Moving the mouse up looks down."},
+    {"id": "crouch-toggle", "c": "CROUCH_TOGGLE", "tab": "CONTROLS", "label": "Crouch", "ini": "input/crouch_toggle",
+     "choices": [["Hold", 0], ["Toggle", 1]], "default": 0,
+     "help": "Hold crouches while the crouch key is down. Toggle crouches at one press and stands up at the next."},
+    {"id": "zoom-hold", "c": "ZOOM_HOLD", "tab": "CONTROLS", "label": "Zoom", "ini": "input/zoom_hold",
+     "choices": [["Toggle", 0], ["Hold", 1]], "default": 0,
+     "help": "Toggle zooms in a step at each press of the zoom key, as Halo 2 does. Hold zooms in while the key is down and back out when you let go."},
     {"id": "vibration", "c": "VIBRATION", "tab": "CONTROLS", "label": "Controller vibration", "ini": "input/vibration",
      "choices": "toggle", "default": 1,
      "help": "Lets the controllers rumble. Off keeps every controller still, also one left plugged in while you play with the mouse."}

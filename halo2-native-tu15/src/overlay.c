@@ -1081,7 +1081,7 @@ static int clamp_to(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi :
 static int page_rows(void)
 {
     if (s_page == PAGE_EXTRAS) return 5;          /* the videos (extras.c); only installed ones are selected */
-    if (s_page == PAGE_CONTROLS) return ui_controls_rows();
+    if (s_page == PAGE_CONTROLS) return ui_controls_rows() + 1;   /* + RESET TO DEFAULT */
     return s_nids + 2 + update_available();      /* the settings, CLOSE MENU, QUIT GAME, UPDATE */
 }
 
@@ -1240,6 +1240,32 @@ static void bind_key(const char *name)
     save_binds();
 }
 
+/* The CONTROLS page's RESET TO DEFAULT (the row under the mouse settings): every key back to the install's
+ * keymap.ini, and the three mouse settings to their defaults. It asks once more (a second press). */
+static int s_reset_armed;
+static int row_reset(void) { return kb_action_count + UI_MOUSE_ROWS; }
+
+static void reset_press(void)
+{
+    char root[MAX_PATH];
+    int m, def[SU_COUNT];
+    if (!s_reset_armed) {
+        s_reset_armed = 1;
+        snprintf(s_status, sizeof s_status, "%s", T("Press Reset to Default again to put every key and mouse setting back."));
+        return;
+    }
+    s_reset_armed = 0;
+    halo2_install_root(root, sizeof root);
+    kb_load_defaults(root, &s_map);
+    save_binds();
+    su_load_ini(NULL, def, 1);
+    for (m = 0; m < UI_MOUSE_ROWS; m++)
+        su_set(&s_edit, SU_MOUSE_AIM + m, def[SU_MOUSE_AIM + m]);
+    halo2_settings_apply(&s_edit, 1);
+    snprintf(s_status, sizeof s_status, "%s", T("Every key and mouse setting is back to the defaults."));
+    fprintf(stderr, "[F1] controls reset to the defaults\n");
+}
+
 /* QUIT GAME asks once more. */
 static void quit_press(void)
 {
@@ -1253,6 +1279,10 @@ static void quit_press(void)
 static void activate(int item)
 {
     if (s_page == PAGE_CONTROLS) {
+        if (item == row_reset()) {
+            reset_press();
+            return;
+        }
         if (item >= 0 && item < kb_action_count) {
             s_status[0] = 0;
             memset(s_mouse_prev, 1, sizeof s_mouse_prev);   /* only a new press counts */
@@ -1326,6 +1356,8 @@ static void draw_settings(HDC hdc, int w, int h)
         c.sel_col = s_col;
         c.listening = s_listen;
         c.hover_row = c.hover_col = -1;
+        if (s_sel != row_reset() && s_reset_armed) { s_reset_armed = 0; s_status[0] = 0; }
+        c.button = s_reset_armed ? "Press again to reset" : "Reset to Default";
         for (i = 0; i < UI_MOUSE_ROWS; i++) {
             mouse_text(i, vals[i], sizeof vals[i]);
             c.opt_label[i] = su_rows[SU_MOUSE_AIM + i].label;
@@ -1336,7 +1368,7 @@ static void draw_settings(HDC hdc, int w, int h)
         s_nhits = ui_controls(hdc, &f, &box, &c, s_hits, (int)(sizeof s_hits / sizeof s_hits[0]));
         hint = s_listen ? "Press a key, mouse button or the wheel. Esc cancels, Delete clears."
              : s_status[0] ? s_status
-             : (s_sel >= kb_action_count && row_off(SU_MOUSE_AIM)) ? row_off(SU_MOUSE_AIM)
+             : (s_sel >= kb_action_count && s_sel < row_reset() && row_off(SU_MOUSE_AIM)) ? row_off(SU_MOUSE_AIM)
              : "Click a key (or Enter) to change it, right-click or Delete clears it; changes apply at once. F1 or Esc closes.";
     } else {
         RECT art, help;
@@ -1941,6 +1973,8 @@ static int on_mouse(UINT m, WPARAM w, LPARAM l)
                 s_status[0] = 0;
                 save_binds();
             }
+        } else if (col == UI_HIT_BUTTON) {
+            if (left) activate(row);
         } else if (left)
             nudge(row, col == UI_HIT_NEXT ? 1 : -1);
     }
