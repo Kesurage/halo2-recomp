@@ -2542,6 +2542,14 @@ static int mem_watch(V3 me, float *yaw)
     return 1;
 }
 
+/* the objective game engine's globals: king of the hill's at 0x52D8A0, territories' at 0x52D8A4 (2026-12-20: Land Grab
+ * after Team King read King's pointer, still set from the game before; Land Grab on its own left 0x52D8A0 empty and
+ * nobody's score could be read). 0: none. */
+static uint32_t ob_engine_globals(void)
+{
+    uint32_t go = MEM32(0x4F3218), e = go ? MEM32(go + 0x180) : 0, p = MEM32(e == 8 ? 0x52D8A4 : 0x52D8A0);
+    return p >= 0x80000000u && p < 0x84000000u ? p : 0;
+}
 /* ---- route map ---- */
 static int nav_find(V3 p, float r, float dzmax)
 {
@@ -3740,10 +3748,23 @@ static void dm_scores(uint32_t mine_idx, DWORD now)
         {   /* objective games: the slayer table is NULL; the game engine's own globals (0x52D8A0) keep the players'
              * scores the same way (2026-12-19 king: hill seconds; territories: points; lo 16 bits) */
             uint32_t sb = MEM32(0x52D898);
-            if (sb < 0x80000000u) { sb = MEM32(0x52D8A0); v = sb >= 0x80000000u && sb < 0x84000000u ? (int32_t)(MEM32(sb + 0x20C + i * 0x1C) & 0xFFFF) : -1; }
+            if (sb < 0x80000000u) { sb = ob_engine_globals(); v = sb ? (int32_t)(MEM32(sb + 0x20C + i * 0x1C) & 0xFFFF) : -1; }
             else v = (int32_t)MEM32(sb + 0x20C + i * 0x1C);
         }
-        if (v < 0 || v > 9999) { static DWORD bad_t; if (now - bad_t > 60000) { bad_t = now; bot_log("[BOT] slayer: no score for slot %u (table %08X): playing it as a tight game\n", i, MEM32(0x52D898)); } v = 0; }
+        if (v < 0 || v > 9999) {
+            static DWORD bad_t;
+            if (now - bad_t > 60000) {
+                uint32_t eg = ob_engine_globals();
+                bad_t = now;
+                bot_log("[BOT] slayer: no score for slot %u (table %08X, engine %08X: %08X %08X %08X): playing it as a tight game\n", i, MEM32(0x52D898), eg,
+                        eg >= 0x80000000u && eg < 0x84000000u ? MEM32(eg + 0x20C + i * 0x1C) : 0, eg >= 0x80000000u && eg < 0x84000000u ? MEM32(eg + 0x20C + i * 0x1C + 4) : 0,
+                        eg >= 0x80000000u && eg < 0x84000000u ? MEM32(eg + 0x3CC) : 0);
+                bot_log("[BOT] slayer: engine pointers 52D888..52D8AC: %08X %08X %08X %08X %08X %08X %08X %08X %08X %08X; variant engine %u\n",
+                        MEM32(0x52D888), MEM32(0x52D88C), MEM32(0x52D890), MEM32(0x52D894), MEM32(0x52D898), MEM32(0x52D89C),
+                        MEM32(0x52D8A0), MEM32(0x52D8A4), MEM32(0x52D8A8), MEM32(0x52D8AC), MEM32(0x4F3218) ? MEM32(MEM32(0x4F3218) + 0x180) : 0);
+            }
+            v = 0;
+        }
         if (s_score[i] >= 0 && v > s_score[i]) { s_up_t[i][1] = s_up_t[i][0]; s_up_t[i][0] = now; }   /* a kill (who killed whom) */
         s_score[i] = v; sum += v; n++;
         if (v > topv) { second = topv; topv = v; top = (int)i; } else if (v > second) second = v;
@@ -4280,6 +4301,9 @@ static int ob_pick_zone(V3 me, int want_type_lo, int want_type_hi, int *cur, DWO
                 TBot *o = &g_h2_tboard.bot[j];
                 if (j != BOT_PAD && o->on && o->team == s_tm_my && now - o->t < 2000 && dist2d(o->goal, z->c) < z->r) sc += 40.0f;
             }
+            /* one its route map knows a way to first (2026-12-20 Land Grab on Midship: both blue bots spent the match
+             * under a raised territory and at a gap in the floor, while red's lay on their own level) */
+            if (s_nav_n > 20 && !nav_reachable(me, z->c, now)) sc += 30.0f;
         }
         if (sc < bs) { bs = sc; best = i; }
     }
@@ -4409,9 +4433,19 @@ static int ob_goal(V3 me, DWORD now, V3 *g)
     } else if (s_ob_mode == OB_TERR) {
         if ((z = ob_pick_zone(me, 10, 10, &s_ob_terr, &s_ob_terr_t, now)) >= 0) {
             ObZone *zz = &s_ob_z[z];
+            static int pz = -1;
+            static float pbest;
+            static DWORD pt;
+            float d = dist3d(me, zz->c);
             *g = ob_inside(me, zz) ? me : zz->c; k = 16; what = "taking a territory";
             ob_terr_watch(me, z, now);
-            if (s_tm_my >= 0 && s_tm_my < 8 && g_h2_terr_own[s_tm_my][z] && ob_inside(me, zz) && now - g_h2_terr_own[s_tm_my][z] > 3000) {
+            /* no closer in 15 s (not inside, not under fire): it can't get there from here; another one */
+            if (z != pz || d > pbest + 8.0f) { pz = z; pbest = d; pt = now; }   /* a new one, or respawned far off */
+            else if (ob_inside(me, zz) || d < pbest - 1.0f) { if (d < pbest) pbest = d; pt = now; }
+            if (z == pz && now - pt > 15000 && now - s_hunted_t > 5000) {
+                bot_log("[BOT] objectives: 15 s and no closer to the territory at %.1f %.1f %.1f (%.0f away): trying another\n", zz->c.x, zz->c.y, zz->c.z, d);
+                s_ob_bad_t[z] = now; s_ob_terr = -1; pz = -1;
+            } else if (s_tm_my >= 0 && s_tm_my < 8 && g_h2_terr_own[s_tm_my][z] && ob_inside(me, zz) && now - g_h2_terr_own[s_tm_my][z] > 3000) {
                 s_ob_bad_t[z] = now - 15000; s_ob_terr = -1;   /* taken: on to one we don't hold */
             } else if (ob_inside(me, zz) && now - s_ob_terr_t > 45000) { s_ob_bad_t[z] = now; s_ob_terr = -1; }   /* not taking: leave it */
         }
