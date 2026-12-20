@@ -105,7 +105,7 @@ static int srv_next_entry(void)
 }
 static int s_join;           /* [server] join=1: a client with bots, not a host */
 static int s_trace_player;   /* dev: [server] trace_player=1 */
-static volatile LONG s_team_game;   /* the playlist entry is a team game (game type +3) */
+static volatile LONG s_team_game;   /* the playlist entry is a team game (variant flags +0x48 bit 0) */
 static int s_bots;           /* [server] bots=0..4: bot players on this PC (pads 2-4; 4 = the server's own player too) */
 static int s_bot_limit = 16; /* [server] bot_limit=2..16: bots fill the lobby up to this many players and leave to make
                               * room for people (the server's own player counts; one seat is always kept free) */
@@ -242,7 +242,7 @@ static void list_tables(void)
         for (k = 0; k < n && k < 200; k++) {
             char nm[64];
             wide_to_ascii(t + 4 + k * 0x1E4 + 8, 32, nm, sizeof nm);
-            if (nm[0]) o += snprintf(line + o, sizeof line - o, " %s%s,", nm, MEM8(t + 4 + k * 0x1E4 + 4 + 3) ? " (teams)" : "");
+            if (nm[0]) o += snprintf(line + o, sizeof line - o, " %s%s,", nm, (MEM32(t + 4 + k * 0x1E4 + 4 + 0x48) & 1) ? " (teams)" : "");
         }
         srv_log("%s\n", line);
     }
@@ -967,7 +967,7 @@ static void do_setup(void)
     }
     var = find_type(e->type);
     if (!listed) { listed = 1; list_tables(); }
-    InterlockedExchange(&s_team_game, var && MEM8(var + 3) ? 1 : 0);
+    InterlockedExchange(&s_team_game, var && (MEM32(var + 0x48) & 1) ? 1 : 0);   /* the variant's flags, bit 0: teams */
     if (var) {
         /* the lobby copies the game type, so a changed copy can live on the guest stack for the call:
          * +0x50 score to win, +0x54 time limit in seconds (traced 2026-12-07: 25 and 480 = 8 minutes) */
