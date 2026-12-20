@@ -18,8 +18,8 @@ static const char *const su_txt_vsync[] = { "Off", "On" };
 static const int su_val_vsync[] = { 0, 1 };
 static const char *const su_txt_frame_rate[] = { "Auto", "60 fps", "30 fps" };
 static const int su_val_frame_rate[] = { 0, 1, 2 };
-static const char *const su_txt_widescreen[] = { "Off (4:3)", "Auto (monitor)", "16:9", "16:10" };
-static const int su_val_widescreen[] = { 0, 1, 2, 3 };
+static const char *const su_txt_widescreen[] = { "Off (4:3)", "Auto (monitor)", "16:9", "16:10", "21:9" };
+static const int su_val_widescreen[] = { 0, 1, 2, 3, 4 };
 static const char *const su_txt_aa[] = { "Off", "SMAA" };
 static const int su_val_aa[] = { 0, 1 };
 static const char *const su_txt_anisotropy[] = { "Off", "2x", "4x", "8x", "16x" };
@@ -80,8 +80,8 @@ const SuRow su_rows[SU_COUNT] = {
       "Waits for the monitor's refresh, so the picture doesn't tear." },
     { SU_TAB_DISPLAY, "Frame rate", "display", "frame_rate", 3, su_txt_frame_rate, su_val_frame_rate, 0, 0, 1,
       "Auto plays at 60 fps and drops to 30 if this PC can't keep up. Xbox Live games run at 30." },
-    { SU_TAB_DISPLAY, "Widescreen", "display", "widescreen", 4, su_txt_widescreen, su_val_widescreen, 2, 1, 1,
-      "Widens the 3D view; the HUD and menus keep their shape. Xbox Live and XLink Kai games use 4:3." },
+    { SU_TAB_DISPLAY, "Widescreen", "display", "widescreen", 5, su_txt_widescreen, su_val_widescreen, 2, 1, 1,
+      "Widens the 3D view; the HUD and menus keep their shape. Online with Xbox consoles it shows at most 16:9, as an Xbox does." },
     { SU_TAB_GRAPHICS, "Anti-aliasing", "display", "aa", 2, su_txt_aa, su_val_aa, 1, 0, 1,
       "SMAA smooths jagged edges at little cost." },
     { SU_TAB_GRAPHICS, "Anisotropic filter", "display", "anisotropy", 5, su_txt_anisotropy, su_val_anisotropy, 0, 0, 0,

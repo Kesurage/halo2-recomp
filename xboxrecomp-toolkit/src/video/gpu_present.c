@@ -595,6 +595,16 @@ void gpu_present_set_vzoom(float z)
     s_vzoom = z >= 1.0f && z <= 2.0f ? z : 1.0f;
 }
 
+/* Show only the middle 1/z of the picture's width, at that narrower shape with bars at the sides (Halo 2: online
+ * with consoles, a picture wider than 16:9 shows its middle 16:9). 1 = all of it. */
+static volatile float s_hcrop = 1.0f;
+static ID3D11RasterizerState *s_rs_scissor;
+
+void gpu_present_set_hcrop(float z)
+{
+    s_hcrop = z >= 1.0f && z <= 2.0f ? z : 1.0f;
+}
+
 void gpu_present_set_picture_aspect(float aspect)
 {
     if (aspect >= 1.0f && aspect <= 4.0f)
@@ -853,10 +863,27 @@ static int gpu_present_frame_impl(const uint32_t *pixels, int allow_shared,
      * 640x480, squeezed across, as the Xbox sent it to a widescreen TV). */
     {
         uint32_t pw, ph;
+        float hz = s_hcrop, keep = s_picture_aspect;
         (void)sx; (void)sy;
+        if (hz > 1.0f) s_picture_aspect = keep / hz;   /* the fit at the cropped shape */
         if (!picture_size(s_bw, s_bh, &pw, &ph)) { pw = s_bw; ph = s_bh; }
-        vp.Width = (float)pw;
+        s_picture_aspect = keep;
+        vp.Width = (float)pw * hz;         /* cropped: the sides fall outside the scissor */
         vp.Height = (float)ph * s_vzoom;   /* a cutscene's bars zoomed out of the window */
+        if (hz > 1.0f && !s_rs_scissor) {
+            D3D11_RASTERIZER_DESC rd;
+            memset(&rd, 0, sizeof rd);
+            rd.FillMode = D3D11_FILL_SOLID; rd.CullMode = D3D11_CULL_NONE; rd.DepthClipEnable = TRUE; rd.ScissorEnable = TRUE;
+            if (FAILED(ID3D11Device_CreateRasterizerState(s_dev, &rd, &s_rs_scissor))) s_rs_scissor = NULL;
+        }
+        if (hz > 1.0f && s_rs_scissor) {
+            D3D11_RECT sr;
+            sr.left = (LONG)(((float)s_bw - (float)pw) * 0.5f); sr.right = sr.left + (LONG)pw;
+            sr.top = 0; sr.bottom = (LONG)s_bh;
+            ID3D11DeviceContext_RSSetState(s_ctx, s_rs_scissor);
+            ID3D11DeviceContext_RSSetScissorRects(s_ctx, 1, &sr);
+        } else
+            ID3D11DeviceContext_RSSetState(s_ctx, NULL);
     }
     vp.TopLeftX = ((float)s_bw - vp.Width) * 0.5f;
     vp.TopLeftY = ((float)s_bh - vp.Height) * 0.5f;
@@ -869,6 +896,7 @@ static int gpu_present_frame_impl(const uint32_t *pixels, int allow_shared,
     ID3D11DeviceContext_PSSetShaderResources(s_ctx, 0, 1, &frame);
     ID3D11DeviceContext_PSSetSamplers(s_ctx, 0, 1, &s_samp);
     ID3D11DeviceContext_Draw(s_ctx, 3, 0);
+    if (s_hcrop > 1.0f) ID3D11DeviceContext_RSSetState(s_ctx, NULL);   /* the overlays after it draw unclipped */
     /* Hand the shared frame back as soon as its draw is queued, not after
      * Present: Present waits for the vblank (up to 16 ms), and a frame the
      * title finished in that time found the texture still held and went out

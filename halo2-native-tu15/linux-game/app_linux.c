@@ -45,6 +45,22 @@ void vkr_output_set_vzoom(float z);
 void vkr_output_set_window(void *native_window);
 void vkr_want_window(void);
 extern int g_app_cutscene_fill;                 /* android/app_menu.c */
+int h2_mouse_live_rules(void);                  /* linux_mouse.c: Xbox Live's menus or match, or an XLink Kai game */
+/* Online with consoles (Xbox Live, an XLink Kai game): no more view than a widescreen Xbox (issue #48). A screen
+ * wider than 16:9 shows the middle 16:9 of the picture with bars at the sides, and the field of view is the game's
+ * own 70 (h2_interp.c g_h2_in_live). Checked every frame, so it switches at once either way. */
+extern int g_h2_in_live;
+void vkr_output_set_hcrop(float z);
+static float s_aspect = 4.0f / 3.0f;
+static void online_view(int live)
+{
+    live = live != 0;
+    if (live == g_h2_in_live) return;
+    g_h2_in_live = live;
+    vkr_output_set_hcrop(live && s_aspect > 16.0f / 9.0f + 0.01f ? s_aspect / (16.0f / 9.0f) : 1.0f);
+    fprintf(stderr, "[APP] online with consoles: %s\n", !live ? "over, the full view again" :
+            s_aspect > 16.0f / 9.0f + 0.01f ? "the middle 16:9 of the picture, the game's field of view" : "the game's field of view");
+}
 void app_menu_frame(void);
 void app_menu_boot(void);
 void app_menu_request(void);
@@ -91,6 +107,7 @@ void halo2_cutscene_view(float amount)
 {
     float g;
     app_menu_frame();                   /* every frame on the render thread: a resolution chosen in settings */
+    online_view(h2_mouse_live_rules());
     if (!g_app_cutscene_fill || !(amount > 0.01f))
         amount = 0.0f;
     if (amount > 1.0f)
@@ -125,6 +142,7 @@ static void widescreen_boot(int w, int h)
     gpu_scale_set_widescreen(aspect);
     s_wide_full = g_h2_wide_fov;
     s_squeeze_full = aspect > 1.34f ? 4.0f / 3.0f / aspect : 1.0f;
+    s_aspect = aspect;
     setenv("RECOMP_GPU_PHYSICAL_TEXTURE_READS", "1", 0);   /* the texture shortcuts (main.c sets it on Windows) */
     fprintf(stderr, "[APP] display %dx%d: picture %.3f, rendered at %sx\n", w, h, aspect,
             getenv("RECOMP_GPU_SCALE") ? getenv("RECOMP_GPU_SCALE") : "1");

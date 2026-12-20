@@ -9,6 +9,7 @@ extern "C" {
 #endif
 /* the app's window (Android: ANativeWindow*), NULL when it goes away; any thread */
 void vkr_output_set_window(void *native_window);
+void vkr_output_set_hcrop(float z);   /* online: only the middle 1/z of the width (16:9 at most) */
 /* the size frames should be (the window's), 0 when there is no preference */
 int vkr_output_size(uint32_t *width, uint32_t *height);
 /* 1 when a frame can be taken now without waiting */

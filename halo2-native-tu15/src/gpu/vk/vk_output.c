@@ -325,6 +325,10 @@ static void sc_barrier(VkCommandBuffer c, VkImage img, VkImageLayout from, VkIma
  * 1/z of the frame's height fills the window's. */
 static volatile float s_vzoom = 1.0f;
 void vkr_output_set_vzoom(float z) { s_vzoom = z >= 1.0f && z <= 2.0f ? z : 1.0f; }
+/* Online with consoles (Xbox Live, XLink Kai): a picture wider than 16:9 shows only its middle 16:9, with bars at the
+ * sides, so nobody sees more than a widescreen Xbox does (issue #48): the middle 1/z of the frame's width. */
+static volatile float s_hcrop = 1.0f;
+void vkr_output_set_hcrop(float z) { s_hcrop = z >= 1.0f && z <= 2.0f ? z : 1.0f; }
 
 static int present_window(VkrImage *img, uint32_t w, uint32_t h)
 {
@@ -349,11 +353,11 @@ static int present_window(VkrImage *img, uint32_t w, uint32_t h)
     vkCmdClearColorImage(c, s_sc_img[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &all);
     sc_barrier(c, s_sc_img[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     if (!img) goto overlays;        /* vkr_output_idle: black with the app's pictures on it */
-    /* fit, keeping the frame's shape */
-    sx = (float)s_sc_extent.width / (float)w;
+    /* fit, keeping the frame's shape (cropped across: the shape of its middle part) */
+    sx = (float)s_sc_extent.width / ((float)w / s_hcrop);
     sy = (float)s_sc_extent.height / (float)h;
     s = sx < sy ? sx : sy;
-    ow = (int32_t)(w * s + 0.5f);
+    ow = (int32_t)((float)w / s_hcrop * s + 0.5f);
     oh = (int32_t)(h * s + 0.5f);
     ox = ((int32_t)s_sc_extent.width - ow) / 2;
     oy = ((int32_t)s_sc_extent.height - oh) / 2;
@@ -362,7 +366,12 @@ static int present_window(VkrImage *img, uint32_t w, uint32_t h)
     b.srcSubresource.layerCount = b.dstSubresource.layerCount = 1;
     b.srcOffsets[1].x = (int32_t)w; b.srcOffsets[1].y = (int32_t)h; b.srcOffsets[1].z = 1;
     {
-        float z = s_vzoom;
+        float z = s_vzoom, hz = s_hcrop;
+        if (hz > 1.0f) {
+            int32_t cut = (int32_t)((float)w * (1.0f - 1.0f / hz) * 0.5f + 0.5f);
+            b.srcOffsets[0].x = cut;
+            b.srcOffsets[1].x = (int32_t)w - cut;
+        }
         if (z > 1.0f) {
             int32_t cut = (int32_t)((float)h * (1.0f - 1.0f / z) * 0.5f + 0.5f);
             b.srcOffsets[0].y = cut;

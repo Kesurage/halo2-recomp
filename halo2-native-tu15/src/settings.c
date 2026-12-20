@@ -196,7 +196,7 @@ int halo2_settings_load(Halo2Settings *s)
      * and gets SMAA, whatever its old fxaa/msaa said. */
     s->aa = cfg_get("aa", 1, path) != 0;
     s->widescreen = cfg_get("widescreen", 2, path);
-    if (s->widescreen < 0 || s->widescreen > 3) s->widescreen = 2;
+    if (s->widescreen < 0 || s->widescreen > 4) s->widescreen = 2;
     s->hires_textures = cfg_get("hires_textures", 1, path) != 0;
     s->mouse_aim = cfg_get_input("mouse_aim", 0, path) != 0;
     s->mouse_sens = clamp_sens(cfg_get_input("mouse_sens", 100, path));
@@ -257,7 +257,7 @@ int halo2_settings_save(const Halo2Settings *s)
     cfg_put("vsync", s->vsync ? 1 : 0, path);
     cfg_put("anisotropy", clamp_aniso(s->anisotropy), path);
     cfg_put("aa", s->aa ? 1 : 0, path);
-    cfg_put("widescreen", s->widescreen >= 0 && s->widescreen <= 3 ? s->widescreen : 2, path);
+    cfg_put("widescreen", s->widescreen >= 0 && s->widescreen <= 4 ? s->widescreen : 2, path);
     cfg_put("hires_textures", s->hires_textures ? 1 : 0, path);
     cfg_put("frame_rate", s->frame_rate >= 0 && s->frame_rate <= 2 ? s->frame_rate : 0, path);
     cfg_put("smooth_motion", s->smooth_motion ? 1 : 0, path);
@@ -309,13 +309,11 @@ static float s_picture_aspect = 4.0f / 3.0f;
 static float s_wide_fov_full = 1.0f;         /* g_h2_wide_fov outside Xbox Live */
 static float s_squeeze_full = 1.0f;          /* the 2D squeeze outside Xbox Live */
 
-/* Xbox Live matches are played anamorphic: a wider view would see more than
- * players at 4:3 do. While `live` (h2_mouse.c: from the XBOX LIVE menu choice
- * until Campaign / Split Screen / System Link, or a Live match's own traffic,
- * nvnet_nat.c nat_live_match_recent), the camera keeps the 4:3 view and the 2D layer is not
- * squeezed, so the game's 4:3 picture is stretched across the same wide
- * screen -- what Halo 2's own Xbox widescreen mode shows. Both values are
- * read every frame, so this switches at once in either direction. */
+/* Xbox Live and XLink Kai games keep the widescreen view (issue #48, 2026-12-20): the Xbox's own
+ * widescreen mode widens the 3D view by the same 4/3 (sub_0002FB50, 0x46A514: 4:3 to 16:9) and only
+ * squeezes the picture into 640x480 for the TV to stretch back, so a 16:9 Xbox player sees exactly
+ * what our 16:9 shows. Nothing here goes wider than 16:9 (wider monitors get bars), and the field of
+ * view setting, draw distance and mouse aim keep their online rules (h2_mouse.c, h2_interp.c). */
 /* Cutscenes in widescreen (the user's choice, 2026-11-25): Halo 2 letterboxes its cutscenes
  * inside the 4:3 picture, two bars of 12.5% (retail 0x13ccf0), which leaves exactly 16:9 between
  * them. Widening the camera showed what the shots were never framed for -- a planet cut off at
@@ -323,7 +321,6 @@ static float s_squeeze_full = 1.0f;          /* the 2D squeeze outside Xbox Live
  * and the 2D layer is not squeezed (the 4:3 picture across the wide surface), and the presenter
  * zooms it vertically by the same widening: the picture keeps its shape, the bars fall outside
  * the window (16:10: most of them). RECOMP_HALO2_CUTSCENE_FILL=0 keeps the widened view (test). */
-static int s_ws_live;
 static float s_cut_amount;                   /* letterbox amount 0..1 (0 = none) */
 
 static void widescreen_apply(void)
@@ -331,14 +328,14 @@ static void widescreen_apply(void)
     /* The view follows the bars: as they slide in or out, the camera widens from 4:3 to the
      * full widening g and the zoom W/g keeps the picture's shape, so the crop eases back to the
      * widescreen view with the bars instead of waiting for them to be gone (user, 2026-11-25). */
-    float a = s_ws_live ? 0.0f : s_cut_amount;
+    float a = s_cut_amount;
     float g = 1.0f + (s_wide_fov_full - 1.0f) * (1.0f - a);
     if (s_wide_fov_full <= 1.0f)
         return;                               /* playing at 4:3: nothing to change */
-    g_h2_wide_fov = s_ws_live ? 1.0f : g;
+    g_h2_wide_fov = g;
     /* the 2D layer as the picture (no squeeze while cropped); the bars stay just outside the window */
-    halo2_gpu_set_ui_squeeze(s_ws_live || a > 0.0f ? 1.0f : s_squeeze_full);
-    gpu_present_set_vzoom(s_ws_live ? 1.0f : s_wide_fov_full / g);
+    halo2_gpu_set_ui_squeeze(a > 0.0f ? 1.0f : s_squeeze_full);
+    gpu_present_set_vzoom(s_wide_fov_full / g);
 }
 
 void halo2_cutscene_view(float amount)
@@ -375,12 +372,10 @@ void halo2_widescreen_live(int live)
     g_h2_in_live = live;
     if (g_h2_fov != 70)
         fprintf(stderr, "[SETTINGS] field of view: %s\n", live ? "70 in Xbox Live" : "back to the setting");
-    if (s_wide_fov_full <= 1.0f)
-        return;                               /* playing at 4:3: nothing to change */
-    s_ws_live = live;
-    widescreen_apply();
-    fprintf(stderr, "[SETTINGS] widescreen: %s\n",
-            live ? "Xbox Live, 4:3 view stretched across (anamorphic)" : "full widescreen view");
+    if (s_picture_aspect > 16.0f / 9.0f + 0.01f) {   /* 21:9: the middle 16:9, bars at the sides */
+        gpu_present_set_hcrop(live ? s_picture_aspect / (16.0f / 9.0f) : 1.0f);
+        fprintf(stderr, "[SETTINGS] widescreen: %s\n", live ? "online with consoles: the middle 16:9 of the picture" : "the full 21:9 view");
+    }
 }
 
 float halo2_picture_aspect(void) { return s_picture_aspect; }
@@ -397,11 +392,13 @@ float halo2_widescreen_aspect(int mode)
     switch (mode) {
     case 2: aspect = 16.0f / 9.0f; break;
     case 3: aspect = 16.0f / 10.0f; break;
+    case 4: aspect = 64.0f / 27.0f; break;                   /* 21:9 (2560x1080; 3440x1440 is near it) */
     case 1:
         aspect = monitor_aspect();
         if (aspect < 1.45f) aspect = 4.0f / 3.0f;            /* 4:3, 5:4: as the game was */
         else if (aspect < 1.70f) aspect = 16.0f / 10.0f;     /* 16:10 (and 3:2) */
-        else aspect = 16.0f / 9.0f;                          /* 16:9 and wider */
+        else if (aspect < 2.2f) aspect = 16.0f / 9.0f;       /* 16:9 */
+        else aspect = 64.0f / 27.0f;                         /* 21:9 and wider (32:9: 21:9 with bars) */
         break;
     }
     return aspect;
@@ -414,7 +411,7 @@ static void widescreen_boot(int mode)
         aspect = 4.0f / 3.0f;
     s_picture_aspect = aspect;
     if (aspect > 1.34f) {
-        g_h2_wide_fov = aspect * 0.75f;                      /* 1.333 for 16:9, 1.2 for 16:10 */
+        g_h2_wide_fov = aspect * 0.75f;                      /* 1.333 for 16:9, 1.2 for 16:10, 1.778 for 21:9 */
         halo2_gpu_set_ui_squeeze(4.0f / 3.0f / aspect);      /* 0.75 for 16:9 */
         s_wide_fov_full = g_h2_wide_fov;
         s_squeeze_full = 4.0f / 3.0f / aspect;
@@ -422,8 +419,8 @@ static void widescreen_boot(int mode)
     gpu_scale_set_widescreen(aspect);
     gpu_present_set_picture_aspect(aspect);
     fprintf(stderr, "[SETTINGS] widescreen %s: picture %.3f (%s)\n",
-            mode == 0 ? "off" : mode == 1 ? "auto" : mode == 2 ? "16:9" : "16:10", aspect,
-            aspect > 1.7f ? "16:9" : aspect > 1.34f ? "16:10" : "4:3");
+            mode == 0 ? "off" : mode == 1 ? "auto" : mode == 2 ? "16:9" : mode == 4 ? "21:9" : "16:10", aspect,
+            aspect > 2.2f ? "21:9" : aspect > 1.7f ? "16:9" : aspect > 1.34f ? "16:10" : "4:3");
 }
 
 static void boot_env(const Halo2Settings *s)
@@ -596,7 +593,7 @@ int halo2_settings_apply(const Halo2Settings *s, int save)
     t.vsync = t.vsync ? 1 : 0;
     t.anisotropy = clamp_aniso(t.anisotropy);
     t.aa = t.aa ? 1 : 0;
-    if (t.widescreen < 0 || t.widescreen > 3) t.widescreen = 2;
+    if (t.widescreen < 0 || t.widescreen > 4) t.widescreen = 2;
     t.hires_textures = t.hires_textures ? 1 : 0;
     t.mouse_aim = t.mouse_aim ? 1 : 0;
     t.mouse_sens = clamp_sens(t.mouse_sens);

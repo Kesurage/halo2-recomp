@@ -66,8 +66,8 @@ void h2_diag_frame(void);
 float halo2_picture_aspect(void);
 /* The shape a widescreen setting (0-3) gives on this monitor: 4/3, 1.6 or 16/9. */
 float halo2_widescreen_aspect(int mode);
-/* In Xbox Live: the 4:3 view stretched across (anamorphic), so a wide screen
- * sees no more than 4:3 does; off again: the full widescreen view. */
+/* Online with consoles (Xbox Live, XLink Kai): the game's field of view, and a 21:9 picture shows its middle 16:9
+ * (what a widescreen Xbox sees, issue #48); off again: the settings' view. */
 void halo2_widescreen_live(int live);
 /* While a cutscene shows its letterbox bars: the game's own 4:3 view, zoomed so the picture
  * between the bars fills the widescreen width (the bars fall outside the window). */

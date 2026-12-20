@@ -16,8 +16,8 @@
      "choices": [["Auto", 0], ["60 fps", 1], ["30 fps", 2]], "default": 0,
      "help": "Auto plays at 60 fps and drops to 30 if this PC can't keep up. Xbox Live games run at 30."},
     {"id": "widescreen", "c": "WIDESCREEN", "tab": "DISPLAY", "label": "Widescreen", "ini": "display/widescreen",
-     "choices": [["Off (4:3)", 0], ["Auto (monitor)", 1], ["16:9", 2], ["16:10", 3]], "default": 2, "next_start": true,
-     "help": "Widens the 3D view; the HUD and menus keep their shape. Xbox Live and XLink Kai games use 4:3."},
+     "choices": [["Off (4:3)", 0], ["Auto (monitor)", 1], ["16:9", 2], ["16:10", 3], ["21:9", 4]], "default": 2, "next_start": true,
+     "help": "Widens the 3D view; the HUD and menus keep their shape. Online with Xbox consoles it shows at most 16:9, as an Xbox does."},
 
     {"id": "aa", "c": "AA", "tab": "GRAPHICS", "label": "Anti-aliasing", "ini": "display/aa",
      "choices": [["Off", 0], ["SMAA", 1]], "default": 1,
