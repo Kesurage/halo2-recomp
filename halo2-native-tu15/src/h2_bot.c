@@ -3497,7 +3497,13 @@ static int tm_strategy(int hw)
     mine = sum[s_tm_my];
     for (i = 0; i < TB_TEAMS; i++) if (i != s_tm_my && sum[i] > other) { other = sum[i]; ot = i; }
     d = mine - other;
-    s_tm_state = d >= (was == TS_AHEAD ? 3 : 5) ? TS_AHEAD : d <= (was == TS_BEHIND ? -3 : -5) ? TS_BEHIND : TS_EVEN;
+    {   /* ahead / behind: 5 in a 50-kill game; a tenth of the score limit in any game (3-flag CTF: 1, 60 s king: 6) */
+        uint32_t go = MEM32(0x4F3218), lim = go ? MEM32(go + 0x18C) : 0;
+        int on = lim > 0 && lim < 100000 ? (int)(lim + 5) / 10 : 5, off;
+        if (on < 1) on = 1;
+        off = on * 3 / 5; if (off < 1) off = 1;
+        s_tm_state = d >= (was == TS_AHEAD ? off : on) ? TS_AHEAD : d <= (was == TS_BEHIND ? -off : -on) ? TS_BEHIND : TS_EVEN;
+    }
     s_lead_slot = s_tm_state == TS_BEHIND ? top : -1;
     s_lead_by = d < 0 ? -d : d;
     strat = s_tm_state == TS_BEHIND ? (s_tm_role == TR_SUPPORT ? DM_PICK : DM_HUNT) : DM_TIGHT;
@@ -3731,11 +3737,13 @@ static void dm_scores(uint32_t mine_idx, DWORD now)
         /* its own slot, once per match: a dead bot's old unit index comes back as someone else's new body (auto142:
          * Sgt Hornet took itself for Captain) */
         if (s_my_slot < 0 && mine_idx != NONE_IDX && MEM32(e + 0x2C) == mine_idx) s_my_slot = (int)i;
-        {
+        {   /* objective games: the slayer table is NULL; the game engine's own globals (0x52D8A0) keep the players'
+             * scores the same way (2026-12-19 king: hill seconds; territories: points; lo 16 bits) */
             uint32_t sb = MEM32(0x52D898);
-            v = sb >= 0x80000000u ? (int32_t)MEM32(sb + 0x20C + i * 0x1C) : -1;
+            if (sb < 0x80000000u) { sb = MEM32(0x52D8A0); v = sb >= 0x80000000u && sb < 0x84000000u ? (int32_t)(MEM32(sb + 0x20C + i * 0x1C) & 0xFFFF) : -1; }
+            else v = (int32_t)MEM32(sb + 0x20C + i * 0x1C);
         }
-        if (v < 0 || v > 999) { static DWORD bad_t; if (now - bad_t > 60000) { bad_t = now; bot_log("[BOT] slayer: no score for slot %u (table %08X): playing it as a tight game\n", i, MEM32(0x52D898)); } v = 0; }
+        if (v < 0 || v > 9999) { static DWORD bad_t; if (now - bad_t > 60000) { bad_t = now; bot_log("[BOT] slayer: no score for slot %u (table %08X): playing it as a tight game\n", i, MEM32(0x52D898)); } v = 0; }
         if (s_score[i] >= 0 && v > s_score[i]) { s_up_t[i][1] = s_up_t[i][0]; s_up_t[i][0] = now; }   /* a kill (who killed whom) */
         s_score[i] = v; sum += v; n++;
         if (v > topv) { second = topv; topv = v; top = (int)i; } else if (v > second) second = v;
@@ -4043,6 +4051,13 @@ static ObItem s_ob_it[6];
 static int s_ob_nz, s_ob_ni, s_ob_hide, s_ob_hill = -1, s_ob_terr = -1;
 static DWORD s_ob_hill_t, s_ob_terr_t, s_ob_bad_t[32];
 static char s_ob_map[64];
+/* territories its team holds, shared by the bots on this PC: the time it was taken (0: not ours). Taken: a bot of the
+ * team held it 10 s while the team's score went up; lost: an enemy seen inside it */
+#if BOT_PAD == 0
+DWORD g_h2_terr_own[8][32];
+#else
+extern DWORD g_h2_terr_own[8][32];
+#endif
 
 static uint32_t ob_scnr(void)
 {
@@ -4061,6 +4076,7 @@ static void ob_load(void)
     snprintf(s_ob_map, sizeof s_ob_map, "%s", s_mem_map);
     s_ob_nz = 0; s_ob_hill = s_ob_terr = -1;
     memset(s_ob_bad_t, 0, sizeof s_ob_bad_t);
+    memset(g_h2_terr_own, 0, sizeof g_h2_terr_own);
     if (!(d = ob_scnr()) || (n = MEM32(d + 0x118)) == 0 || n > 400 || !(p = MEM32(d + 0x11C))) return;
     memset(cnt, 0, sizeof cnt);
     for (i = 0; i < n; i++) {
@@ -4189,7 +4205,9 @@ static V3 ob_in(const ObZone *z)
     float a = BOT_PAD * 1.5708f + 0.6f, r = z->r * 0.45f;
     return v3(z->c.x + cosf(a) * r, z->c.y + sinf(a) * r, z->c.z);
 }
-static int ob_inside(V3 p, const ObZone *z) { return dist2d(p, z->c) < z->r * 0.9f && fabsf(p.z - z->c.z) < 2.5f; }
+/* inside: within the outline and on its floor (2.5 up counted a bot on the floor under a raised territory as in it:
+ * it stood there the whole of a 2026-12-19 Land Grab test and never looked for the way up) */
+static int ob_inside(V3 p, const ObZone *z) { return dist2d(p, z->c) < z->r * 0.9f && p.z - z->c.z > -1.2f && p.z - z->c.z < 2.0f; }
 /* the live hill: king of the hill's globals (0x52D8A0) hold its outline from +0x64, x/y pairs, the count at +0x60
  * (2026-12-19 Team King on Midship: 8 pairs round the top hill; all 0 before the match). The hill it outlines: the
  * map's hill whose middle is nearest. -1: not readable */
@@ -4252,6 +4270,7 @@ static int ob_pick_zone(V3 me, int want_type_lo, int want_type_hi, int *cur, DWO
         ObZone *z = &s_ob_z[i];
         float d, sc;
         if (z->type < want_type_lo || z->type > want_type_hi) continue;
+        if (want_type_lo == 10 && s_tm_my >= 0 && s_tm_my < 8 && g_h2_terr_own[s_tm_my][i] && i != *cur) continue;   /* ours already */
         if (s_ob_bad_t[i] && now - s_ob_bad_t[i] < 25000) continue;
         d = dist3d(z->c, me);
         sc = d;
@@ -4290,6 +4309,41 @@ static V3 ob_reach(V3 me, V3 g, DWORD now)
     if (now - cyc_t > 10000) { cyc_t = now; ang++; }
     if (now - cyc_t < 4000) { float a = ang * 1.0472f; return v3(g.x + cosf(a) * 8.0f, g.y + sinf(a) * 8.0f, me.z); }
     return g;
+}
+/* territories: who holds which. In one 10 s while the team's score went up (a held territory scores each second): it is
+ * ours. An enemy known inside one of ours: lost. */
+static int ob_team_score(void)
+{
+    int i, s = 0;
+    for (i = 0; i < DM_P; i++) if (s_score[i] > 0 && tm_slot_team(i) == s_tm_my) s += s_score[i];
+    return s;
+}
+static void ob_terr_watch(V3 me, int z, DWORD now)
+{
+    static DWORD in_t;
+    static int in_z = -1, sc0;
+    int i;
+    if (s_tm_my < 0 || s_tm_my >= 8) return;
+    for (i = 0; i < s_ob_nz; i++) {   /* lost: an enemy known inside in the last 3 s */
+        int j;
+        if (!g_h2_terr_own[s_tm_my][i]) continue;
+        for (j = 0; j < DM_P; j++)
+            if (s_dk[j].known_t && now - s_dk[j].known_t < 3000 && ob_enemy_slot(j) && ob_inside(s_dk[j].known, &s_ob_z[i])) {
+                g_h2_terr_own[s_tm_my][i] = 0;
+                bot_log("[BOT] objectives: %s is in our territory at %.1f %.1f: counting it lost\n", dm_name(j), s_ob_z[i].c.x, s_ob_z[i].c.y);
+                break;
+            }
+    }
+    if (!ob_inside(me, &s_ob_z[z])) { in_z = -1; return; }
+    if (in_z != z) { in_z = z; in_t = now; sc0 = ob_team_score(); return; }
+    if (now - in_t > 10000) {
+        int sc = ob_team_score();
+        if (sc > sc0 && !g_h2_terr_own[s_tm_my][z]) {
+            g_h2_terr_own[s_tm_my][z] = now;
+            bot_log("[BOT] objectives: the territory at %.1f %.1f is ours (team score %d -> %d)\n", s_ob_z[z].c.x, s_ob_z[z].c.y, sc0, sc);
+        }
+        in_t = now; sc0 = sc;
+    }
 }
 /* the objective's goal for this bot; 0: nothing to do for it now (slayer play) */
 static int ob_goal(V3 me, DWORD now, V3 *g)
@@ -4356,9 +4410,10 @@ static int ob_goal(V3 me, DWORD now, V3 *g)
         if ((z = ob_pick_zone(me, 10, 10, &s_ob_terr, &s_ob_terr_t, now)) >= 0) {
             ObZone *zz = &s_ob_z[z];
             *g = ob_inside(me, zz) ? me : zz->c; k = 16; what = "taking a territory";
-            if (ob_inside(me, zz) && now - s_ob_terr_t > 25000) {   /* held a while: the next one (its own score tells) */
-                s_ob_bad_t[z] = now - 10000; s_ob_terr = -1;
-            }
+            ob_terr_watch(me, z, now);
+            if (s_tm_my >= 0 && s_tm_my < 8 && g_h2_terr_own[s_tm_my][z] && ob_inside(me, zz) && now - g_h2_terr_own[s_tm_my][z] > 3000) {
+                s_ob_bad_t[z] = now - 15000; s_ob_terr = -1;   /* taken: on to one we don't hold */
+            } else if (ob_inside(me, zz) && now - s_ob_terr_t > 45000) { s_ob_bad_t[z] = now; s_ob_terr = -1; }   /* not taking: leave it */
         }
     }
     /* 2026-12-19 first objective test: fights pulled every bot off the objective (it went to the goal only with no
