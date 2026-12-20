@@ -2547,8 +2547,13 @@ static int mem_watch(V3 me, float *yaw)
  * nobody's score could be read). 0: none. */
 static uint32_t ob_engine_globals(void)
 {
-    uint32_t go = MEM32(0x4F3218), e = go ? MEM32(go + 0x180) : 0, p = MEM32(e == 8 ? 0x52D8A4 : 0x52D8A0);
-    return p >= 0x80000000u && p < 0x84000000u ? p : 0;
+    /* 2026-12-20: each engine has its own pointer (slayer 0x52D898, king 0x52D8A0, territories 0x52D8A4), all to the
+     * same block; CTF, oddball and assault never scored for the bots. Its own engine's first, else any one set */
+    static const uint32_t at[10] = { 0, 0x52D894, 0x52D898, 0x52D89C, 0x52D8A0, 0x52D8A8, 0, 0, 0x52D8A4, 0x52D8AC };
+    uint32_t go = MEM32(0x4F3218), e = go ? MEM32(go + 0x180) : 0, p = e < 10 && at[e] ? MEM32(at[e]) : 0, a;
+    if (p >= 0x80000000u && p < 0x84000000u) return p;
+    for (a = 0x52D890; a <= 0x52D8AC; a += 4) { p = MEM32(a); if (p >= 0x80000000u && p < 0x84000000u) return p; }
+    return 0;
 }
 /* ---- route map ---- */
 static int nav_find(V3 p, float r, float dzmax)
@@ -3747,7 +3752,7 @@ static void dm_scores(uint32_t mine_idx, DWORD now)
         if (s_my_slot < 0 && mine_idx != NONE_IDX && MEM32(e + 0x2C) == mine_idx) s_my_slot = (int)i;
         {   /* objective games: the slayer table is NULL; the game engine's own globals (0x52D8A0) keep the players'
              * scores the same way (2026-12-19 king: hill seconds; territories: points; lo 16 bits) */
-            uint32_t sb = MEM32(0x52D898);
+            uint32_t sb = s_ob_mode ? 0 : MEM32(0x52D898);   /* objective games: a slayer pointer left from before is stale */
             if (sb < 0x80000000u) { sb = ob_engine_globals(); v = sb ? (int32_t)(MEM32(sb + 0x20C + i * 0x1C) & 0xFFFF) : -1; }
             else v = (int32_t)MEM32(sb + 0x20C + i * 0x1C);
         }
@@ -7547,7 +7552,9 @@ static void bot_step(DWORD now)
                      * building" on Outskirts), unless it fell or died near there before */
                     /* ...but not a side-step out of the other player's line of fire, and not when its next route point
                      * is up here: on The Arbiter's walkway the lane side-step walked it off the edge (auto110) */
-                    if (!drop_ok && s_mode == BOT_LEAD && !deep && !lane_now &&
+                    /* multiplayer too (2026-12-20 Land Grab on Ascension: both red bots spent the match on their
+                     * spawn walkway, every way to the territories a short drop: red 0, blue 215) */
+                    if (!drop_ok && (s_mode == BOT_LEAD || s_mp) && !deep && !lane_now &&
                         !(s_route_used && s_route_b >= 0 && s_route_b < s_nav_n && s_nav[s_route_b].z > me.z - 1.0f)) {
                         int k, bad = 0;
                         for (k = 0; k < s_spot_n; k++)
