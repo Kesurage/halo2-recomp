@@ -280,6 +280,11 @@ static const SrvIniKey s_ini_keys[] = {
     { "server", "peers", "", "Players' addresses over a VPN (Tailscale, ZeroTier, NetBird), which does not carry\n"
                              "; the LAN broadcast: host or host:port, comma-separated. Empty: only the LAN and\n"
                              "; players heard from." },
+    { "server", "consoles", "0", "Real Xbox consoles on this LAN (Linux): 1 (the LAN card of the default route) or an\n"
+                                "; interface name (eth0): System Link frames go to and come from the LAN card itself,\n"
+                                "; with the retail System Link key from data/Identity (titlekeys.bin, or a 16-byte\n"
+                                "; lankey.bin). Needs raw sockets (Docker: cap_add NET_RAW, host network). Recomp\n"
+                                "; players then need System Link set to Xbox consoles and xemu too. 0: off." },
     { "web", "enabled", "1", "1: the web page (kick, ban, playlist, options) is on. 0: off." },
     { "web", "port", "8080", "Its port: http://<this machine>:8080/" },
     { "web", "password", "", "Its password. Empty: the page asks you to create one the first time you open it. (H2_WEB_PASSWORD overrides it.)" },

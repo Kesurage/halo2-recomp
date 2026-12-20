@@ -7,11 +7,15 @@ services:
     image: ghcr.io/dalves408/halo2-server:latest
     container_name: halo2-server
     network_mode: host          # System Link finds games by LAN broadcast
+    cap_add:
+      - NET_RAW                 # real Xbox consoles on the LAN (H2_CONSOLES below); harmless without them
     volumes:
       - /srv/halo2:/halo2
       - /etc/localtime:/etc/localtime:ro   # log times in the host's time zone
       - /var/run/tailscale:/var/run/tailscale   # the host's Tailscale (if it runs it): players in the tailnet find the server
     environment:
       H2_SERVER_NAME: "Halo 2 Server"   # the name players see, used on the first start only
+      # H2_CONSOLES: "1"        # real Xbox consoles on this LAN join too (1: the default route's card, or eth0 ...);
+      #                         # needs the retail System Link key in data/Identity (see README)
     restart: on-failure
     stop_grace_period: 15s

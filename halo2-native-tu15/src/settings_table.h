@@ -107,7 +107,7 @@ const SuRow su_rows[SU_COUNT] = {
     { SU_TAB_NETWORK, "Public server", "network", "public_server", 2, su_txt_public_server, su_val_public_server, 1, 0, 1,
       "Lists USA West Slayer, the public online server, in System Link's Available Games." },
     { SU_TAB_NETWORK, "System Link", "network", "syslink_consoles", 2, su_txt_syslink, su_val_syslink, 0, 1, 1,
-      "Who System Link plays with: other Halo 2 Recomp players, or Xbox consoles and xemu." },
+      "Who System Link plays with: other Halo 2 Recomp players, or Xbox consoles and xemu. Consoles on your network need a console identity, and on Windows the free Npcap (npcap.com); Linux asks for your password once." },
     { SU_TAB_AUDIO, "Speakers", "audio", "speakers", 3, su_txt_speakers, su_val_speakers, 0, 1, 1,
       "Headphones places the sound all around you; 5.1 sends six channels to a surround system. The game pans sounds front and back from its next start." },
     { SU_TAB_AUDIO, "Room reverb", "audio", "reverb", 2, su_txt_reverb, su_val_reverb, 1, 0, 1,

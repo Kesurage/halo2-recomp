@@ -405,6 +405,22 @@ int main(int argc, char **argv)
         GetPrivateProfileStringA("server", "peers", "", peers, sizeof peers, ini);
         if (peers[0]) set_default("RECOMP_NET_PEERS", peers);
     }
+    {   /* data/server.ini [server] consoles= (issue #47): real Xbox consoles on the LAN (nvnet_link.c raw frames) and
+         * the retail System Link key they need: the identity's title keys, or data/Identity/lankey.bin (16 bytes).
+         * H2_CONSOLES / RECOMP_NET_CONSOLES in the environment come first. */
+        char ini[4096], con[64] = "";
+        const char *e = getenv("H2_CONSOLES");
+        snprintf(ini, sizeof ini, "%s\\data\\server.ini", root);
+        if (e && *e) snprintf(con, sizeof con, "%s", e);
+        else GetPrivateProfileStringA("server", "consoles", "0", con, sizeof con, ini);
+        if (con[0] && strcmp(con, "0") != 0) {
+            struct stat st;
+            set_default("RECOMP_NET_CONSOLES", con);
+            set_default("RECOMP_XBOX_TITLE_LAN_KEY", "1");
+            if (stat("data/Identity/lankey.bin", &st) == 0 && st.st_size == 16)
+                set_default("RECOMP_XBOX_LAN_KEY", "data/Identity/lankey.bin");
+        }
+    }
     set_default("RECOMP_LAUNCH_DIR", h2_data_name());
     setenv("RECOMP_XBLC_MIC", "0", 1);
     unsetenv("RECOMP_FB_WINDOW");

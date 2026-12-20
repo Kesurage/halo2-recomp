@@ -43,7 +43,13 @@ if [ -n "$PUID" ] && [ "$(id -u)" = "0" ]; then
     chown -R "$PUID:$PGID" "$H2_DIR/data"
     chown "$PUID:$PGID" "$H2_DIR"
     echo "[docker] running as user $PUID, group $PGID${UMASK:+, umask $UMASK}"
-    exec setpriv --reuid="$PUID" --regid="$PGID" --clear-groups /opt/h2server/h2server -cli "$@"
+    # Real Xbox consoles on the LAN ([server] consoles= / H2_CONSOLES) need raw sockets: the user keeps
+    # CAP_NET_RAW when the container has it (Docker's default set does; cap_add NET_RAW makes sure).
+    CAPS=""
+    BND=$(awk '/^CapBnd/ {print $2}' /proc/self/status 2>/dev/null)
+    if [ -n "$BND" ] && [ $(( (0x$BND >> 13) & 1 )) = 1 ]; then CAPS="--inh-caps=+net_raw --ambient-caps=+net_raw"; fi
+    # shellcheck disable=SC2086
+    exec setpriv --reuid="$PUID" --regid="$PGID" --clear-groups $CAPS /opt/h2server/h2server -cli "$@"
 fi
 
 exec /opt/h2server/h2server -cli "$@"   # a container has no tray: the terminal (docker logs, docker attach)

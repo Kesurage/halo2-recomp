@@ -94,6 +94,13 @@ typedef int nvl_socklen;
 #include <sys/un.h>
 #include <sys/time.h>
 #define NVL_TS_SOCKET 1                         /* the Tailscale service's socket (Linux; Android apps cannot reach it) */
+#include <sys/ioctl.h>
+#include <linux/if_packet.h>
+#include <linux/filter.h>
+#include <pthread.h>
+#include <sys/wait.h>
+#include <fcntl.h>
+#define NVL_RAW_LAN 1                           /* real consoles on the LAN: raw frames (nvlink consoles, below) */
 #endif
 typedef int SOCKET;
 typedef socklen_t nvl_socklen;
@@ -1041,7 +1048,7 @@ static LinkPeer s_peer[PEER_MAX];
 static CRITICAL_SECTION s_peer_lock;
 static volatile LONG s_peer_ready;
 static unsigned long long s_tx, s_tx_bytes;
-static const char *peer_via(char v) { return v == 'k' ? "XLink Kai" : v == 'x' ? "xemu" : "LAN"; }
+static const char *peer_via(char v) { return v == 'k' ? "XLink Kai" : v == 'x' ? "xemu" : v == 'c' ? "an Xbox on the LAN" : "LAN"; }
 static void peer_line(const LinkPeer *p, const char *what, DWORD now)
 {
     if (p->via != 'k' && is_public_ip(p->ip))
@@ -1049,6 +1056,9 @@ static void peer_line(const LinkPeer *p, const char *what, DWORD now)
                 p->mac[3], p->mac[4], p->mac[5], what);
     else if (p->via == 'k')
         fprintf(stderr, "  [NVNET] peer %02X:%02X:%02X:%02X:%02X:%02X %s (through XLink Kai)", p->mac[0], p->mac[1], p->mac[2],
+                p->mac[3], p->mac[4], p->mac[5], what);
+    else if (p->via == 'c')
+        fprintf(stderr, "  [NVNET] peer %02X:%02X:%02X:%02X:%02X:%02X %s (an Xbox on the LAN)", p->mac[0], p->mac[1], p->mac[2],
                 p->mac[3], p->mac[4], p->mac[5], what);
     else
         fprintf(stderr, "  [NVNET] peer %02X:%02X:%02X:%02X:%02X:%02X %s (%s %u.%u.%u.%u:%u)", p->mac[0], p->mac[1], p->mac[2],
@@ -1346,6 +1356,316 @@ int nvlink_instance(void)
     return s_inst;
 }
 
+/* Real Xbox consoles on the LAN (2026-12-20, issue #47; the reporter's h2bridge.py did this beside the server): a
+ * console speaks System Link as raw Ethernet (IPv4 UDP port 3074), not as frames in our UDP datagrams. With
+ * RECOMP_NET_CONSOLES set (1 or auto: the interface of the default route; else an interface name, e.g. eth0), Linux
+ * opens a raw socket on that interface: System Link frames heard on it come in like a LAN player's, and every System
+ * Link frame this machine sends also goes out on it as it is. The kernel filter passes only UDP 3074, so the LAN's
+ * other traffic costs nothing. Promiscuous mode while it is open (the kernel undoes it on close): after discovery a
+ * console sends to this machine's own (virtual) MAC, which the card would drop. Needs CAP_NET_RAW (Docker:
+ * cap_add NET_RAW with host networking; a service: setcap cap_net_raw+ep). The console only accepts traffic keyed
+ * with the retail System Link key, which the setting that turns this on also selects (the kernel's XboxLANKey). */
+/* An IPv4 UDP frame to or from port 3074: System Link (what a console sends and accepts) */
+static int raw_is_syslink(const uint8_t *f, int n)
+{
+    int ihl;
+    unsigned sp, dp;
+    if (n < 42 || f[12] != 0x08 || f[13] != 0x00 || f[23] != 17) return 0;
+    ihl = (f[14] & 0x0F) * 4;
+    if (ihl < 20 || n < 14 + ihl + 4) return 0;
+    sp = ((unsigned)f[14 + ihl] << 8) | f[15 + ihl];
+    dp = ((unsigned)f[16 + ihl] << 8) | f[17 + ihl];
+    return sp == 3074 || dp == 3074;
+}
+/* Console frames that reach this program through its own UDP socket from this machine: "XBLC" + the frame. The
+ * Linux game's helper (h2_console_link: it holds the raw-socket right the game, inside its read-only AppImage,
+ * cannot) and the Windows Npcap reader (below) send them. "XBLC" alone is the helper's "I'm here" (every 2 s): frames
+ * for the LAN go back to that address as "XBLC" + the frame. */
+#define CON_MAGIC "XBLC"
+static struct sockaddr_in s_con_helper;
+static volatile DWORD s_con_helper_at;
+static unsigned long s_con_in, s_con_out;
+#if defined(NVL_RAW_LAN)
+static int s_raw = -1;
+static int raw_default_iface(char *out, size_t n)
+{
+    char line[256], name[64];
+    unsigned long dst, gw, flags;
+    FILE *f = fopen("/proc/net/route", "r");
+    int ok = 0;
+    if (!f) return 0;
+    while (fgets(line, sizeof line, f))
+        if (sscanf(line, "%63s %lx %lx %lx", name, &dst, &gw, &flags) == 4 && dst == 0 && (flags & 1)) {
+            snprintf(out, n, "%s", name); ok = 1; break;
+        }
+    fclose(f);
+    return ok;
+}
+static void raw_open(void)
+{
+    /* tcpdump -dd "ip and udp port 3074": IPv4, UDP, first fragment, source or destination port 3074 */
+    static struct sock_filter prog[] = {
+        { 0x28, 0, 0, 0x0000000C }, { 0x15, 0, 10, 0x00000800 }, { 0x30, 0, 0, 0x00000017 }, { 0x15, 0, 8, 0x00000011 },
+        { 0x28, 0, 0, 0x00000014 }, { 0x45, 6, 0, 0x00001FFF }, { 0xB1, 0, 0, 0x0000000E }, { 0x48, 0, 0, 0x0000000E },
+        { 0x15, 2, 0, 0x00000C02 }, { 0x48, 0, 0, 0x00000010 }, { 0x15, 0, 1, 0x00000C02 }, { 0x06, 0, 0, 0x00040000 },
+        { 0x06, 0, 0, 0x00000000 },
+    };
+    struct sock_fprog fp = { (unsigned short)(sizeof prog / sizeof prog[0]), prog };
+    struct sockaddr_ll ll;
+    struct packet_mreq mr;
+    const char *e = getenv("RECOMP_NET_CONSOLES");
+    char ifn[64];
+    int fd, idx;
+    if (!e || !*e || !strcmp(e, "0")) return;
+    if (!strcmp(e, "1") || !strcmp(e, "auto")) {
+        if (!raw_default_iface(ifn, sizeof ifn)) {
+            fprintf(stderr, "  [NVNET] consoles on the LAN: no default route to find the LAN card; set the interface name\n");
+            return;
+        }
+    } else snprintf(ifn, sizeof ifn, "%s", e);
+    idx = (int)if_nametoindex(ifn);
+    if (!idx) { fprintf(stderr, "  [NVNET] consoles on the LAN: no interface %s\n", ifn); return; }
+    fd = socket(AF_PACKET, SOCK_RAW, htons(0x0003 /* ETH_P_ALL */));
+    if (fd < 0) {
+        char self[1024], h[1100], *sl;
+        ssize_t n = readlink("/proc/self/exe", self, sizeof self - 1);
+        int err = errno, helper = 0;
+        if (n > 0) {
+            self[n] = 0;
+            if ((sl = strrchr(self, '/')) != NULL) *sl = 0;
+            snprintf(h, sizeof h, "%s/h2_console_link", self);
+            helper = access(h, X_OK) == 0;
+        }
+        if (helper)                             /* the Linux game: its helper holds the right instead */
+            fprintf(stderr, "  [NVNET] consoles on the LAN: starting h2_console_link (this program has no raw-socket right)\n");
+        else
+            fprintf(stderr, "  [NVNET] consoles on the LAN: off, no raw socket here (%s): it needs CAP_NET_RAW "
+                            "(Docker: cap_add NET_RAW and network_mode host; a service: setcap cap_net_raw+ep)\n", strerror(err));
+        return;
+    }
+    memset(&ll, 0, sizeof ll);
+    ll.sll_family = AF_PACKET; ll.sll_protocol = htons(0x0003); ll.sll_ifindex = idx;
+    if (setsockopt(fd, SOL_SOCKET, SO_ATTACH_FILTER, &fp, sizeof fp) < 0 || bind(fd, (struct sockaddr *)&ll, sizeof ll) < 0) {
+        fprintf(stderr, "  [NVNET] consoles on the LAN: off, %s could not be opened (%s)\n", ifn, strerror(errno));
+        close(fd);
+        return;
+    }
+    memset(&mr, 0, sizeof mr);
+    mr.mr_ifindex = idx; mr.mr_type = PACKET_MR_PROMISC;
+    if (setsockopt(fd, SOL_PACKET, PACKET_ADD_MEMBERSHIP, &mr, sizeof mr) < 0)
+        fprintf(stderr, "  [NVNET] consoles on the LAN: promiscuous mode refused (%s): consoles may find games but not join\n", strerror(errno));
+    s_raw = fd;
+    fprintf(stderr, "  [NVNET] consoles on the LAN: on, System Link frames (UDP 3074) on %s%s\n", ifn,
+            (getenv("RECOMP_XBOX_TITLE_LAN_KEY") && getenv("RECOMP_XBOX_TITLE_LAN_KEY")[0] == '1' && getenv("RECOMP_XBOX_TITLE_KEYS")) ||
+            getenv("RECOMP_XBOX_LAN_KEY") ? "" : "; no retail System Link key (data/Identity): consoles will not accept this machine's games");
+}
+static void raw_send(const uint8_t *frame, int len)
+{
+    if (s_raw >= 0 && raw_is_syslink(frame, len) && send(s_raw, frame, (size_t)len, 0) == len)
+        s_con_out++;
+}
+/* The Linux game runs from inside its AppImage (read-only), so it cannot be given the raw-socket right itself. Its
+ * helper h2_console_link (beside the game in usr/bin) is copied to the install folder's data/ and given the right
+ * once (pkexec setcap: the desktop asks for the password once; after an update that changed the helper, once more);
+ * the game starts it and they talk through this program's UDP socket (CON_MAGIC). Without a password prompt (Steam
+ * Deck Game Mode) the log gives the one command to run. */
+static int helper_same(const char *a, const char *b)
+{
+    FILE *fa = fopen(a, "rb"), *fb = fopen(b, "rb");
+    int same = fa && fb, ca, cb;
+    while (same) { ca = getc(fa); cb = getc(fb); if (ca != cb) same = 0; else if (ca == EOF) break; }
+    if (fa) fclose(fa);
+    if (fb) fclose(fb);
+    return same;
+}
+static int helper_copy(const char *src, const char *dst)
+{
+    char tmp[1100];
+    FILE *fi, *fo;
+    int c;
+    if (helper_same(src, dst)) return 1;
+    snprintf(tmp, sizeof tmp, "%s.tmp", dst);
+    if (!(fi = fopen(src, "rb"))) return 0;
+    if (!(fo = fopen(tmp, "wb"))) { fclose(fi); return 0; }
+    while ((c = getc(fi)) != EOF) putc(c, fo);
+    fclose(fi);
+    if (fclose(fo) != 0 || chmod(tmp, 0755) != 0 || rename(tmp, dst) != 0) { unlink(tmp); return 0; }
+    return 1;
+}
+static int helper_run(char *const argv[], int wait_ms)
+{
+    pid_t pid = fork(), r;
+    int st = 0, waited = 0;
+    if (pid < 0) return -1;
+    if (pid == 0) {
+        int fd = open("/dev/null", O_RDWR);
+        if (fd >= 0) { dup2(fd, 0); if (fd > 2) close(fd); }
+        execv(argv[0], argv);
+        _exit(127);
+    }
+    for (;;) {
+        r = waitpid(pid, &st, wait_ms < 0 ? 0 : WNOHANG);
+        if (r == pid) return WIFEXITED(st) ? WEXITSTATUS(st) : 128;
+        if (r < 0) return -1;
+        if (wait_ms >= 0 && waited >= wait_ms) return -2;   /* still running */
+        usleep(100000); waited += 100;
+    }
+}
+static void *helper_thread(void *unused)
+{
+    char self[1024], src[1100], dst[1100], port[16], *sl;
+    const char *dir = getenv("H2_DIR"), *e = getenv("RECOMP_NET_CONSOLES");
+    ssize_t n = readlink("/proc/self/exe", self, sizeof self - 1);
+    int tried = 0, r;
+    (void)unused;
+    if (n <= 0) return NULL;
+    self[n] = 0;
+    if ((sl = strrchr(self, '/')) != NULL) *sl = 0;
+    snprintf(src, sizeof src, "%s/h2_console_link", self);
+    if (access(src, X_OK) != 0) {
+        fprintf(stderr, "  [NVNET] consoles on the LAN: off (no raw-socket right, and no h2_console_link beside the program)\n");
+        return NULL;
+    }
+    if (dir && *dir) {
+        snprintf(dst, sizeof dst, "%s/data/h2_console_link", dir);
+        if (!helper_copy(src, dst)) { fprintf(stderr, "  [NVNET] consoles on the LAN: off, h2_console_link could not be copied to %s/data\n", dir); return NULL; }
+    } else snprintf(dst, sizeof dst, "%s", src);
+    snprintf(port, sizeof port, "%d", s_port + s_inst);
+    for (;;) {
+        char *argv[] = { dst, (char *)(e && strcmp(e, "1") ? e : "auto"), port, NULL };
+        r = helper_run(argv, -1);              /* runs until the game ends, or exits at once without the right */
+        if (r == 3 && !tried) {                /* no raw-socket right yet: ask once */
+            char *pk[] = { (char *)"/usr/bin/pkexec", (char *)"/usr/sbin/setcap", (char *)"cap_net_raw+ep", dst, NULL };
+            char *pk2[] = { (char *)"/usr/bin/pkexec", (char *)"/sbin/setcap", (char *)"cap_net_raw+ep", dst, NULL };
+            tried = 1;
+            fprintf(stderr, "  [NVNET] consoles on the LAN: asking for the password once, to let h2_console_link reach the LAN card\n");
+            if (helper_run(access("/usr/sbin/setcap", X_OK) == 0 ? pk : pk2, -1) == 0) continue;
+            fprintf(stderr, "  [NVNET] consoles on the LAN: off; to turn it on, run once in a terminal:\n"
+                            "      sudo setcap cap_net_raw+ep \"%s\"\n", dst);
+            return NULL;
+        }
+        if (r == 3 || r == 2 || r == 127 || r < 0) {
+            fprintf(stderr, "  [NVNET] consoles on the LAN: off, h2_console_link stopped (%d)\n", r);
+            return NULL;
+        }
+        sleep(5);                              /* it ended (the LAN card went away): start it again */
+    }
+}
+static void con_helper_start(void)
+{
+    const char *e = getenv("RECOMP_NET_CONSOLES");
+    pthread_t t;
+    if (!e || !*e || !strcmp(e, "0")) return;
+    if (pthread_create(&t, NULL, helper_thread, NULL) == 0) pthread_detach(t);
+}
+#endif
+
+#if defined(_WIN32)
+/* Windows: raw Ethernet needs Npcap (https://npcap.com, free for players; it cannot be shipped with the game). When
+ * it is installed, wpcap.dll is loaded from System32\Npcap: the LAN card of the default route (or RECOMP_NET_CONSOLES=
+ * the adapter's {GUID}) is opened promiscuous with the filter "udp port 3074"; a thread hands each frame heard to this
+ * program's own socket (CON_MAGIC, above) and frames for the LAN go out with pcap_sendpacket. Without Npcap the log
+ * and the setting's help say where to get it. */
+typedef struct { unsigned bf_len; void *bf_insns; } nvl_bpf;
+typedef struct { long tv_sec, tv_usec; unsigned caplen, len; } nvl_pkthdr;
+static void *(__cdecl *p_open_live)(const char *, int, int, int, char *);
+static int (__cdecl *p_compile)(void *, nvl_bpf *, const char *, int, unsigned);
+static int (__cdecl *p_setfilter)(void *, nvl_bpf *);
+static void (__cdecl *p_freecode)(nvl_bpf *);
+static int (__cdecl *p_next_ex)(void *, nvl_pkthdr **, const unsigned char **);
+static int (__cdecl *p_sendpacket)(void *, const unsigned char *, int);
+static int (__cdecl *p_setdirection)(void *, int);
+static void *s_pcap;
+static DWORD WINAPI pcap_thread(LPVOID unused)
+{
+    SOCKET u = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    struct sockaddr_in me;
+    char buf[4 + NVLINK_MAX_FRAME];
+    (void)unused;
+    memset(&me, 0, sizeof me);
+    me.sin_family = AF_INET; me.sin_addr.s_addr = htonl(INADDR_LOOPBACK); me.sin_port = htons((unsigned short)(s_port + s_inst));
+    memcpy(buf, CON_MAGIC, 4);
+    for (;;) {
+        nvl_pkthdr *h; const unsigned char *d;
+        int r = p_next_ex(s_pcap, &h, &d);
+        if (r < 0) { fprintf(stderr, "  [NVNET] consoles on the LAN: Npcap stopped reading (%d)\n", r); break; }
+        if (r == 0 || h->caplen < 14 || h->caplen > NVLINK_MAX_FRAME || !memcmp(d + 6, s_mac, 6) ||
+            !raw_is_syslink(d, (int)h->caplen)) continue;
+        memcpy(buf + 4, d, h->caplen);
+        sendto(u, buf, 4 + (int)h->caplen, 0, (const struct sockaddr *)&me, sizeof me);
+    }
+    closesocket(u);
+    return 0;
+}
+static void pcap_start(void)
+{
+    const char *e = getenv("RECOMP_NET_CONSOLES");
+    char dll[MAX_PATH], dev[160] = "", err[512] = "";
+    HMODULE m;
+    nvl_bpf prog;
+    UINT n;
+    if (!e || !*e || !strcmp(e, "0")) return;
+    n = GetSystemDirectoryA(dll, MAX_PATH - 24);
+    if (!n || n >= MAX_PATH - 24) return;
+    strcat(dll, "\\Npcap\\wpcap.dll");
+    m = LoadLibraryExA(dll, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
+    if (!m) {
+        fprintf(stderr, "  [NVNET] consoles on the LAN: off, Npcap is not installed (https://npcap.com): Windows needs it "
+                        "to reach the LAN card; Xbox consoles cannot see this game without it\n");
+        return;
+    }
+    p_open_live = (void *(__cdecl *)(const char *, int, int, int, char *))GetProcAddress(m, "pcap_open_live");
+    p_compile = (int (__cdecl *)(void *, nvl_bpf *, const char *, int, unsigned))GetProcAddress(m, "pcap_compile");
+    p_setfilter = (int (__cdecl *)(void *, nvl_bpf *))GetProcAddress(m, "pcap_setfilter");
+    p_freecode = (void (__cdecl *)(nvl_bpf *))GetProcAddress(m, "pcap_freecode");
+    p_next_ex = (int (__cdecl *)(void *, nvl_pkthdr **, const unsigned char **))GetProcAddress(m, "pcap_next_ex");
+    p_sendpacket = (int (__cdecl *)(void *, const unsigned char *, int))GetProcAddress(m, "pcap_sendpacket");
+    p_setdirection = (int (__cdecl *)(void *, int))GetProcAddress(m, "pcap_setdirection");
+    if (!p_open_live || !p_compile || !p_setfilter || !p_freecode || !p_next_ex || !p_sendpacket) {
+        fprintf(stderr, "  [NVNET] consoles on the LAN: off, this Npcap is too old\n");
+        return;
+    }
+    if (e[0] == '{') snprintf(dev, sizeof dev, "\\Device\\NPF_%s", e);
+    else {   /* the adapter the default route leaves by (a routing-table lookup: nothing is sent) */
+        DWORD idx = 0;
+        ULONG sz = 32768;
+        IP_ADAPTER_ADDRESSES *aa = (IP_ADAPTER_ADDRESSES *)malloc(sz), *a;
+        if (aa && GetBestInterface(htonl(0x01010101), &idx) == NO_ERROR &&
+            GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER, NULL, aa, &sz) == NO_ERROR)
+            for (a = aa; a; a = a->Next)
+                if (a->IfIndex == idx) { snprintf(dev, sizeof dev, "\\Device\\NPF_%s", a->AdapterName); break; }
+        free(aa);
+    }
+    if (!dev[0]) { fprintf(stderr, "  [NVNET] consoles on the LAN: off, no LAN card with a default route\n"); return; }
+    s_pcap = p_open_live(dev, 65536, 1 /* promiscuous */, 20, err);
+    if (!s_pcap) { fprintf(stderr, "  [NVNET] consoles on the LAN: off, Npcap could not open the LAN card (%s)\n", err); return; }
+    if (p_setdirection) p_setdirection(s_pcap, 1 /* PCAP_D_IN */);
+    if (p_compile(s_pcap, &prog, "ip and udp port 3074", 1, 0xFFFFFFFFu) == 0) { p_setfilter(s_pcap, &prog); p_freecode(&prog); }
+    CloseHandle(CreateThread(NULL, 0, pcap_thread, NULL, 0, NULL));
+    fprintf(stderr, "  [NVNET] consoles on the LAN: on, System Link frames (UDP 3074) through Npcap%s\n",
+            (getenv("RECOMP_XBOX_TITLE_LAN_KEY") && getenv("RECOMP_XBOX_TITLE_LAN_KEY")[0] == '1' && getenv("RECOMP_XBOX_TITLE_KEYS")) ||
+            getenv("RECOMP_XBOX_LAN_KEY") ? "" : "; no retail System Link key (a console identity): consoles will not accept this game");
+}
+#endif
+
+/* System Link frames for consoles on the LAN: the raw socket, the helper, or Npcap */
+static void con_send(const uint8_t *frame, int len)
+{
+    if (!raw_is_syslink(frame, len)) return;
+#if defined(NVL_RAW_LAN)
+    if (s_raw >= 0) { raw_send(frame, len); return; }
+#endif
+#if defined(_WIN32)
+    if (s_pcap) { if (p_sendpacket(s_pcap, frame, len) == 0) s_con_out++; return; }
+#endif
+    if (s_con_helper_at && GetTickCount() - s_con_helper_at < 10000 && s_sock != INVALID_SOCKET) {
+        char buf[4 + NVLINK_MAX_FRAME];
+        memcpy(buf, CON_MAGIC, 4);
+        memcpy(buf + 4, frame, (size_t)len);
+        if (sendto(s_sock, buf, 4 + len, 0, (const struct sockaddr *)&s_con_helper, sizeof s_con_helper) == 4 + len) s_con_out++;
+    }
+}
+
 int nvlink_open(const uint8_t mac[6])
 {
 #if defined(_WIN32)
@@ -1459,6 +1779,13 @@ int nvlink_open(const uint8_t mac[6])
     fprintf(stderr, "  [NVNET] players heard over a VPN without broadcast are answered directly%s\n",
             getenv("RECOMP_NET_PEERS") && *getenv("RECOMP_NET_PEERS") ? "; peers setting in use" : "");
     kai_open();
+#if defined(NVL_RAW_LAN)
+    raw_open();
+    if (s_raw < 0) con_helper_start();
+#endif
+#if defined(_WIN32)
+    pcap_start();
+#endif
     return 0;
 }
 
@@ -1483,6 +1810,7 @@ void nvlink_send(const uint8_t *frame, int len)
     }
     if (s_xemu.sin_port)
         sendto(s_sock, buf + 4, len, 0, (const struct sockaddr *)&s_xemu, sizeof s_xemu);
+    con_send(frame, len);
     if (s_kai != INVALID_SOCKET && s_kai_want && s_kai_state == NVLINK_KAI_CONNECTED) {
         memcpy(buf, "e;e;", 4);                 /* the same buffer: "e;e;" + the frame */
         sendto(s_kai, buf, 4 + len, 0, (const struct sockaddr *)&s_kai_to, sizeof s_kai_to);
@@ -1512,9 +1840,32 @@ int nvlink_recv(uint8_t *frame, int max, int timeout_ms)
     FD_ZERO(&rs); FD_SET(s_sock, &rs);
     if (s_kai != INVALID_SOCKET) FD_SET(s_kai, &rs);
     tv.tv_sec = timeout_ms / 1000; tv.tv_usec = (timeout_ms % 1000) * 1000;
-    /* nfds: ignored by Windows, the highest descriptor + 1 elsewhere */
-    if (select((int)((s_kai != INVALID_SOCKET && s_kai > s_sock ? s_kai : s_sock) + 1), &rs, NULL, NULL, &tv) <= 0)
-        return 0;
+    {   /* nfds: ignored by Windows, the highest descriptor + 1 elsewhere */
+        int top = (int)(s_kai != INVALID_SOCKET && s_kai > s_sock ? s_kai : s_sock);
+#if defined(NVL_RAW_LAN)
+        if (s_raw >= 0) { FD_SET(s_raw, &rs); if (s_raw > top) top = s_raw; }
+#endif
+        if (select(top + 1, &rs, NULL, NULL, &tv) <= 0)
+            return 0;
+    }
+#if defined(NVL_RAW_LAN)
+    if (s_raw >= 0 && FD_ISSET(s_raw, &rs)) {   /* a console on the LAN */
+        struct sockaddr_ll from;
+        socklen_t fl = sizeof from;
+        n = (int)recvfrom(s_raw, buf, sizeof buf, 0, (struct sockaddr *)&from, &fl);
+        if (n >= 14 && from.sll_pkttype != PACKET_OUTGOING && raw_is_syslink((const uint8_t *)buf, n) &&
+            memcmp(buf + 6, s_mac, 6) != 0 && peer_heard((const uint8_t *)buf + 6, NULL, 'c', n)) {
+            s_con_in++;
+            lan_seen((const uint8_t *)buf + 6);
+            s_last_xemu = 0;
+            if (n > max) n = max;
+            memcpy(frame, buf, (size_t)n);
+            return n;
+        }
+        if (!FD_ISSET(s_sock, &rs) && !(s_kai != INVALID_SOCKET && FD_ISSET(s_kai, &rs)))
+            return 0;
+    }
+#endif
     if (s_kai != INVALID_SOCKET && FD_ISSET(s_kai, &rs)) {
         struct sockaddr_in from;
         nvl_socklen fl = sizeof from;
@@ -1558,6 +1909,23 @@ int nvlink_recv(uint8_t *frame, int max, int timeout_ms)
             return 0;
         }
         if (n == 4 + 6 + 8 && !memcmp(buf, PONG_MAGIC, 4)) { pong_heard(buf); return 0; }
+        if (n >= 4 && !memcmp(buf, CON_MAGIC, 4) && from.sin_addr.s_addr == htonl(INADDR_LOOPBACK)) {
+            if (n == 4) {                       /* the helper's "I'm here" */
+                if (!s_con_helper_at) fprintf(stderr, "  [NVNET] consoles on the LAN: on, through h2_console_link\n");
+                s_con_helper = from;
+                s_con_helper_at = GetTickCount() | 1u;
+                return 0;
+            }
+            n -= 4;                             /* a console's frame */
+            if (n < 14 || !raw_is_syslink((const uint8_t *)buf + 4, n) || !memcmp(buf + 4 + 6, s_mac, 6) ||
+                !peer_heard((const uint8_t *)buf + 4 + 6, NULL, 'c', n))
+                return 0;
+            s_con_in++;
+            lan_seen((const uint8_t *)buf + 4 + 6);
+            if (n > max) n = max;
+            memcpy(frame, buf + 4, (size_t)n);
+            return n;
+        }
         if (n == 4 + 6 && !memcmp(buf, HELLO_MAGIC, 4)) {   /* "I'm here": a machine to answer, not a frame */
             if (memcmp(buf + 4, s_mac, 6) != 0)
                 peer_heard((const uint8_t *)buf + 4, &from, 'l', 0);

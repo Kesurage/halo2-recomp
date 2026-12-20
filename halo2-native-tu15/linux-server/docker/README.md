@@ -126,6 +126,29 @@ without typing its address, the Android app included. The log says
 - Without the mount the server works as before: players who find it are answered.
 - Docker Desktop (Windows, Mac) cannot reach the host's Tailscale: run the Windows server there.
 
+## Real Xbox consoles
+
+A modded or retail Xbox on the same LAN running Halo 2 (title update 1.5) can find the server in System Link and join
+it, with no bridge or second container. A console speaks System Link as raw Ethernet, so the server reads and writes
+those frames on the host's LAN card itself.
+
+1. **The retail System Link key.** A console only accepts games keyed the way a retail Xbox keys Halo 2. Put it in
+   `data/Identity`: either a console identity's `titlekeys.bin` (from your own console's dumps, as for Xbox Live), or
+   a 16-byte `lankey.bin`.
+2. **Turn it on:** `H2_CONSOLES: "1"` in the compose file (or `consoles=1` under `[server]` in `data/server.ini`; on
+   Unraid, the template's "Xbox consoles" option). `1` uses the LAN card of the default route; to pick one, give its
+   name instead (`eth0`, `br0`: see `ip -br link`).
+3. **Host networking and raw sockets:** `network_mode: host` and `cap_add: [NET_RAW]` (both in the compose file
+   above; the Unraid template has them too).
+
+The log says `consoles on the LAN: on, System Link frames (UDP 3074) on eth0` at the start, and
+`peer ... heard (an Xbox on the LAN)` when a console shows up. If the key is missing it says so on the same line.
+Only System Link traffic (UDP port 3074) is read or sent; the kernel drops everything else before the server sees it.
+
+With the retail key, recomp players need **System Link: Xbox consoles and xemu** in their settings too, or they will
+not see this server. Linux only (Docker Desktop on Windows and macOS cannot reach the LAN card this way). Thanks to the
+reporter of issue #47, whose bridge showed the way.
+
 ## Build the image
 
 On Linux or in WSL, with Docker installed:

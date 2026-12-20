@@ -23,7 +23,7 @@ Console: click the container icon > Console, then run: h2server console</Overvie
   <Category>GameServers:</Category>
   <WebUI>http://[IP]:[PORT:8080]/</WebUI>
   <Icon>https://raw.githubusercontent.com/dalves408/halo2-recomp/main/halo2-native-tu15/linux-server/h2server.png</Icon>
-  <ExtraParams>--stop-timeout 15</ExtraParams>
+  <ExtraParams>--stop-timeout 15 --cap-add=NET_RAW</ExtraParams>
   <PostArgs/>
   <Config Name="Install folder" Target="/halo2" Default="/mnt/user/appdata/halo2-server" Mode="rw" Description="Holds game_files/ (set up from your disc image on the first start, or copied here from a Halo 2 Recomp install) and data/ (settings, profiles, logs, Map Pack maps; made on the first start)." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/halo2-server</Config>
   <Config Name="Halo 2 disc image" Target="/setup/halo2.iso" Default="" Mode="ro" Description="Your Halo 2 disc image (.iso or .xiso, Halo 2 USA/Europe), for the first start: the server sets up game_files/ in the Install folder from it. Leave empty once game_files/ is there." Type="Path" Display="always" Required="false" Mask="false"/>
@@ -39,4 +39,5 @@ Console: click the container icon > Console, then run: h2server console</Overvie
   <Config Name="UMASK" Target="UMASK" Default="000" Description="Permission mask for the files the server writes." Type="Variable" Display="advanced" Required="false" Mask="false">000</Config>
   <Config Name="Tailscale" Target="/var/run/tailscale" Default="/var/run/tailscale" Mode="rw" Description="The Tailscale plugin's socket folder: the server reads the tailnet's peers from it and tells them it is there, so players on Tailscale (phones and tablets too) find it without its address. Needs Host networking. Without the plugin it does nothing." Type="Path" Display="advanced" Required="false" Mask="false">/var/run/tailscale</Config>
   <Config Name="Peers" Target="RECOMP_NET_PEERS" Default="" Description="Optional: addresses of players' PCs over a VPN without broadcast (Tailscale, NetBird, WireGuard), comma-separated. Players who find the server are answered without it; list a PC here only if it does not see the server." Type="Variable" Display="advanced" Required="false" Mask="false"/>
+  <Config Name="Xbox consoles" Target="H2_CONSOLES" Default="0" Description="1: real Xbox consoles on this LAN (Halo 2 TU 1.5, System Link) can find and join the server, through the LAN card of the default route (or name one, e.g. eth0 or br0). Needs Host networking and the retail System Link key in data/Identity (titlekeys.bin from a console identity, or a 16-byte lankey.bin). Recomp players then need System Link set to Xbox consoles and xemu too." Type="Variable" Display="advanced" Required="false" Mask="false">0</Config>
 </Container>

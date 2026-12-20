@@ -481,6 +481,28 @@ Steam Deck and Android. No VPN, no port forwarding and no address to type: choos
 - **Public server** (F1 > NETWORK, `config.exe` > NETWORK; Linux and Android: the settings menu)
   turns it on or off. It is on by default, and the game only sends to the server while it is on.
 
+## System Link with real Xbox consoles
+
+An Xbox (Halo 2 with title update 1.5) on the same network can play System Link with the game and the
+dedicated server: set **System Link** to **Xbox and xemu** (on the server: `consoles=1` under `[server]` in
+`server.ini`, or `H2_CONSOLES=1` in Docker). A console only accepts games keyed the way a retail Xbox keys
+Halo 2, so this needs a console identity (the XBOX LIVE tab in config.exe), and every recomp player in that
+game needs the same setting.
+
+A console speaks System Link as raw network frames, which a normal program cannot send:
+
+- **Windows:** install the free [Npcap](https://npcap.com) once (the default options). Without it the log
+  says so and consoles do not see the game.
+- **Linux (the AppImage, Steam Deck):** the game copies a small helper, `h2_console_link`, into the install
+  folder's `data` and asks for your password once to let it reach the network card. Where no password
+  prompt can appear (Steam Deck Game Mode), the log gives the one command to run in a terminal instead:
+  `sudo setcap cap_net_raw+ep "<install folder>/data/h2_console_link"` (again after an update that changed it).
+- **Linux server:** the service has the right already; in Docker add `cap_add: [NET_RAW]` with host networking.
+- **Android:** not possible (no raw network access for apps); xemu still works over its UDP link.
+
+Only System Link traffic (UDP port 3074) is read or sent. The log shows
+`consoles on the LAN: on` at the start and `peer ... heard (an Xbox on the LAN)` when a console appears.
+
 ## System Link over a VPN
 
 From 1.2.1, System Link works over these VPNs, so friends in different places can play as if on

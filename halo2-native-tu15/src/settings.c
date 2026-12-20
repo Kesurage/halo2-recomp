@@ -451,7 +451,22 @@ static void boot_env(const Halo2Settings *s)
     env_if_unset("RECOMP_GPU_SMAA", s->aa ? "1" : "0");
     /* System Link with Xbox consoles and xemu: the kernel then takes the LAN key from the verified
      * identity's title keys (kernel_bridge.c); without that file the key stays the shared one. */
+    {   /* the dedicated server's [server] consoles= (server.ini beside settings.ini) turns it on there too */
+        char ini[MAX_PATH], *sl, con[64] = "";
+        halo2_settings_ini_path(ini, sizeof ini);
+        if (ini[0] && (sl = strrchr(ini, '\\')) != NULL) {
+            strcpy(sl + 1, "server.ini");
+            GetPrivateProfileStringA("server", "consoles", "0", con, sizeof con, ini);
+        }
+        if (con[0] && strcmp(con, "0") != 0) {
+            env_if_unset("RECOMP_XBOX_TITLE_LAN_KEY", "1");
+            env_if_unset("RECOMP_NET_CONSOLES", con);
+        }
+    }
     env_if_unset("RECOMP_XBOX_TITLE_LAN_KEY", s->syslink_consoles ? "1" : "0");
+    /* and consoles on the LAN speak raw Ethernet (issue #47): Windows reaches the LAN card through Npcap, the Linux
+     * game through its helper h2_console_link (nvnet_link.c); xemu needs neither */
+    env_if_unset("RECOMP_NET_CONSOLES", s->syslink_consoles ? "1" : "0");
     /* XLink Kai (the toolkit's DDS client): looked for on this PC while the setting is on; F1 switches it live
      * (nvlink_kai_enable). The app name and version show in XLink Kai's Metrics. */
     env_if_unset("RECOMP_NET_KAI", s->xlinkkai ? "1" : "0");

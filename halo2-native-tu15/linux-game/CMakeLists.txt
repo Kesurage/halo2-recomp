@@ -138,6 +138,7 @@ if(H2_LLD)      # lld also honours the Windows sources' #pragma comment(lib, ...
 endif()
 
 # the disc importers (as linux-server): the game sets itself up from the player's disc images (disc_setup.c)
+add_executable(h2_console_link console_link.c)   # real Xbox consoles on the LAN (nvnet_link.c starts it)
 foreach(tool halo2_import halo2_mappack)
     add_executable(${tool} ${H2_ROOT}/installer/${tool}.c ${H2_ROOT}/installer/posix/posix.c)
     target_include_directories(${tool} BEFORE PRIVATE ${H2_ROOT}/installer/posix ${H2_ROOT}/installer)

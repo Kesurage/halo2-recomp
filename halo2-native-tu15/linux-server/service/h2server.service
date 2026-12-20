@@ -30,6 +30,8 @@ TimeoutStopSec=30
 Restart=on-failure
 RestartSec=10
 UMask=0022
+# Real Xbox consoles on the LAN ([server] consoles= in server.ini) need raw sockets; unused while that is 0.
+AmbientCapabilities=CAP_NET_RAW
 # The server only needs its install folder and the network.
 NoNewPrivileges=true
 PrivateTmp=true

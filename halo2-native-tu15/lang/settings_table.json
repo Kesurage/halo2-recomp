@@ -62,7 +62,7 @@
      "help": "Lists USA West Slayer, the public online server, in System Link's Available Games."},
     {"id": "syslink", "c": "SYSLINK", "tab": "NETWORK", "label": "System Link", "ini": "network/syslink_consoles",
      "choices": [["Recomp players", 0], ["Xbox and xemu", 1]], "default": 0, "next_start": true, "launcher": false,
-     "help": "Who System Link plays with: other Halo 2 Recomp players, or Xbox consoles and xemu."},
+     "help": "Who System Link plays with: other Halo 2 Recomp players, or Xbox consoles and xemu. Consoles on your network need a console identity, and on Windows the free Npcap (npcap.com); Linux asks for your password once."},
 
     {"id": "speakers", "c": "SPEAKERS", "tab": "AUDIO", "label": "Speakers", "ini": "audio/speakers",
      "choices": [["Stereo", 0], ["Headphones (3D)", 1], ["5.1 surround", 2]], "default": 0, "next_start": true,
