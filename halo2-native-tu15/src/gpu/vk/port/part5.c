@@ -126,6 +126,7 @@ static void vsh_conv_key(const Nv2aXVsBatch *b, uint8_t conv[16])
  * #20). c[170] does not tell them apart (1, 1, 1 for both), so only the grid's own sizes are widened; each water
  * draw's shape is logged once ([WATER] draw) for other levels. */
 extern float g_h2_wide_fov;
+extern volatile float g_h2_fov_widen;   /* h2_interp.c: the field of view setting's widening (1 = none) */
 static float water_widen(const Vsh *v, uint32_t nindices, const float (*k)[4])
 {
     static float forced = -1.0f;
@@ -151,7 +152,7 @@ static float water_widen(const Vsh *v, uint32_t nindices, const float (*k)[4])
     }
     if (nindices != 8064 && nindices != 8568)
         return 0.0f;                            /* not the camera grid (a river or stream mesh) */
-    f = forced > 0.0f ? forced : g_h2_wide_fov;
+    f = forced > 0.0f ? forced : g_h2_wide_fov * (g_h2_fov_widen > 1.0f ? g_h2_fov_widen : 1.0f);
     return f > 1.0001f ? f : 0.0f;
 }
 

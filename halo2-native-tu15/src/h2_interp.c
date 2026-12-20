@@ -2053,6 +2053,9 @@ static void blend_camera_at(uint32_t va)
  * game's framing. The game's values are kept, so a frame where the game leaves the camera as it was is not
  * changed twice. */
 int g_h2_fov = 70;                       /* settings.c */
+/* how much wider than the game's own the view is drawn from the field of view setting (1 = the game's), for the
+ * water grid (d3d11_backend.c water_widen): at 90 the grid ended short of the screen's sides (2026-12-20) */
+volatile float g_h2_fov_widen = 1.0f;
 extern int g_h2_in_live;                 /* settings.c: Xbox Live keeps the game's own field of view */
 
 int g_h2_center_crosshair;               /* settings.c */
@@ -2162,6 +2165,7 @@ static void view_adjust(uint32_t camera, uint32_t camera2)
             memcpy(guest_floats(camera2), c, VIEW_FLOATS * 4);
     }
     s_view_have = 0;
+    g_h2_fov_widen = 1.0f;
     if (fov <= 0 || fov == 70 || g_h2_in_live)
         return;
     if (!(c[10] > 0.05f && c[10] < 3.0f) || !camera_at_a_body(c))
@@ -2171,6 +2175,7 @@ static void view_adjust(uint32_t camera, uint32_t camera2)
     memcpy(s_view_orig, c, sizeof s_view_orig);
     k = tanf((float)fov * 0.5f * 0.017453293f) / tanf(35.0f * 0.017453293f);
     c[10] = 2.0f * atanf(tanf(c[10] * 0.5f) * k);
+    g_h2_fov_widen = k;
     memcpy(s_view_last, c, sizeof s_view_last);
     s_view_have = 1;
     if (same2)
