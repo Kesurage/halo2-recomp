@@ -654,13 +654,93 @@ void mcpx_apu_vp_write(void *opaque, hwaddr addr, uint64_t val,
  * SGE data pointer resolution
  * ============================================================ */
 
+/* Which copy each scatter-gather entry names.
+ *
+ * Here a physical page number below 64 MB can name two pages: a heap page
+ * (its number is its address) and a page of the separate contiguous window.
+ * mcpx_apu_phys settles that from a record kept per page, and where a heap
+ * page with the number was named (MmGetPhysicalAddress) while the window page
+ * with it is allocated too, it answers RAM. That is wrong for a window buffer
+ * whose numbers a named heap block shares: the title's movie player keeps its
+ * sound ring in Halo 2's pinned window block, and when a sound bank in the
+ * heap had been named on the same numbers, the VP played the bank's RAM copy
+ * of those pages while Bink wrote the window copy -- the title-screen attract
+ * movie came out silent, or cut in and out where only some of the ring's
+ * pages collided, depending on where things landed that run (2026-12-20).
+ *
+ * DirectSound fills an entry right after naming its page, so the name made
+ * last for that page says which copy the entry means. Entries are scanned
+ * every 4th frame (sge_scan) and when the VP reads them (get_data_ptr); an
+ * entry whose value changed takes that answer then, for an ambiguous page
+ * only; any other page keeps mcpx_apu_phys's rule.
+ * The answer rides in bits 32-33 of the address get_data_ptr returns
+ * (1 RAM, 2 window), which mcpx_apu_phys reads before masking. */
+#define SGE_TRACK 4096u
+const volatile uint8_t *xbox_PhysLastTranslationMap(void);   /* kernel_memory.c */
+const volatile uint8_t *xbox_ContiguousPageMap(void);        /* xbox_memory_layout.c */
+int xbox_PhysRamPageNamed(uint32_t pa);
+static uint32_t s_sge_val[SGE_TRACK];
+static uint8_t  s_sge_kind[SGE_TRACK];
+static uint8_t  s_sge_seen[SGE_TRACK];
+
+static uint8_t sge_kind_for(uint32_t prd)
+{
+    uint32_t a = prd & 0x0FFFFFFFu;
+    uint8_t last;
+    if (a >= (64u << 20) || !xbox_PhysRamPageNamed(a) || !xbox_ContiguousPageMap()[a >> 12])
+        return 0;
+    last = xbox_PhysLastTranslationMap()[a >> 12];
+    return last == 1 || last == 2 ? last : 0;
+}
+
+static void sge_capture(unsigned int entry, uint32_t prd)
+{
+    uint8_t k = sge_kind_for(prd);
+    static int said;
+    if (k && s_sge_kind[entry] != k && said < 12) {
+        said++;
+        fprintf(stderr, "[APU] SGE %u -> %08X: page named both as RAM and window; the entry means the %s\n",
+                entry, prd, k == 2 ? "window" : "RAM");
+    }
+    s_sge_val[entry] = prd;
+    s_sge_kind[entry] = k;
+    s_sge_seen[entry] = 1;
+}
+
+/* Once a frame: entries the title rewrote since the last look take their
+ * answer while the title's own name for the page is still the latest. */
+static void sge_scan(MCPXAPUState *d)
+{
+    static unsigned int frame;
+    hwaddr base = d->regs[NV_PAPU_VPSGEADDR];
+    const uint8_t *page = NULL;
+    unsigned int i;
+    if (!base || ++frame % 4u) return;   /* every 4th frame: ~2.7 ms */
+    for (i = 0; i < SGE_TRACK; i++) {
+        uint32_t prd;
+        hwaddr at = base + i * 8u;
+        if (!page || !(at & 0xFFFu))      /* the table's pages, one lookup each */
+            page = mcpx_apu_phys(at & ~(hwaddr)0xFFFu);
+        prd = *(const uint32_t *)(page + (at & 0xFFFu));
+        if (!s_sge_seen[i] || s_sge_val[i] != prd)
+            sge_capture(i, prd);
+    }
+}
+
 static hwaddr get_data_ptr(hwaddr sge_base, unsigned int max_sge, uint32_t addr)
 {
     unsigned int entry = addr / TARGET_PAGE_SIZE;
     assert(entry <= max_sge);
     uint32_t prd_address =
         ldl_le_phys(address_space_memory, sge_base + entry * 4 * 2);
-    return prd_address + addr % TARGET_PAGE_SIZE;
+    hwaddr r = prd_address + addr % TARGET_PAGE_SIZE;
+    if (entry < SGE_TRACK) {
+        if (!s_sge_seen[entry] || s_sge_val[entry] != prd_address)
+            sge_capture(entry, prd_address);
+        if (s_sge_kind[entry])
+            r = (uint32_t)r | ((hwaddr)s_sge_kind[entry] << 32);
+    }
+    return r;
 }
 
 /* ============================================================
@@ -2009,6 +2089,7 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
         }
     }
 
+    sge_scan(d);
     starve_frame_end(mixbins);
     vp_trace_positions(d);
     vp_stat_report();

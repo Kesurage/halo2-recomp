@@ -111,7 +111,7 @@ extern volatile uint64_t mcpx_apu_phys_cache[256];
 extern volatile uint32_t g_xbox_phys_map_gen;
 static inline uint8_t *mcpx_apu_phys_fast(uint64_t addr) {
     uint32_t a = (uint32_t)addr & 0x0FFFFFFFu;
-    if (a < (64u << 20)) {
+    if (a < (64u << 20) && !(addr >> 32)) {   /* bits 32-33: an SGE entry's own answer (mcpx_apu_phys) */
         uint32_t page = a >> 12;
         uint64_t e = __atomic_load_n(&mcpx_apu_phys_cache[page & 255u], __ATOMIC_RELAXED);
         if ((uint32_t)(e >> 32) == __atomic_load_n(&g_xbox_phys_map_gen, __ATOMIC_ACQUIRE)

@@ -97,6 +97,11 @@ volatile uint64_t mcpx_apu_phys_cache[256];
 uint8_t *mcpx_apu_phys(uint64_t addr)
 {
     uint32_t a = (uint32_t)addr & 0x0FFFFFFFu;
+    /* An SGE entry that said which copy it means (get_data_ptr in apu_vp.c) */
+    if ((addr >> 32) == 2u && a < (64u << 20))
+        return g_apu_ram_ptr + 0x80000000u + a;
+    if ((addr >> 32) == 1u && a < (64u << 20))
+        return g_apu_ram_ptr + a;
     /* RAM above the window's 64 MB. On a 128 MB layout (a devkit) most of
      * the heap sits above 0x04000000, and so do the sound buffers a title
      * malloc()s and hands to DirectSound as plain pointers, which
