@@ -419,6 +419,8 @@ int main(int argc, char **argv)
             set_default("RECOMP_XBOX_TITLE_LAN_KEY", "1");
             if (stat("data/Identity/lankey.bin", &st) == 0 && st.st_size == 16)
                 set_default("RECOMP_XBOX_LAN_KEY", "data/Identity/lankey.bin");
+            else if (stat("data/Identity/titlekeys.bin", &st) == 0 && st.st_size == 288)
+                set_default("RECOMP_XBOX_LAN_KEY", "data/Identity/titlekeys.bin");   /* its first 16 bytes */
         }
     }
     set_default("RECOMP_LAUNCH_DIR", h2_data_name());
@@ -434,7 +436,10 @@ int main(int argc, char **argv)
         struct stat st;
         if (stat("data/Identity/eeprom.bin", &st) == 0) set_default("RECOMP_XBOX_EEPROM", "data/Identity/eeprom.bin");
         if (stat("data/Identity/eepromkey.bin", &st) == 0) set_default("RECOMP_XBOX_EEPROM_KEY_FILE", "data/Identity/eepromkey.bin");
-        if (stat("data/Identity/titlekeys.bin", &st) == 0) set_default("RECOMP_XBOX_TITLE_KEYS", "data/Identity/titlekeys.bin");
+        /* Not the identity's title keys (data/Identity/titlekeys.bin): the signature key in them also signs saves,
+         * so the server's own profiles, made without it, would read as damaged and it never got past the profile
+         * list (2026-12-21). System Link needs only the LAN key (consoles=, above), and the server never goes on
+         * Xbox Live. */
     }
 #ifndef H2_APP
     xbox_audio_off = 1;
