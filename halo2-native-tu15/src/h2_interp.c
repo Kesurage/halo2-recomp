@@ -910,6 +910,7 @@ typedef struct {
     float prev[3], cur[3], shown[3];
     double t;
     uint32_t shown_frame;
+    uint32_t upd_frame;         /* the frame of its last update */
     float step;
     int moved;
 } PointTrack;
@@ -973,12 +974,16 @@ static void blend_points(double now)
             s_dbg_points++;
             if (memcmp(raw, t->cur, sizeof raw)) {  /* moved: a new update */
                 float last = t->step;
+                int every = t->upd_frame == s_frame - 1;
                 memcpy(t->prev, t->shown_frame == s_frame - 1 ? t->shown : t->cur, sizeof raw);
                 memcpy(t->cur, raw, sizeof raw);
                 t->t = now;
+                t->upd_frame = s_frame;
                 t->step = sqrtf(dist2(t->prev, t->cur));
                 if (t->step > SNAP_DISTANCE && t->step > 3.0f * last + 1.0f)
                     memcpy(t->prev, t->cur, sizeof raw);    /* a jump: show it as it is */
+                if (every && pa->src == pa->field)
+                    memcpy(t->prev, t->cur, sizeof raw);    /* it moves every frame on its own (GitHub issue #50): nothing to blend */
             }
             if (s_lift_on && s_lift_mode == 0)
                 continue;                           /* test: flag file "0" turns the blend off */
@@ -1025,6 +1030,17 @@ static void restore_points(void)
             t->moved = 0;
             if (!memcmp(guest_floats(t->va), t->shown, sizeof t->shown))
                 memcpy(guest_floats(t->va), t->cur, sizeof t->cur);
+            else if (s_point_arrays[a].src == s_point_arrays[a].field &&
+                     (MEM32(t->va - s_point_arrays[a].field) & 0xFFFFu) == t->handle >> 16) {   /* the same particle, not a new one in its slot */
+                /* The game moved it during the frame, from the blended place (GitHub issue #50: Delta
+                 * Halo's cliff drips are moved every frame; each kept half a step of lag, fell at about
+                 * half speed and splashed in mid-air when their time ran out). Keep the game's move
+                 * and take the blend's offset back out. */
+                float *g = guest_floats(t->va);
+                uint32_t k;
+                for (k = 0; k < 3; k++)
+                    g[k] += t->cur[k] - t->shown[k];
+            }
         }
     }
 }
