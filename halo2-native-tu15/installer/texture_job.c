@@ -107,6 +107,23 @@ static void fail(const char *why)
 }
 
 
+static volatile LONG s_patchable;     /* the installed pack is the revision the small update starts from */
+
+double tj_update_mb(void)
+{
+#ifdef TP_PATCH_URL
+    if (s_patchable) return TP_PATCH_BYTES / 1e6;
+#endif
+    return 0;
+}
+
+int tj_pack_sizes(double *download_gb, double *installed_gb)
+{
+    *download_gb = TP_DOWNLOAD_BYTES / 1e9;
+    *installed_gb = TP_EXTRACTED_BYTES / 1e9;
+    return 1;
+}
+
 int tj_pack_outdated(const char *root)
 {
     char path[MAX_PATH + 32];
@@ -133,6 +150,9 @@ int tj_pack_outdated(const char *root)
         if (ok) {
             for (int i = 0; i < 32; ++i) swprintf_s(hex + i * 2, 65 - i * 2, L"%02x", out[i]);
             r = TP_OLDER_MANIFESTS[0] && wcsstr(TP_OLDER_MANIFESTS, hex) != NULL;
+#ifdef TP_PATCH_URL
+            InterlockedExchange(&s_patchable, r && !_wcsicmp(hex, TP_PATCH_BASE));
+#endif
         }
     }
     InterlockedExchange(&s_outdated, r);

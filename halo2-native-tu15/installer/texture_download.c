@@ -15,6 +15,8 @@
 #include <stdlib.h>
 #include <wchar.h>
 #include <wctype.h>
+#include <ctype.h>
+#include <string.h>
 
 #define CAP 32768
 static wchar_t url[CAP], cache[CAP], local[CAP], cancel_file[CAP], expected_hash[65];
@@ -289,7 +291,11 @@ done:
  * beside textures (texture_unpack.c), the result checked like Setup's TextureInstalledPackCurrent (the pinned
  * manifest, the file count and every file's size), and swapped in; then the downloads are deleted. The same steps and
  * checks as Setup's (texture_download_code.iss). A textures folder that is an earlier official revision is deleted
- * (they are never kept); anything else there is kept as textures.previous-<n>. */
+ * (they are never kept); anything else there is kept as textures.previous-<n>.
+ *
+ * The small update (TP_PATCH_*, texture_payload.iss TexturePatchFrom): when textures is the revision it starts from
+ * (its manifest), only the update is downloaded; its files are unpacked aside, each checked against the new manifest
+ * (pinned) and moved in, the manifest last, so an update that stops half way is still recognised and redone. */
 #include "texture_payload.h"
 #include "texture_unpack.h"
 
@@ -365,10 +371,13 @@ static int pack_is_older(const wchar_t *dir)
 
 static void del_tree(const wchar_t *dir)
 {
-    wchar_t pat[CAP], sub[CAP];
+    /* on the heap: each level of a deep tree would otherwise take 128 KB of the worker thread's stack, on top of
+     * run_install's large frame (a 4-deep staged update overflowed it) */
+    wchar_t *pat = (wchar_t *)malloc(sizeof(wchar_t) * CAP * 2), *sub = pat ? pat + CAP : NULL;
     WIN32_FIND_DATAW fd;
     HANDLE h;
-    if (swprintf_s(pat, CAP, L"%s\\*", dir) < 0) return;
+    if (!pat) return;
+    if (swprintf_s(pat, CAP, L"%s\\*", dir) < 0) { free(pat); return; }
     h = FindFirstFileW(pat, &fd);
     if (h != INVALID_HANDLE_VALUE) {
         do {
@@ -384,6 +393,7 @@ static void del_tree(const wchar_t *dir)
         FindClose(h);
     }
     RemoveDirectoryW(dir);
+    free(pat);
 }
 
 static int stopped_cb(void) { return stopped(); }
@@ -400,6 +410,168 @@ static int use_part(int i)
            swprintf_s(complete, CAP, L"%s\\texture.bin", cache) > 0 &&
            swprintf_s(validator, CAP, L"%s\\texture.bin.etag", cache) > 0;
 }
+
+#ifdef TP_PATCH_URL
+static unsigned long long fsize64(const wchar_t *p);
+
+static int use_patch(void)
+{
+    if (wcscpy_s(url, CAP, TP_PATCH_URL) || wcscpy_s(expected_hash, 65, TP_PATCH_SHA)) return 0;
+    expected_size = TP_PATCH_BYTES;
+    ready_local = 0;
+    local[0] = 0;
+    return swprintf_s(cache, CAP, L"%s\\data\\Downloads\\%s", game, expected_hash) > 0 &&
+           swprintf_s(partial, CAP, L"%s\\texture.bin.part", cache) > 0 &&
+           swprintf_s(complete, CAP, L"%s\\texture.bin", cache) > 0 &&
+           swprintf_s(validator, CAP, L"%s\\texture.bin.etag", cache) > 0;
+}
+
+/* dir (a textures folder) is the revision the update starts from */
+static int pack_is_base(const wchar_t *dir)
+{
+    wchar_t path[CAP], hex[65];
+    if (swprintf_s(path, CAP, L"%s\\manifest.txt", dir) < 0 || !file_sha256(path, hex)) return 0;
+    return !_wcsicmp(hex, TP_PATCH_BASE);
+}
+
+/* the "<sha256> <size>" the manifest text m gives the file rel ('\\' separators), or 0 */
+static int manifest_find(const char *m, const wchar_t *rel, wchar_t hex[65], unsigned long long *size)
+{
+    char name[1024], *s;
+    const char *p = m;
+    if (!WideCharToMultiByte(CP_UTF8, 0, rel, -1, name, sizeof name, NULL, NULL)) return 0;
+    for (s = name; *s; s++) if (*s == '\\') *s = '/';
+    while (*p) {
+        const char *e = strchr(p, '\n'), *nm;
+        size_t len = e ? (size_t)(e - p) : strlen(p), nl = strlen(name);
+        if (len > 66 && p[64] == ' ' && (nm = memchr(p + 65, ' ', len - 65)) != NULL) {
+            size_t rest = len - (size_t)(nm + 1 - p);
+            if (rest && p[len - 1] == '\r') rest--;
+            if (rest == nl && !_strnicmp(nm + 1, name, nl)) {
+                for (int i = 0; i < 64; i++) hex[i] = (wchar_t)tolower((unsigned char)p[i]);
+                hex[64] = 0;
+                *size = _strtoui64(p + 65, NULL, 10);
+                return 1;
+            }
+        }
+        if (!e) break;
+        p = e + 1;
+    }
+    return 0;
+}
+
+/* every file under dir (relative paths, '\\'), except manifest.txt and README.txt at its top */
+static int list_files(const wchar_t *dir, const wchar_t *sub, wchar_t ***out, int *n, int *cap)
+{
+    wchar_t *pat = (wchar_t *)malloc(sizeof(wchar_t) * CAP * 2), *rel = pat ? pat + CAP : NULL;  /* heap: recursion */
+    WIN32_FIND_DATAW fd;
+    HANDLE h;
+    int ok = 0;
+    if (!pat || swprintf_s(pat, CAP, sub[0] ? L"%s\\%s\\*" : L"%s\\*", dir, sub) < 0) { free(pat); return 0; }
+    h = FindFirstFileW(pat, &fd);
+    if (h == INVALID_HANDLE_VALUE) { free(pat); return 1; }
+    do {
+        if (!wcscmp(fd.cFileName, L".") || !wcscmp(fd.cFileName, L"..")) continue;
+        if (swprintf_s(rel, CAP, sub[0] ? L"%s\\%s" : L"%s%s", sub, fd.cFileName) < 0) goto done;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            if (!list_files(dir, rel, out, n, cap)) goto done;
+            continue;
+        }
+        if (!sub[0] && (!_wcsicmp(rel, L"manifest.txt") || !_wcsicmp(rel, L"README.txt"))) continue;
+        if (*n == *cap) {
+            wchar_t **grown = (wchar_t **)realloc(*out, sizeof **out * (size_t)(*cap = *cap ? *cap * 2 : 64));
+            if (!grown) goto done;
+            *out = grown;
+        }
+        if (!((*out)[(*n)++] = _wcsdup(rel))) goto done;
+    } while (FindNextFileW(h, &fd));
+    ok = 1;
+done:
+    FindClose(h);
+    free(pat);
+    return ok;
+}
+
+/* the whole small update over the textures folder pack (pack_is_base) */
+static DWORD run_patch(const wchar_t *pack)
+{
+    static wchar_t stage[CAP], staged[CAP], src[CAP], dst[CAP];   /* static: run_install's frame is large already */
+    wchar_t hex[65], want[65], **files = NULL;
+    const char *err = NULL;
+    char *m = NULL;
+    int n = 0, cap = 0, i;
+    unsigned long long size;
+    DWORD code = 4;
+    FILE *f;
+    long len;
+
+    if (!use_patch()) return 6;
+    InterlockedExchange64(&progress_base, 0);
+    InterlockedExchange64(&progress_total, (LONG64)TP_PATCH_BYTES);
+    if ((code = run_download(NULL)) != 0) return code;
+    swprintf_s(stage, CAP, L"%s\\.texture-patch-%lu", game, GetCurrentProcessId());
+    swprintf_s(staged, CAP, L"%s\\textures", stage);
+    del_tree(stage);
+    if (!CreateDirectoryW(stage, NULL)) { error_text = "The game folder could not be written to."; return 3; }
+    InterlockedExchange64(&progress_total, (LONG64)TP_PATCH_EXTRACTED_BYTES);
+    status(EXTRACTING, 0);
+    if (!tex_unpack(complete, stage, &progress, NULL, stopped_cb, &err)) {
+        del_tree(stage);
+        if (stopped()) return 2;
+        error_text = err ? err : "The texture update could not be unpacked.";
+        return 4;
+    }
+    status(INSTALLING, 0);
+    error_text = "The texture update failed its check.";
+    swprintf_s(src, CAP, L"%s\\manifest.txt", staged);
+    if (!file_sha256(src, hex) || _wcsicmp(hex, TP_MANIFEST_SHA256)) goto done;
+    if (_wfopen_s(&f, src, L"rb") || !f) goto done;
+    fseek(f, 0, SEEK_END);
+    len = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    m = (char *)malloc((size_t)len + 1);
+    if (m) m[fread(m, 1, (size_t)len, f)] = 0;
+    fclose(f);
+    if (!m || !list_files(staged, L"", &files, &n, &cap)) goto done;
+    for (i = 0; i < n; i++) {           /* every file in the update is one the new manifest lists, as it lists it */
+        swprintf_s(src, CAP, L"%s\\%s", staged, files[i]);
+        if (!manifest_find(m, files[i], want, &size) || fsize64(src) != size || !file_sha256(src, hex) ||
+            _wcsicmp(hex, want)) goto done;
+    }
+    error_text = "The texture update could not be moved into the game folder (is a file in it open?).";
+    code = 3;
+    for (i = 0; i <= n + 1; i++) {      /* the files, then README.txt, then manifest.txt */
+        const wchar_t *rel = i < n ? files[i] : i == n ? L"README.txt" : L"manifest.txt";
+        wchar_t *slash;
+        int tries = 0;
+        if (stopped()) { code = 2; goto done; }
+        swprintf_s(src, CAP, L"%s\\%s", staged, rel);
+        swprintf_s(dst, CAP, L"%s\\%s", pack, rel);
+        if (GetFileAttributesW(src) == INVALID_FILE_ATTRIBUTES) continue;
+        for (slash = wcschr(dst + wcslen(pack) + 1, L'\\'); slash; slash = wcschr(slash + 1, L'\\')) {
+            *slash = 0;
+            CreateDirectoryW(dst, NULL);
+            *slash = L'\\';
+        }
+        while (!MoveFileExW(src, dst, MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED) && ++tries < 20) Sleep(250);
+        if (tries >= 20) goto done;
+    }
+    error_text = "The updated texture pack failed its check.";
+    code = 4;
+    if (!pack_is_current(pack)) goto done;
+    DeleteFileW(complete);
+    DeleteFileW(partial);
+    DeleteFileW(validator);
+    RemoveDirectoryW(cache);
+    code = 0;
+done:
+    del_tree(stage);
+    for (i = 0; i < n; i++) free(files[i]);
+    free(files);
+    free(m);
+    return code;
+}
+#endif
 
 static unsigned long long fsize64(const wchar_t *p)
 {
@@ -430,6 +602,9 @@ static DWORD WINAPI run_install(void *unused)
     swprintf_s(pack, CAP, L"%s\\textures", game);
     status(CHECKING, 0);
     if (pack_is_current(pack)) { install_current = 1; code = 0; goto out; }
+#ifdef TP_PATCH_URL
+    if (pack_is_base(pack)) { code = run_patch(pack); goto out; }
+#endif
 
     /* room for what is still to download, and for the unpacked pack */
     for (i = 0; i < TP_PARTS; i++) {

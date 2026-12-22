@@ -38,6 +38,7 @@ static char s_phase[16], s_text[200], s_err[256];
 static int s_pm = -1;
 static char s_flag[PATH_MAX];
 static volatile int s_outdated = -1;     /* tj_pack_outdated: -1 not read yet */
+static volatile int s_patchable;          /* the installed pack is the one the small update starts from */
 
 static void setup_dir(char *out, size_t n)
 {
@@ -111,6 +112,10 @@ int tj_pack_outdated(const char *root)
             if (payload_value("TextureOlderManifests", older, sizeof older)) {
                 for (i = 0; older[i]; i++) if (older[i] >= 'A' && older[i] <= 'F') older[i] += 32;
                 r = strstr(older, hex) != NULL;
+            }
+            if (payload_value("TextureBaseManifestSHA256", older, sizeof older)) {
+                for (i = 0; older[i]; i++) if (older[i] >= 'A' && older[i] <= 'F') older[i] += 32;
+                __atomic_store_n(&s_patchable, r && !strcmp(older, hex), __ATOMIC_SEQ_CST);
             }
         }
         EVP_MD_CTX_free(ctx);
@@ -318,4 +323,13 @@ int tj_pack_sizes(double *download_gb, double *installed_gb)
     *download_gb = dl / 1e9;
     if (payload_value("TextureExtractedBytes", v, sizeof v)) *installed_gb = strtod(v, NULL) / 1e9;
     return 1;
+}
+
+/* the small update's download in MB when the installed pack is the revision it starts from (tj_pack_outdated
+ * read it), else 0: the full pack is downloaded */
+double tj_update_mb(void)
+{
+    char v[64];
+    if (!s_patchable || !payload_value("TexturePatchBytes", v, sizeof v)) return 0;
+    return strtod(v, NULL) / 1e6;
 }

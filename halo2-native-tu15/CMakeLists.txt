@@ -366,6 +366,16 @@ foreach(_i RANGE 1 ${_TP_TexturePartCount})
     string(APPEND _tp_shas "L${_TP_TextureSHA256${_i}}, ")
     string(APPEND _tp_bytes "${_TP_TextureBytes${_i}}ull, ")
 endforeach()
+# the small update from one earlier revision (TexturePatchFrom), when this revision has one
+set(_tp_patch "")
+if(DEFINED _TP_TexturePatchURL)
+    set(_tp_patch "#define TP_PATCH_URL L${_TP_TexturePatchURL}
+#define TP_PATCH_SHA L${_TP_TexturePatchSHA256}
+#define TP_PATCH_BYTES ${_TP_TexturePatchBytes}ull
+#define TP_PATCH_EXTRACTED_BYTES ${_TP_TexturePatchExtractedBytes}ull
+#define TP_PATCH_BASE L${_TP_TextureBaseManifestSHA256}
+")
+endif()
 if(NOT DEFINED _TP_TextureOlderManifests)
     set(_TP_TextureOlderManifests "\"\"")
 endif()
@@ -382,7 +392,7 @@ static const unsigned long long TP_BYTES[TP_PARTS] = { ${_tp_bytes}};
 #define TP_MANIFEST_SHA256 L${_TP_TextureManifestSHA256}
 #define TP_OLDER_MANIFESTS L${_TP_TextureOlderManifests}
 #define TP_DISPLAY_VERSION ${_TP_TextureDisplayVersion}
-")
+${_tp_patch}")
 configure_file(${CMAKE_CURRENT_BINARY_DIR}/generated/texture_payload.h.new
                ${CMAKE_CURRENT_BINARY_DIR}/generated/texture_payload.h COPYONLY)
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/installer/texture_payload.iss)

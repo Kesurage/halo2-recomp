@@ -182,7 +182,6 @@ static void install_root(char *out, size_t n)
 /* ---- the hi-res texture pack (issue #43): with no pack, or an earlier official revision of it, the Hi-res textures
  * row downloads and installs the current one while the game runs (texture_job_linux.c runs the AppImage's Setup),
  * as the Windows F1 menu does ---- */
-int tj_pack_sizes(double *download_gb, double *installed_gb);
 static int s_tex_update;        /* the running or finished install replaces an earlier revision */
 
 static int hires_outdated(void)
@@ -243,7 +242,11 @@ static const char *hires_help(void)
         return h;
     }
     tj_pack_sizes(&dl, &inst);
-    if (hires_outdated())
+    if (hires_outdated() && tj_update_mb() > 0)
+        snprintf(h, sizeof h, T("An earlier revision of the hi-res texture pack is installed. Enter, A or a click "
+                 "downloads the update (%.1f MB) while you play; the game uses it from its next start."),
+                 tj_update_mb() < 0.1 ? 0.1 : tj_update_mb());
+    else if (hires_outdated())
         snprintf(h, sizeof h, T("An earlier revision of the hi-res texture pack is installed. Enter, A or a click "
                  "downloads the new one (%.1f GB) while you play; the game uses it from its next start."), dl);
     else

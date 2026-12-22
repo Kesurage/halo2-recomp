@@ -22,3 +22,8 @@ int tj_permille(void);
  * texture_payload.iss TextureOlderManifests): an update is offered, and the install replaces that folder. Read once and
  * kept; tj_start and a finished install read it again. */
 int tj_pack_outdated(const char *root);
+/* The small update's download in MB when the installed pack is the revision it starts from (tj_pack_outdated read
+ * it; texture_payload.iss TexturePatchFrom), else 0: an update downloads the whole pack. */
+double tj_update_mb(void);
+/* The whole pack's download and unpacked sizes in GB; 0 when unknown. */
+int tj_pack_sizes(double *download_gb, double *installed_gb);

@@ -18,6 +18,16 @@ Later revisions:
 
     python scripts/build_texture_pack.py --revision 2 --overlay ../h2textures/remade/dds --patch-from 1
 
+A point revision reuses the earlier revision's parts that did not change, so a full download fetches only the new
+ones (2026-12-19, revision 4.1 = revision 4 with the repainted Brute plasma rifle, issue #44):
+
+    python scripts/build_texture_pack.py --source ../h2textures/v4pack/textures --revision 4.1 --reuse-parts-from 4 --patch-from 4
+
+--reuse-parts-from <n> cuts the pack into revision <n>'s part count; a part whose file list is the same as revision
+<n>'s and whose files are all unchanged is not packed again: its pinned name, size, SHA-256 and URL (on revision
+<n>'s release) are kept. The last part carries manifest.txt, so it is always new. Without --base-source,
+--patch-from takes revision <n>'s file list from manifest.txt in its own last part (out/texture-release/revision-<n>).
+
 --overlay is a folder laid out like the source whose files replace (or add to) the source's. Revision 2 is the
 first pack plus the remade zoom overlays and water masks (h2textures/remade). --patch-from <n> also builds
 texture-update-<n>-to-<revision>.bin: every file that differs from revision <n> plus the new manifest.txt, for
@@ -31,6 +41,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -108,14 +119,62 @@ def split(names, sizes, count):
     return groups
 
 
+
+def rev_number(text):
+    """'4' -> 4.0, '4.1' -> 4.1 (a point revision); anything else stops the build."""
+    if not re.fullmatch(r'\d+(\.\d+)?', str(text)):
+        sys.exit(f'revision {text!r}: expected a number such as 4 or 4.1')
+    return float(text)
+
+
+def earlier_manifest(rev):
+    """(entries, pinned SHA-256) of an earlier revision, from manifest.txt in its own last part, checked against the
+    pin in its texture-payload.json."""
+    folder = ROOT / 'out' / 'texture-release' / f'revision-{rev}'
+    info = json.loads((folder / 'texture-payload.json').read_text(encoding='utf-8'))
+    last = folder / info['parts'][-1]['name']
+    text = subprocess.run([str(SEVENZIP), 'e', '-t7z', '-so', str(last), f'{PACK_DIR}/manifest.txt'], check=True,
+                          capture_output=True).stdout
+    if hashlib.sha256(text).hexdigest() != info['manifest_sha256']:
+        sys.exit(f'manifest.txt in {last} does not match revision {rev}\'s pinned SHA-256')
+    entries = []
+    for line in text.decode('ascii').splitlines():
+        h, n, rel = line.split(' ', 2)
+        entries.append((h, int(n), rel))
+    return entries, info['manifest_sha256']
+
+
+def reused_parts(rev, entries):
+    """What --reuse-parts-from needs of revision rev: its pinned parts, each part's file list (from the part itself;
+    the part must match its pinned size and SHA-256) and its files' SHA-256s."""
+    folder = ROOT / 'out' / 'texture-release' / f'revision-{rev}'
+    info = json.loads((folder / 'texture-payload.json').read_text(encoding='utf-8'))
+    old_entries, _ = earlier_manifest(rev)
+    files, lists = [], []
+    for part in info['parts']:
+        path = folder / part['name']
+        if not path.is_file() or path.stat().st_size != part['bytes'] or sha256(path) != part['sha256']:
+            sys.exit(f'{path} is missing or is not the part revision {rev} pinned')
+        out = subprocess.run([str(SEVENZIP), 'l', '-slt', '-t7z', str(path)], check=True, capture_output=True,
+                             text=True).stdout
+        names = [ln[7:].replace('\\', '/') for ln in out.splitlines() if ln.startswith('Path = ')][1:]
+        lists.append(sorted(n.lower() for n in names if '.' in n.rsplit('/', 1)[-1]))
+        files.append(path)
+    print(f'revision {rev}: {len(info["parts"])} parts, {len(old_entries)} files', flush=True)
+    return {'parts': info['parts'], 'files': files, 'lists': lists,
+            'sha': {rel.lower(): h for h, _, rel in old_entries}}
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--source', default=str(ROOT.parent / 'h2textures' / 'upscaled_4x_dds'))
-    ap.add_argument('--revision', type=int, default=1)
+    ap.add_argument('--revision', default='1', help='1, 2, ... or a point revision such as 4.1')
     ap.add_argument('--overlay', help='folder whose files replace or add to the source (same layout)')
-    ap.add_argument('--patch-from', type=int, help='also build an update from this earlier revision')
+    ap.add_argument('--patch-from', help='also build an update from this earlier revision')
+    ap.add_argument('--reuse-parts-from', help='keep this earlier revision\'s unchanged parts (see above)')
     ap.add_argument('--base-source', help='the earlier revision\'s source (default: --source)')
     args = ap.parse_args()
+    rev_number(args.revision)
     src = Path(args.source)
     files = pack_files(src)
     if args.overlay:
@@ -141,7 +200,7 @@ def main():
     (pack_root / 'manifest.txt').write_text(manifest, encoding='ascii', newline='\n')
     (pack_root / 'README.txt').write_text(
         f'Halo 2 Recomp hi-res texture pack, revision {args.revision}.\n'
-        f'{len(entries)} files, ' + ('repainted at 4x (characters and weapons 8x)' if args.revision >= 4 else '4x upscaled') + ', BC7'
+        f'{len(entries)} files, ' + ('repainted at 4x (characters and weapons 8x)' if rev_number(args.revision) >= 4 else '4x upscaled') + ', BC7'
         + (' (zoom overlays and water masks uncompressed, transparency exact)' if args.overlay else '') +
         '.\nThe game loads this folder at start; Hi-res textures in F1 settings switches it off.\n'
         'Made for the PC recompilation at https://github.com/' + REPO + '\n',
@@ -151,10 +210,13 @@ def main():
 
     # Sorted paths keep each folder (color/, bump/, dudv/) together; the last part carries the manifest.
     names = [f'{PACK_DIR}/{rel}' for _, _, rel in entries]
+    new_sha = {f'{PACK_DIR}/{rel}': h for h, _, rel in entries}
     sizes = [n for _, n, _ in entries]
     extras = [f'{PACK_DIR}/manifest.txt', f'{PACK_DIR}/README.txt']
     first = max(1, math.ceil(total / PART_TARGET))
-    for count in range(first, MAX_PARTS + 1):
+    reuse = reused_parts(args.reuse_parts_from, entries) if args.reuse_parts_from else None
+    kept = {}           # part index -> the earlier revision's pinned part (name, bytes, sha256, url)
+    for count in ([len(reuse['parts'])] if reuse else range(first, MAX_PARTS + 1)):
         groups = split(names, sizes, count)
         groups[-1] = groups[-1] + extras
         for old in out.glob('texture-*.bin'):
@@ -162,6 +224,13 @@ def main():
         parts = []
         for i, g in enumerate(groups, 1):
             path = out / f'texture-{i:02d}.bin'
+            if reuse and i < count and reuse['lists'][i - 1] == sorted(x.lower() for x in g) and \
+                    all(reuse['sha'].get(x[len(PACK_DIR) + 1:].lower()) == new_sha[x] for x in g):
+                kept[i] = reuse['parts'][i - 1]
+                parts.append(reuse['files'][i - 1])
+                print(f'  {path.name}: {len(g)} files, unchanged: revision {args.reuse_parts_from}\'s part kept',
+                      flush=True)
+                continue
             size = pack(stage, g, path)
             print(f'  {path.name}: {len(g)} files, {size:,} bytes', flush=True)
             parts.append(path)
@@ -195,13 +264,15 @@ def main():
         'files': len(entries),
         'extracted_bytes': total + len(manifest.encode()),
         'manifest_sha256': hashlib.sha256(manifest.encode('ascii')).hexdigest(),
-        'parts': [{'name': p.name, 'bytes': p.stat().st_size, 'sha256': sha256(p),
-                   'url': f'https://github.com/{REPO}/releases/download/{tag}/{p.name}'} for p in parts],
+        'parts': [dict(kept[i]) if i in kept else
+                  {'name': p.name, 'bytes': p.stat().st_size, 'sha256': sha256(p),
+                   'url': f'https://github.com/{REPO}/releases/download/{tag}/{p.name}'}
+                  for i, p in enumerate(parts, 1)],
     }
     if patch:
         info['update'] = patch
     (out / 'texture-payload.json').write_text(json.dumps(info, indent=2) + '\n', encoding='utf-8')
-    assets = info['parts'] + ([patch] if patch else [])
+    assets = [x for i, x in enumerate(info['parts'], 1) if i not in kept] + ([patch] if patch else [])
     (out / 'SHA256SUMS.txt').write_text(''.join(f"{x['sha256']}  {x['name']}\n" for x in assets),
                                         encoding='ascii', newline='\n')
 
@@ -241,10 +312,11 @@ def main():
     # installing this revision instead of keeping it as an unknown backup (a full revision 3 had no update
     # from 2, and a 6 GB revision 2 folder would have stayed beside it).
     older = []
-    for r in range(1, args.revision):
-        pj = ROOT / 'out' / 'texture-release' / f'revision-{r}' / 'texture-payload.json'
-        if pj.exists():
-            older.append(json.loads(pj.read_text(encoding='utf-8'))['manifest_sha256'])
+    for pj in sorted((ROOT / 'out' / 'texture-release').glob('revision-*/texture-payload.json')):
+        r = pj.parent.name[len('revision-'):]
+        if re.fullmatch(r'\d+(\.\d+)?', r) and rev_number(r) < rev_number(args.revision):
+            older.append((rev_number(r), json.loads(pj.read_text(encoding='utf-8'))['manifest_sha256']))
+    older = [h for _, h in sorted(older)]
     if older:
         define('TextureOlderManifests', '"' + ';'.join(older) + '"')
     (ROOT / 'installer' / 'texture_payload.iss').write_text('\n'.join(lines) + '\n', encoding='ascii', newline='\n')
@@ -279,14 +351,18 @@ def build_patch(args, src, out, stage, entries, manifest, tag):
     if not base_json.is_file():
         sys.exit(f'{base_json} is missing: it pins revision {args.patch_from}\'s manifest')
     base_pin = json.loads(base_json.read_text(encoding='utf-8'))['manifest_sha256']
-    base_src = Path(args.base_source or args.source)
-    base_files = pack_files(base_src)
-    print(f'rebuilding revision {args.patch_from}\'s file list from {base_src} ...', flush=True)
-    base_entries = [(sha256(base_files[rel]), base_files[rel].stat().st_size, rel)
-                    for rel in sorted(base_files, key=pack_order)]
-    base_manifest = manifest_text(base_entries)
-    if hashlib.sha256(base_manifest.encode('ascii')).hexdigest() != base_pin:
-        sys.exit(f'the rebuilt revision {args.patch_from} manifest does not match its pinned SHA-256 {base_pin}')
+    if not args.base_source:
+        base_entries, _ = earlier_manifest(args.patch_from)
+        print(f'revision {args.patch_from}\'s file list: its own manifest.txt', flush=True)
+    else:
+        base_src = Path(args.base_source)
+        base_files = pack_files(base_src)
+        print(f'rebuilding revision {args.patch_from}\'s file list from {base_src} ...', flush=True)
+        base_entries = [(sha256(base_files[rel]), base_files[rel].stat().st_size, rel)
+                        for rel in sorted(base_files, key=pack_order)]
+        base_manifest = manifest_text(base_entries)
+        if hashlib.sha256(base_manifest.encode('ascii')).hexdigest() != base_pin:
+            sys.exit(f'the rebuilt revision {args.patch_from} manifest does not match its pinned SHA-256 {base_pin}')
     old = {rel.lower(): h for h, _, rel in base_entries}
     new = {rel.lower() for _, _, rel in entries}
     gone = sorted(set(old) - new)

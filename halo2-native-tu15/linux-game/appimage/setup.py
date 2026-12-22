@@ -105,9 +105,14 @@ def _textures():
     parts = [dict(url=val('TextureURL%d' % i), sha256=val('TextureSHA256%d' % i).lower(),
                   bytes=int(val('TextureBytes%d' % i)), name=val('TextureURL%d' % i).rsplit('/', 1)[-1])
              for i in range(1, int(val('TexturePartCount')) + 1)]
+    # The small update from one earlier revision (TexturePatchFrom): only the changed files and the new manifest
+    patch = dict(url=val('TexturePatchURL'), sha256=val('TexturePatchSHA256').lower(),
+                 bytes=int(val('TexturePatchBytes')), name=val('TexturePatchName'),
+                 base=val('TextureBaseManifestSHA256').lower(), version=val('TexturePatchFrom')) \
+        if 'TexturePatchURL' in d else None
     return dict(version=val('TextureVersion'), parts=parts, download=sum(p['bytes'] for p in parts),
                 unpacked=int(val('TextureExtractedBytes')), manifest=val('TextureManifestSHA256').lower(),
-                count=int(val('TextureFileCount')),
+                count=int(val('TextureFileCount')), patch=patch,
                 older=[m.lower() for m in val('TextureOlderManifests').split(';') if m] if 'TextureOlderManifests' in d
                 else [])
 
@@ -423,6 +428,19 @@ def textures_installed(dest):
         return False
 
 
+def textures_patchable(dest):
+    """The revision the small update starts from is in dest/textures (its manifest), so only the update is
+    downloaded. An update that stopped half way leaves that manifest (it is written last), so it is redone."""
+    patch = TEXTURES and TEXTURES.get('patch')
+    if not patch:
+        return False
+    try:
+        m = hashlib.sha256((Path(dest) / 'textures' / 'manifest.txt').read_bytes()).hexdigest()
+    except OSError:
+        return False
+    return m == patch['base']
+
+
 def textures_older(dest):
     """An earlier official pack is in dest/textures (it is replaced: its textures have wrong transparency)."""
     try:
@@ -565,8 +583,71 @@ class Installer:
         partial.replace(complete)
         return complete
 
+    def _patch_textures(self, dest, report, lo, hi):
+        """The small update over the earlier revision in dest/textures (textures_patchable): download it (or the
+        copy beside the AppImage), unpack it aside, check every file in it against the new manifest (pinned), then
+        move them in, the manifest last."""
+        patch = TEXTURES['patch']
+        here = running_image().parent if running_image() else None
+        local = here / patch['name'] if here else None
+        if local and local.is_file() and self._verify_part(local, patch, report, lo, lo + 2):
+            archive, keep = local, True
+        else:
+            archive, keep = self._download_part(patch, dest / 'data' / 'Downloads', report, lo, lo + (hi - lo) * 0.6), \
+                False
+        stage = dest / 'textures.patch'
+        if stage.exists():
+            shutil.rmtree(stage)
+        stage.mkdir(parents=True)
+        report(lo + (hi - lo) * 0.7, 'Unpacking ' + patch['name'])
+        code, err = self._run([str(BIN / 'halo2_texunpack'), str(archive), str(stage)], lambda line: None)
+        if code:
+            raise ValueError('The texture update could not be unpacked: ' + (err or 'the unpacker failed'))
+        new = stage / 'textures'
+        text = (new / 'manifest.txt').read_bytes()
+        if hashlib.sha256(text).hexdigest() != TEXTURES['manifest']:
+            raise ValueError('The texture update failed its check (its manifest).')
+        listed = {}
+        for line in text.decode('utf-8').splitlines():
+            h, n, rel = line.split(' ', 2)
+            listed[rel.lower()] = (h, int(n))
+        moves = []
+        for f in sorted(new.rglob('*')):
+            if not f.is_file():
+                continue
+            rel = f.relative_to(new).as_posix()
+            if rel in ('manifest.txt', 'README.txt'):
+                continue
+            want = listed.get(rel.lower())
+            if not want or f.stat().st_size != want[1] or hashlib.sha256(f.read_bytes()).hexdigest() != want[0]:
+                raise ValueError('The texture update failed its check (%s).' % rel)
+            moves.append(rel)
+        report(lo + (hi - lo) * 0.85, 'Unpacking: replacing %d textures' % len(moves))
+        folder = dest / 'textures'
+        for rel in moves + ['README.txt', 'manifest.txt']:
+            if self.stopped:
+                raise InterruptedError('Setup was stopped. Run it again to finish the update.')
+            src = new / rel
+            if src.is_file():
+                (folder / rel).parent.mkdir(parents=True, exist_ok=True)
+                os.replace(src, folder / rel)
+        shutil.rmtree(stage, ignore_errors=True)
+        if not keep:
+            archive.unlink()
+            try:
+                archive.parent.rmdir()
+                (dest / 'data' / 'Downloads').rmdir()
+            except OSError:
+                pass
+        if not textures_installed(dest):
+            raise ValueError('The updated texture pack failed its check.')
+        self.log('texture update %s -> %s applied (%d files)' % (patch['version'], TEXTURES['version'], len(moves)))
+
     def install_textures(self, dest, report, lo, hi):
-        """Downloads, checks and unpacks the pack into dest/textures. Raises on failure (the caller warns)."""
+        """Downloads, checks and unpacks the pack into dest/textures. Raises on failure (the caller warns). The
+        earlier revision the small update starts from gets only that update."""
+        if textures_patchable(dest):
+            return self._patch_textures(dest, report, lo, hi)
         parts = TEXTURES['parts']
         here = running_image().parent if running_image() else None
         cache = dest / 'data' / 'Downloads'
@@ -1420,9 +1501,14 @@ def gui(start_folder):
                             'Update the hi-res texture pack to revision %s' % TEXTURES['version'] if older else
                             'Install the hi-res texture pack (4x textures)')
                             ).pack(anchor='w', pady=(10, 0))
-                        label('About %.1f GB to download from GitHub and %.1f GB on disk. Texture parts beside the '
-                              'AppImage are used instead of downloading. F1 > Hi-res textures turns it on and off.'
-                              % (TEXTURES['download'] / 1e9, TEXTURES['unpacked'] / 1e9), muted=True)
+                        if textures_patchable(destination.get()):
+                            label('Only the update is downloaded (about %.1f MB): the textures that changed since '
+                                  'revision %s.' % (max(0.1, TEXTURES['patch']['bytes'] / 1e6),
+                                                    TEXTURES['patch']['version']), muted=True)
+                        else:
+                            label('About %.1f GB to download from GitHub and %.1f GB on disk. Texture parts beside '
+                                  'the AppImage are used instead of downloading. F1 > Hi-res textures turns it on and '
+                                  'off.' % (TEXTURES['download'] / 1e9, TEXTURES['unpacked'] / 1e9), muted=True)
         elif step == READY:
             label('Ready to install', 20)
             label('Folder:\n' + destination.get())
@@ -1438,7 +1524,9 @@ def gui(start_folder):
                       ('Yes' if desktop_icon.get() else 'No') +
                       ('     Steam: ' + ('Yes' if steam.get() else 'No') if has_steam else ''))
                 if TEXTURES and hires.get() and not textures_installed(destination.get()):
-                    label('Hi-res texture pack: download %.1f GB, then unpack' % (TEXTURES['download'] / 1e9))
+                    label('Hi-res texture pack: download %s, then unpack' % (
+                        'the %.1f MB update' % max(0.1, TEXTURES['patch']['bytes'] / 1e6)
+                        if textures_patchable(destination.get()) else '%.1f GB' % (TEXTURES['download'] / 1e9)))
             next_button.configure(text='Install')
         elif step == INSTALL:
             label('Installing', 20)
@@ -1738,7 +1826,8 @@ def textures_job(args):
         if textures_installed(dest):
             say('DONE')
             return 0
-        need = TEXTURES['unpacked'] + max(p['bytes'] for p in TEXTURES['parts']) + 200_000_000
+        need = (TEXTURES['patch']['bytes'] * 3 + 200_000_000 if textures_patchable(dest) else
+                TEXTURES['unpacked'] + max(p['bytes'] for p in TEXTURES['parts']) + 200_000_000)
         if free_space(dest) < need:
             raise ValueError('It needs %.1f GB of free space in %s.' % (need / 1e9, dest))
         (dest / 'data' / 'logs').mkdir(parents=True, exist_ok=True)
