@@ -63,6 +63,9 @@ static void online_view(int live)
 }
 void app_menu_frame(void);
 void app_menu_boot(void);
+int app_menu_saved(const char *name);
+void app_menu_set_value(const char *name, int value);
+#include "version.h"                            /* H2N_VERSION */
 void app_menu_request(void);
 void xbox_InputSdlEvent(const SDL_Event *ev);   /* toolkit input/keyboard_sdl.c */
 int linux_menu_event(const SDL_Event *e);       /* linux_menu.c: 1 when the settings menu took it */
@@ -134,6 +137,11 @@ static void widescreen_boot(int w, int h)
         float cap = m && atof(m) > 1.3 ? (float)atof(m) : 64.0f / 27.0f;
         if (aspect > cap) aspect = cap;
     }
+    {   /* the Widescreen setting: 0 off (4:3), 1 the monitor's shape, 2 16:9, 3 16:10, 4 21:9 (settings_table.json) */
+        static const float ASPECT[] = { 4.0f / 3.0f, 0, 16.0f / 9.0f, 16.0f / 10.0f, 64.0f / 27.0f };
+        int wide = app_menu_saved("widescreen");
+        if (wide >= 0 && wide <= 4 && ASPECT[wide] > 0) aspect = ASPECT[wide];
+    }
     if (getenv("RECOMP_VIDEO_WIDESCREEN") && getenv("RECOMP_VIDEO_WIDESCREEN")[0] == '0') aspect = 4.0f / 3.0f;
     if (aspect > 1.34f) {
         g_h2_wide_fov = aspect * 0.75f;
@@ -166,6 +174,7 @@ static void toggle_fullscreen(void)
     if (under_gamescope()) return;      /* gamescope owns the screen */
     SDL_SetWindowFullscreen(s_window, !fs);
     if (fs) SDL_ShowCursor(); else SDL_HideCursor();
+    app_menu_set_value("fullscreen", !fs);      /* the next start opens the same way */
     fprintf(stderr, "[APP] %s\n", fs ? "windowed" : "full screen");
 }
 
@@ -435,7 +444,12 @@ int main(int argc, char **argv)
         const SDL_DisplayMode *dm = SDL_GetDesktopDisplayMode(SDL_GetPrimaryDisplay());
         if (dm && dm->w > 0 && dm->h > 0) { dw = dm->w; dh = dm->h; }
     }
-    fullscreen = under_gamescope() || !(getenv("H2_WINDOWED") && getenv("H2_WINDOWED")[0] == '1');
+    fullscreen = under_gamescope() || (getenv("H2_WINDOWED") ? getenv("H2_WINDOWED")[0] != '1'
+                                                             : app_menu_saved("fullscreen") != 0);
+    /* the Halo 2 Settings app's NETWORK switches (settings.txt); env.txt's test values win */
+    setenv("RECOMP_NET_KAI", app_menu_saved("xlinkkai") ? "1" : "0", 0);
+    setenv("RECOMP_NET_KAI_APP", "Halo 2 Recomp;" H2N_VERSION, 0);
+    if (app_menu_saved("syslink_consoles")) setenv("H2_CONSOLES", "1", 0);
     if (fullscreen) flags |= SDL_WINDOW_FULLSCREEN;
     s_window = SDL_CreateWindow("Halo 2", fullscreen && dw ? dw : 1280, fullscreen && dh ? dh : 800, flags);
     if (!s_window) {

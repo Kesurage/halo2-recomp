@@ -24,16 +24,19 @@
 #include <time.h>
 
 #define SDLA_SAMPLE_RATE   48000
-#define SDLA_CHANNELS      2
 #define SDLA_BUF_SAMPLES_DEFAULT 512
 #define SDLA_NUM_BUFS_DEFAULT    4
 #define SDLA_BUF_SAMPLES_MIN     128
 #define SDLA_BUF_SAMPLES_MAX     4096
 #define SDLA_NUM_BUFS_MIN        2
 #define SDLA_NUM_BUFS_MAX        8
-#define SDLA_FRAME_BYTES   (SDLA_CHANNELS * (int)sizeof(int16_t))
+#define SDLA_FRAME_BYTES   (g_channels * (int)sizeof(int16_t))
 
 static SDL_AudioStream *g_stream;
+/* 2, or 6 for the 5.1 speaker setting (FL FR FC LFE BL BR, SDL3's own order). SDL mixes it down on a device with
+ * fewer speakers. A change is made by the thread that writes, between two periods. */
+static int       g_channels = 2;
+static volatile int g_channels_want = 2;
 static int       g_buf_samples = SDLA_BUF_SAMPLES_DEFAULT;
 static int       g_num_bufs    = SDLA_NUM_BUFS_DEFAULT;
 static int       g_initialized;
@@ -96,7 +99,8 @@ int xa2_init(void)
     memset(&spec, 0, sizeof spec);
     spec.freq     = SDLA_SAMPLE_RATE;
     spec.format   = SDL_AUDIO_S16;
-    spec.channels = SDLA_CHANNELS;
+    g_channels = g_channels_want;
+    spec.channels = g_channels;
     /* the stream converts to whatever the device takes */
     g_stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, NULL, NULL);
     if (!g_stream) {
@@ -117,8 +121,8 @@ int xa2_init(void)
     SDL_ResumeAudioStreamDevice(g_stream);
 
     driver = SDL_GetCurrentAudioDriver();
-    fprintf(stderr, "[SDL3] audio initialized: driver %s (%d Hz stereo 16-bit, %d x %d-sample buffers, %.1f ms queued max)%s\n",
-            driver ? driver : "?", SDLA_SAMPLE_RATE, g_num_bufs, g_buf_samples,
+    fprintf(stderr, "[SDL3] audio initialized: driver %s (%d Hz %s 16-bit, %d x %d-sample buffers, %.1f ms queued max)%s\n",
+            driver ? driver : "?", SDLA_SAMPLE_RATE, g_channels == 6 ? "5.1" : "stereo", g_num_bufs, g_buf_samples,
             1000.0 * g_num_bufs * g_buf_samples / SDLA_SAMPLE_RATE,
             driver && !strcmp(driver, "dummy") ? " [silent: no device output]" : "");
     return 1;
@@ -142,8 +146,31 @@ void xa2_shutdown(void)
     g_initialized = 0;
 }
 
-int xa2_channels(void) { return 2; }
-void xa2_set_channels(int channels) { (void)channels; }   /* stereo only here */
+int xa2_channels(void) { return g_channels; }
+void xa2_set_channels(int channels) { g_channels_want = channels == 6 ? 6 : 2; }
+
+static void channels_change(void)
+{
+    SDL_AudioSpec spec, dev;
+    int bytes = SDL_GetAudioStreamQueued(g_stream), n = 0;
+    uint64_t queued = bytes > 0 ? (uint64_t)bytes / SDLA_FRAME_BYTES : 0;
+    SDL_ClearAudioStream(g_stream);
+    g_samples_queued -= queued < g_samples_queued ? queued : g_samples_queued;
+    g_dry = 1;                                          /* emptied on purpose: no underrun */
+    memset(&spec, 0, sizeof spec);
+    memset(&dev, 0, sizeof dev);
+    spec.freq = SDLA_SAMPLE_RATE;
+    spec.format = SDL_AUDIO_S16;
+    spec.channels = g_channels_want;
+    if (!SDL_SetAudioStreamFormat(g_stream, &spec, NULL)) {
+        fprintf(stderr, "[SDL3] %d channels: %s\n", spec.channels, SDL_GetError());
+        g_channels_want = g_channels;
+        return;
+    }
+    g_channels = spec.channels;
+    SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(g_stream), &dev, &n);
+    fprintf(stderr, "[SDL3] %s sound (the device plays %d channels)\n", g_channels == 6 ? "5.1" : "stereo", dev.channels);
+}
 
 int xa2_is_active(void)
 {
@@ -159,6 +186,7 @@ int xa2_submit_samples(const int16_t *samples, int num_samples)
     }
     g_frames_written++;
     g_samples_queued += (uint64_t)num_samples;
+    if (g_channels_want != g_channels) channels_change();
     return 1;
 }
 

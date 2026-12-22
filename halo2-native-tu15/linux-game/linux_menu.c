@@ -85,6 +85,10 @@ static const Text TEXTS[] = {
     { "frame_rate", "Frame rate",
       "60 fps adds a frame between each of the game's own (smooth motion). 30 fps is the Xbox's speed and the "
       "lightest on battery." },
+    { "vsync", "VSync", "Waits for the monitor's refresh, so the picture doesn't tear." },
+    { "widescreen", "Widescreen",
+      "Widens the 3D view; the HUD and menus keep their shape. Online with Xbox consoles it shows at most 16:9, as an Xbox does." },
+    { "aa", "Anti-aliasing", "SMAA smooths jagged edges at little cost." },
     { "show_fps", "Show FPS", "The frames per second in the top left corner." },
     { "hires_textures", "Hi-res textures",
       "The hi-res texture pack, when it is in the install folder (textures/)." },
@@ -120,7 +124,7 @@ static const Text TEXTS[] = {
       "Lists USA West Slayer, the public online server, in System Link's Available Games." },
     /* AUDIO (the PC's AUDIO tab, settings_table.json: the same words, so the same translations) */
     { "speakers", "Speakers",
-      "Headphones places the sound all around you. The game pans sounds front and back from its next start." },
+      "Headphones places the sound all around you; 5.1 sends six channels to a surround system. The game pans sounds front and back from its next start." },
     { "reverb", "Room reverb",
       "The echo of the room you are in, which the game asks for and the Xbox made in its sound chip." },
     { "vol_master", "Master volume", "All of the game's sound." },
@@ -134,8 +138,8 @@ static const Text TEXTS[] = {
 };
 /* each tab's settings, in order (names: settings.txt's); "*fullscreen" and "*gear" are the window and touch rows */
 static const char *const TAB_ROWS[TAB_COUNT][8] = {
-    { "resolution", "*fullscreen", "frame_rate", "show_fps", "cutscene_fill" },
-    { "hires_textures", "anisotropy", "smooth_motion", "motion_blur", "draw_distance" },
+    { "resolution", "*fullscreen", "vsync", "widescreen", "frame_rate", "show_fps", "cutscene_fill" },
+    { "hires_textures", "aa", "anisotropy", "smooth_motion", "motion_blur", "draw_distance" },
     { "fov", "center_crosshair", "button_prompts", "language", "public_server", "*gear" },
     { "speakers", "reverb", "vol_master", "vol_music", "vol_dialogue", "vol_effects", "vol_ambient" },
     { "vibration", "mouse_aim", "mouse_sens", "mouse_invert", "crouch_toggle", "zoom_hold" },
@@ -417,7 +421,12 @@ static void value_text(int r, char *out, size_t n)
     else if (!strcmp(name, "anisotropy")) { if (v < 2) snprintf(out, n, "%s", T("Off")); else snprintf(out, n, "%dx", v); }
     else if (!strcmp(name, "draw_distance") || !strcmp(name, "mouse_sens") || !strncmp(name, "vol_", 4))
         snprintf(out, n, "%d%%", v);
-    else if (!strcmp(name, "speakers")) snprintf(out, n, "%s", T(v ? "Headphones (3D)" : "Stereo"));
+    else if (!strcmp(name, "speakers")) snprintf(out, n, "%s", T(v == 2 ? "5.1 surround" : v ? "Headphones (3D)" : "Stereo"));
+    else if (!strcmp(name, "aa")) snprintf(out, n, "%s", v ? "SMAA" : T("Off"));
+    else if (!strcmp(name, "widescreen")) {
+        static const char *const W[] = { "Off (4:3)", "Auto (monitor)", "16:9", "16:10", "21:9" };
+        snprintf(out, n, "%s", v >= 0 && v <= 4 ? T(W[v]) : "?");
+    }
     else if (!strcmp(name, "crouch_toggle")) snprintf(out, n, "%s", T(v ? "Toggle" : "Hold"));
     else if (!strcmp(name, "zoom_hold")) snprintf(out, n, "%s", T(v ? "Hold" : "Toggle"));
     else if (!strcmp(name, "button_prompts")) snprintf(out, n, "%s", v >= 0 && v <= 6 ? T(PROMPT_NAMES[v]) : "?");
@@ -1072,7 +1081,7 @@ static int hint_overlay(uint32_t sw, uint32_t sh, VkrOverlay *o)
     }
     if (!s_hint_line[0][0] && g_h2_vista_removed) {
         snprintf(s_hint_line[0], sizeof s_hint_line[0], "%s", T("Uplift and District were made by an older version and have been removed"));
-        snprintf(s_hint_line[1], sizeof s_hint_line[1], "%s", T("To play them again, run Setup with your Halo 2 for Windows Vista disc"));
+        snprintf(s_hint_line[1], sizeof s_hint_line[1], "%s", T("To play them again, open Halo 2 Settings > EXTRAS with your Halo 2 for Windows Vista disc"));
         dirty = 1;
     } else if (!s_hint_line[0][0]) {
         int pads = 0;

@@ -57,7 +57,7 @@ add_custom_command(OUTPUT ${CMAKE_BINARY_DIR}/vk_backend.c
     DEPENDS ${VK_DIR}/port/part1.c ${VK_DIR}/port/part2.c ${VK_DIR}/port/part3.c ${VK_DIR}/port/part4.c
             ${VK_DIR}/port/part5.c ${VK_DIR}/port/part6.c ${VK_DIR}/port/assemble.py)
 add_library(h2_vk OBJECT ${CMAKE_BINARY_DIR}/vk_backend.c ${VK_DIR}/vk_core.c ${VK_DIR}/vk_output.c
-    ${VK_DIR}/vk_helpers.c ${VK_DIR}/vk_bc.c ${VK_DIR}/vk_win.c ${VK_DIR}/vk_stubs.c ${VK_DIR}/vk_tex_pack.c ${VK_DIR}/vk_etc.c
+    ${VK_DIR}/vk_helpers.c ${VK_DIR}/vk_smaa.c ${VK_DIR}/vk_bc.c ${VK_DIR}/vk_win.c ${VK_DIR}/vk_stubs.c ${VK_DIR}/vk_tex_pack.c ${VK_DIR}/vk_etc.c
     ${H2_ROOT}/src/gpu/render_scale.c ${H2_ROOT}/src/gpu/texture_decode.c ${H2_ROOT}/src/gpu/shader_cache.c
     ${H2_ROOT}/src/perf_counters.c)
 target_include_directories(h2_vk BEFORE PRIVATE ${H2_SERVER}/compat)

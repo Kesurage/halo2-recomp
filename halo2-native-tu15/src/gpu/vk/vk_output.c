@@ -129,6 +129,30 @@ static int create_surface(void *win)
 #endif
 }
 
+/* VSync (the Linux game's setting; Android always waits): off shows a frame as soon as it is done, by the mailbox
+ * mode (no tearing), else the immediate one. A driver with neither keeps waiting. */
+static volatile int s_vsync = 1, s_vsync_changed;
+void vkr_set_vsync(int on)
+{
+    on = on != 0;
+    if (on != s_vsync) { s_vsync = on; s_vsync_changed = 1; }
+}
+
+static VkPresentModeKHR present_mode(void)
+{
+    VkPresentModeKHR m[16];
+    uint32_t i, n = 16;
+    int mailbox = 0, immediate = 0;
+    if (s_vsync) return VK_PRESENT_MODE_FIFO_KHR;
+    vkGetPhysicalDeviceSurfacePresentModesKHR(vkr.phys, s_surface, &n, m);
+    for (i = 0; i < n; i++) {
+        if (m[i] == VK_PRESENT_MODE_MAILBOX_KHR) mailbox = 1;
+        if (m[i] == VK_PRESENT_MODE_IMMEDIATE_KHR) immediate = 1;
+    }
+    return mailbox ? VK_PRESENT_MODE_MAILBOX_KHR : immediate ? VK_PRESENT_MODE_IMMEDIATE_KHR
+                                                             : VK_PRESENT_MODE_FIFO_KHR;
+}
+
 static int create_swapchain(void)
 {
     VkSurfaceCapabilitiesKHR caps;
@@ -201,7 +225,7 @@ static int create_swapchain(void)
                           ? VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR : caps.currentTransform;
     ci.compositeAlpha = (caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR)
                             ? VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR : VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR;
-    ci.presentMode = VK_PRESENT_MODE_FIFO_KHR;
+    ci.presentMode = present_mode();
     ci.clipped = VK_TRUE;
     if (vkCreateSwapchainKHR(vkr.dev, &ci, NULL, &s_sc) != VK_SUCCESS) {
         OUT_LOG("cannot create the swapchain\n");
@@ -215,7 +239,9 @@ static int create_swapchain(void)
         vkCreateSemaphore(vkr.dev, &sci, NULL, &s_acquired[i]);
         vkCreateSemaphore(vkr.dev, &sci, NULL, &s_rendered[i]);
     }
-    OUT_LOG("window %ux%u, %u images, format %d\n", s_sc_extent.width, s_sc_extent.height, s_sc_n, (int)s_sc_format);
+    OUT_LOG("window %ux%u, %u images, format %d, VSync %s\n", s_sc_extent.width, s_sc_extent.height, s_sc_n,
+            (int)s_sc_format, ci.presentMode == VK_PRESENT_MODE_FIFO_KHR ? (s_vsync ? "on" : "on (no other mode here)")
+                              : ci.presentMode == VK_PRESENT_MODE_MAILBOX_KHR ? "off (mailbox)" : "off (immediate)");
     return 1;
 }
 
@@ -233,6 +259,7 @@ static int window_ready(void)
     if (changed && w != s_win) destroy_surface();
     if (!w) return 0;
     if (!s_surface && !create_surface(w)) return 0;
+    if (s_vsync_changed) { s_vsync_changed = 0; s_sc_broken = 1; }
     if (s_sc_broken) { destroy_swapchain(); s_sc_broken = 0; }
     if (!s_sc && !create_swapchain()) return 0;
     return 1;

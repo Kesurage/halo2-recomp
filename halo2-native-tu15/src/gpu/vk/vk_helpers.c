@@ -522,15 +522,12 @@ int vkr_texture_decode(GpuTextureDecoder *decoder, const Nv2aTexture *t, const G
 }
 
 /* ======================================================================== */
-/* fxaa / smaa: off in the Vulkan build for now                             */
+/* fxaa: off in the Vulkan build (smaa: vk_smaa.c)                          */
 /* ======================================================================== */
-/* VK-TODO: port fxaa.c / smaa.c (post passes at present time) */
+/* VK-TODO: port fxaa.c (a post pass at present time) */
 void halo2_fxaa_set_enabled(int enabled) { (void)enabled; }
 int  halo2_fxaa_enabled(void) { return 0; }
 void halo2_fxaa_shutdown(void) {}
-void halo2_smaa_set_enabled(int enabled) { (void)enabled; }
-int  halo2_smaa_enabled(void) { return 0; }
-void halo2_smaa_shutdown(void) {}
 
 /* ======================================================================== */
 /* tex_pack: hi-res replacements                                            */

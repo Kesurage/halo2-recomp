@@ -69,11 +69,14 @@ typedef struct { const char *name; int value, lo, hi, step; } Setting;
 enum { S_RES, S_FPS, S_SHOWFPS, S_HIRES, S_FOV, S_CROSS, S_BLUR, S_CUT, S_BOT, S_SHARE, S_LANG, S_PUBLIC,
        S_TOUCH, S_TOUCH_ALPHA, S_TOUCH_SIZE, S_TOUCH_LOOK, S_TOUCH_TAP, S_COUNT, S_ASKED = S_COUNT, S_GEAR, S_HINT,
        S_MOUSE, S_MSENS, S_MINV, S_DRAW, S_PROMPTS, S_SMOOTH, S_ANISO,
-       S_SPEAKERS, S_REVERB, S_VMASTER, S_VMUSIC, S_VDIALOGUE, S_VEFFECTS, S_VAMBIENT, S_VIBRATION, S_CROUCH, S_ZOOM, S_ALL };
+       S_SPEAKERS, S_REVERB, S_VMASTER, S_VMUSIC, S_VDIALOGUE, S_VEFFECTS, S_VAMBIENT, S_VIBRATION, S_CROUCH, S_ZOOM,
+       S_FULL, S_KAI, S_CONSOLES, S_VSYNC, S_WIDE, S_AA, S_ALL };
+/* fullscreen, xlinkkai, syslink_consoles (the user, 2026-12-22: the Halo 2 Settings app, settings_app.py; the Linux
+ * game only, not rows here): read once at the start (app_menu_saved, app_linux.c). */
 /* vibration (the user, 2026-12-17; the PC's Controller vibration, #36): 0 keeps every pad still
  * (overrides/xinput_device.c g_h2_vibration_off, which the Linux game builds too). */
 /* The Linux game's AUDIO tab (the user, 2026-12-17; the PC's AUDIO tab, settings_table.json): speakers (0 stereo,
- * 1 headphones 3D; no 5.1: the SDL3 output is stereo, apu_sdl3.c), reverb (the room reverb, apu_out.c), and the
+ * 1 headphones 3D, 2 5.1: apu_sdl3.c), reverb (the room reverb, apu_out.c), and the
  * volumes in percent: master, music, dialogue, effects, ambient (the game's sound classes, h2_audio.c). Applied
  * through h2_audio_apply as on the PC; speakers' front/back panning takes the game's next start. Android keeps
  * them at these defaults (no h2_audio.c there). */
@@ -115,7 +118,7 @@ static Setting s_set[S_ALL] = {
     { "button_prompts", 0, 0, 6, 1 },
     { "smooth_motion", 1, 0, 1, 1 },
     { "anisotropy", 1, 1, 16, 1 },
-    { "speakers", 0, 0, 1, 1 },
+    { "speakers", 0, 0, 2, 1 },
     { "reverb", 1, 0, 1, 1 },
     { "vol_master", 100, 0, 100, 10 },
     { "vol_music", 100, 0, 100, 10 },
@@ -125,7 +128,16 @@ static Setting s_set[S_ALL] = {
     { "vibration", 1, 0, 1, 1 },
     { "crouch_toggle", 0, 0, 1, 1 },    /* the keyboard's crouch keys: 0 hold, 1 toggle (h2_keys.c) */
     { "zoom_hold", 0, 0, 1, 1 },        /* the keyboard's zoom keys: 0 step in (Halo 2), 1 zoom while held */
+    { "fullscreen", 1, 0, 1, 1 },
+    { "xlinkkai", 1, 0, 1, 1 },         /* used only while XLink Kai runs on this PC */
+    { "syslink_consoles", 0, 0, 1, 1 }, /* System Link with real Xbox consoles and xemu (issue #47) */
+    { "vsync", 1, 0, 1, 1 },            /* vk_output.c */
+    { "widescreen", 1, 0, 4, 1 },       /* the next start: 0 4:3, 1 the monitor's shape, 2 16:9, 3 16:10, 4 21:9 */
+    { "aa", 0, 0, 1, 1 },               /* 1 SMAA (vk_smaa.c) */
 };
+#ifndef __ANDROID__
+int app_menu_value(const char *name);
+#endif
 static volatile int s_res_pending;              /* scale x100, 0 = none: made by app_menu_frame */
 static volatile int s_hires_pending;            /* 1 off, 2 on: made by app_menu_frame */
 static volatile int s_aniso_pending;            /* the anisotropic filter to set, 1 off .. 16 (app_menu_flip) */
@@ -133,6 +145,8 @@ extern int g_h2_button_prompts;                 /* h2_buttons.c (Android too: is
 #ifndef __ANDROID__
 extern int g_h2_draw_distance;                  /* h2_draw_distance.c */
 void h2_interp_set_enabled(int on);             /* h2_interp.c */
+void vkr_set_vsync(int on);                     /* gpu/vk/vk_output.c */
+void halo2_gpu_set_smaa(int on);                /* gpu/vk port part2.c */
 void halo2_gpu_set_aniso(int level);            /* gpu/vk port part2.c: render thread */
 void linux_mouse_apply(int on, int sens, int invert);  /* linux-game/linux_mouse.c */
 #include "settings.h"                           /* Halo2Settings: h2_audio_apply's fields */
@@ -304,6 +318,11 @@ static void apply(int id, int boot)
         }
         break;
     case S_VIBRATION: g_h2_vibration_off = !v; break;
+    case S_VSYNC: vkr_set_vsync(v); break;
+    case S_AA:
+        if (boot) setenv("RECOMP_GPU_SMAA", v ? "1" : "0", 1);      /* the renderer reads it at its start (part6.c) */
+        else halo2_gpu_set_smaa(v);
+        break;
     case S_ANISO:
         if (boot) {     /* the renderer reads it at its start (part6.c: RECOMP_GPU_ANISO, 0 off) */
             char a[8];
@@ -316,6 +335,24 @@ static void apply(int id, int boot)
 #endif
     }
 }
+
+#ifndef __ANDROID__
+/* one saved setting before app_menu_boot has run (the window is made first), or its default */
+int app_menu_saved(const char *name)
+{
+    char p[1024], line[256];
+    int i, v = app_menu_value(name);
+    size_t n = strlen(name);
+    FILE *f;
+    if (!settings_path(p, sizeof p) || !(f = fopen(p, "r"))) return v;
+    while (fgets(line, sizeof line, f))
+        if (!strncmp(line, name, n) && line[n] == '=')
+            for (i = 0; i < S_ALL; i++)
+                if (!strcmp(name, s_set[i].name)) v = clampi(atoi(line + n + 1), s_set[i].lo, s_set[i].hi);
+    fclose(f);
+    return v;
+}
+#endif
 
 /* At start, before the game thread: the saved settings. env.txt's test settings win (they are set already):
  * RECOMP_GPU_SCALE, RECOMP_HALO2_CENTER_CROSSHAIR, RECOMP_HALO2_CUTSCENE_FILL. */

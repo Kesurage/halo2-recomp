@@ -46,6 +46,7 @@ void halo2_fxaa_shutdown(void);
 void halo2_smaa_set_enabled(int enabled);
 int  halo2_smaa_enabled(void);
 void halo2_smaa_shutdown(void);
+VkrImage *vkr_smaa_apply(VkrImage *frame, uint32_t w, uint32_t h);     /* vk_smaa.c: the smoothed frame */
 
 /* tex_pack: hi-res replacements (vk_tex_pack.c): 1 found (a reference), 2 still loading, 0 none */
 int vkr_texpack_lookup(uint64_t hash, unsigned width, unsigned height, int cube, VkrImage **tex,

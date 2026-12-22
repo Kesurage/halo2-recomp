@@ -707,8 +707,8 @@ static void publish_shared_present(Surf *sf)
          * output state and do not put them back. */
         s_pipe.valid = 0;
         s_fragment.valid = 0;
-        /* VK-TODO: FXAA/SMAA on the frame (the PC build ran them in place on the shared texture;
-         * vk_render.h has no apply yet, and frame may be the surface itself: they need a copy). */
+        if (halo2_smaa_enabled())
+            frame = vkr_smaa_apply(frame, width, height);
     }
 #ifdef RECOMP_DEBUG_TOOLS
     /* VK-TODO: screenshot copy of frame (screenshot.c takes D3D11 objects) */
