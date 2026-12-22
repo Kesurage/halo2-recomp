@@ -88,6 +88,7 @@ set(GAME_SOURCES
     src/h2_lang.c
     src/update_check.c
     src/h2_release.c
+    src/h2_saves.c
     src/h2_first_setup.c
     src/h2_diag.c
     src/h2_coop.c

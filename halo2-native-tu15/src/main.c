@@ -796,6 +796,9 @@ int main(void)
     }
 #endif
     h2_diag_start_log();           /* data\logs\halo2-<date>-<time>.log, [BUILD] (src/h2_diag.c) */
+    {   extern void h2_saves_log(void);
+        h2_saves_log();            /* saves signed again for a console identity (src/h2_saves.c) */
+    }
 #ifndef H2_DOWNLOADER
     {   /* the release ZIP unpacked on its own: no game files yet, so ask for the disc (src/h2_first_setup.c) */
         extern int h2_first_setup(void);

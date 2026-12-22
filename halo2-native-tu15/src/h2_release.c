@@ -69,6 +69,12 @@ static int hdkey_from(const char *path, char out[33])
     return n == 32;
 }
 
+#ifdef _WIN32
+int h2_saves_sign(const char *root, const char *titlekeys, int use);    /* src/h2_saves.c */
+#else
+static int h2_saves_sign(const char *root, const char *titlekeys, int use) { (void)root; (void)titlekeys; return use; }
+#endif
+
 void h2_release_startup(void)
 {
     char root[MAX_PATH], p[MAX_PATH], q[MAX_PATH], map[3 * MAX_PATH], key[33];
@@ -114,7 +120,11 @@ void h2_release_startup(void)
         h2_data_path(root, "Identity\\eepromkey.bin", p, sizeof p);
         if (GetFileAttributesA(p) != INVALID_FILE_ATTRIBUTES) set_default("RECOMP_XBOX_EEPROM_KEY_FILE", p);
         h2_data_path(root, "Identity\\titlekeys.bin", p, sizeof p);
-        if (GetFileAttributesA(p) != INVALID_FILE_ATTRIBUTES) set_default("RECOMP_XBOX_TITLE_KEYS", p);
+        if (GetFileAttributesA(p) != INVALID_FILE_ATTRIBUTES && h2_saves_sign(root, p, 1))
+            set_default("RECOMP_XBOX_TITLE_KEYS", p);
+    } else {
+        h2_data_path(root, "Identity\\titlekeys.bin", p, sizeof p);     /* left from an identity no longer used */
+        h2_saves_sign(root, p, 0);
     }
     SecureZeroMemory(key, sizeof key);
 }
