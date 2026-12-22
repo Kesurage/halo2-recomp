@@ -211,7 +211,7 @@ def main():
     # an optional task.
     payload = INSTALLER / 'texture_payload.iss'
     if payload.is_file():
-        revision = re.search(r'#define TextureVersion "(\d+)"', payload.read_text(encoding='ascii')).group(1)
+        revision = re.search(r'#define TextureVersion "([\d.]+)"', payload.read_text(encoding='ascii')).group(1)
         run(iscc, f'/DBuildDir={BUILD}', INSTALLER / 'halo2_textures.iss')
         addon = OUTPUT / f'Halo2-Recomp-HiRes-Textures-{revision}-Setup.exe'
         print(f'Texture addon: {addon}\nSHA-256: {write_sha256(addon)}')
