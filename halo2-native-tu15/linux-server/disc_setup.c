@@ -34,6 +34,7 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include "vista_maps.h"
 
 #define MAX_DISCS 16
 
@@ -272,7 +273,8 @@ int h2_disc_setup(const char *root, int desktop)
     }
 
     /* ---- the Halo 2 Vista maps: Uplift and District (optional) ---- */
-    if (stat("data/TDATA/4d530064/$c/4d530064000000a0/ContentMeta.xbx", &st) != 0) {
+    if (stat("data/TDATA/4d530064/$c/4d530064000000a0/ContentMeta.xbx", &st) != 0 ||
+        vista_maps_old("data/TDATA/4d530064/$c/4d530064000000a0/ContentMeta.xbx")) {     /* 1.2.4's: built again */
         char maps[PATH_MAX];
         n = gather(discs, root, vista_env, pack_env);
         n = add_disc(discs, n, game_env);            /* an image named for another disc may be this one */

@@ -45,6 +45,7 @@
 #include <usb/ohci.h>
 #include <kernel/nvnet.h>
 #include "h2_layout.h"
+#include "h2_lang.h"
 #include "gpu/d3d11_backend.h"
 #include "settings.h"
 #include "overlay.h"
@@ -1045,7 +1046,13 @@ int main(void)
 #ifndef H2_DOWNLOADER
     {   /* the map packs signed for the hard-drive key just set (h2_content.c) */
         extern void halo2_content_sign(void);
+        extern int g_h2_vista_removed, h2_server_on(void);
         halo2_content_sign();
+        if (g_h2_vista_removed && !h2_server_on()) {    /* once: the maps are gone now */
+            wchar_t w[800];
+            if (MultiByteToWideChar(CP_UTF8, 0, T("Uplift and District were made by an older version of Halo 2 Recomp and have been removed: other players could not join a match on them. To play them again, run your Halo 2 for Windows Vista disc through Config.exe (EXTRAS)."), -1, w, 800))
+                MessageBoxW(NULL, w, L"Halo 2", MB_OK | MB_ICONINFORMATION | MB_TOPMOST | MB_SETFOREGROUND);
+        }
     }
 #endif
     xbox_OhciInit();

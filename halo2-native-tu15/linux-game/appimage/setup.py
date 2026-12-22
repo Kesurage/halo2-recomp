@@ -326,7 +326,12 @@ VISTA_PACKAGE = Path('data') / 'TDATA' / '4d530064' / '$c' / '4d530064000000a0'
 
 
 def installed_vista(dest):
-    return (Path(dest) / VISTA_PACKAGE / 'ContentMeta.xbx').is_file()
+    # Those version 1.2.4 made are built again (src/vista_maps.h: the SHA-1 of Uplift in the package's header)
+    try:
+        meta = (Path(dest) / VISTA_PACKAGE / 'ContentMeta.xbx').read_bytes()
+    except OSError:
+        return False
+    return meta[0x2EC:0x300].hex() != 'f6e981e73a3e02a6e12864c3fda6dc763233d99c'
 
 
 def is_vista_image(path):

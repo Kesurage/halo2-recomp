@@ -180,8 +180,14 @@ end;
 
 { Uplift and District from the Halo 2 Vista disc are already in Dir's data folder (halo2_vista's package) }
 function VistaMapsPresent(Dir: String): Boolean;
+var
+  Meta: String;
 begin
-  Result := FileExists(Dir + '\data\TDATA\4d530064\$c\4d530064000000a0\ContentMeta.xbx');
+  { Those version 1.2.4 made have mistakes: built again from the disc (src\vista_maps.h). Uplift's SHA-1 is its 1.2.4 one }
+  Meta := Dir + '\data\TDATA\4d530064\$c\4d530064000000a0\';
+  Result := FileExists(Meta + 'ContentMeta.xbx') and
+    (not FileExists(Meta + 'needle.map') or
+     (CompareText(GetSHA1OfFile(Meta + 'needle.map'), 'f6e981e73a3e02a6e12864c3fda6dc763233d99c') <> 0));
 end;
 
 { The version of the game in Dir, from its exe ('' when unknown) }

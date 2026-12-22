@@ -35,6 +35,7 @@
 #include "extras.h"
 #include "media.h"
 #include "h2_layout.h"
+#include "vista_maps.h"
 
 /* ---- the videos -------------------------------------------------------------------------------------------------- */
 typedef struct {
@@ -227,7 +228,7 @@ void extras_refresh(void)
     char vp[MAX_PATH];
     for (i = 0; i < NVID; i++) st[i] = video_state(i);
     snprintf(vp, sizeof vp, "%s\\TDATA\\4d530064\\$c\\4d530064000000a0\\ContentMeta.xbx", s_data);
-    s_vista = exists(vp);
+    s_vista = exists(vp) && !vista_maps_old(vp);     /* 1.2.4's maps: built again from the disc */
     EnterCriticalSection(&s_lock);
     memcpy(s_vstate, st, sizeof st);
     s_any_sfd = sfd;

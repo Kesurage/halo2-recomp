@@ -1043,7 +1043,8 @@ static int gear_overlay(uint32_t sw, uint32_t sh, VkrOverlay *o)
 static uint64_t s_hint_from, s_hint_until, s_hint_seen;  /* s_hint_seen: the last call (the clock stops between) */
 static uint8_t *s_hint_px;
 static uint32_t s_hint_w, s_hint_h;
-static char s_hint_line[2][96];
+static char s_hint_line[2][240];
+extern int g_h2_vista_removed;          /* h2_content.c: 1.2.4's Uplift and District were deleted: said here instead */
 
 static int hint_overlay(uint32_t sw, uint32_t sh, VkrOverlay *o)
 {
@@ -1053,9 +1054,9 @@ static int hint_overlay(uint32_t sw, uint32_t sh, VkrOverlay *o)
     int dirty = 0;
     if (!s_hint_from) {         /* the first frame: 10 s in (past the start screens), for 12 s */
         if (getenv("H2_TEST_TOUCH") && getenv("H2_TEST_TOUCH")[0] == '1') s_has_touch = 1;
-        if (app_menu_value("settings_hint") != 0) { s_hint_from = UINT64_MAX; return 0; }
+        if (app_menu_value("settings_hint") != 0 && !g_h2_vista_removed) { s_hint_from = UINT64_MAX; return 0; }
         s_hint_from = now + 10000;
-        s_hint_until = s_hint_from + 12000;
+        s_hint_until = s_hint_from + (g_h2_vista_removed ? 20000 : 12000);
     } else if (s_hint_until && now - s_hint_seen > 300) {   /* hidden meanwhile (shader build, menu): not counted */
         s_hint_from += now - s_hint_seen;
         s_hint_until += now - s_hint_seen;
@@ -1064,12 +1065,16 @@ static int hint_overlay(uint32_t sw, uint32_t sh, VkrOverlay *o)
     if (now < s_hint_from || now >= s_hint_until) {
         if (now >= s_hint_until && s_hint_until) {
             s_hint_until = 0;
-            app_menu_set_value("settings_hint", 1);
+            if (!g_h2_vista_removed) app_menu_set_value("settings_hint", 1);
             fprintf(stderr, "[MENU] settings hint shown\n");
         }
         return 0;
     }
-    if (!s_hint_line[0][0]) {
+    if (!s_hint_line[0][0] && g_h2_vista_removed) {
+        snprintf(s_hint_line[0], sizeof s_hint_line[0], "%s", T("Uplift and District were made by an older version and have been removed"));
+        snprintf(s_hint_line[1], sizeof s_hint_line[1], "%s", T("To play them again, run Setup with your Halo 2 for Windows Vista disc"));
+        dirty = 1;
+    } else if (!s_hint_line[0][0]) {
         int pads = 0;
         SDL_JoystickID *ids = SDL_GetGamepads(&pads);
         SDL_free(ids);
