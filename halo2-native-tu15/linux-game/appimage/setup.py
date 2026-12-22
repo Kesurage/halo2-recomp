@@ -860,6 +860,9 @@ def make_menu_entry(program):
             entry % ('Halo 2 Server (Terminal)', 'Halo 2 Recomp System Link server in a terminal', exe, ' -cli', 'true'))
     else:
         (apps / 'halo2-recomp.desktop').write_text(entry % ('Halo 2', 'Halo 2 Recomp', exe, '', 'false'))
+        # Halo 2 Settings (settings_app.py): the application menu only, never Steam (the user, 2026-12-22)
+        (apps / 'halo2-recomp-settings.desktop').write_text(
+            entry % ('Halo 2 Settings', "Halo 2 Recomp's settings, controls and discs", exe, ' --settings', 'false'))
     if shutil.which('update-desktop-database'):
         subprocess.run(['update-desktop-database', str(apps)], env=host_env(),
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -2107,6 +2110,7 @@ def main():
     parser.add_argument('--vista-iso', help='the Halo 2 for Windows Vista disc image or folder: Uplift and District '
                                             '(optional)')
     parser.add_argument('--no-menu', action='store_true', help='do not add Halo 2 to the application menu')
+    parser.add_argument('--settings', metavar='FOLDER', help='Halo 2 Settings for the game installed in FOLDER')
     parser.add_argument('--textures', action='store_true', help='also install the hi-res texture pack (about '
                         '%.1f GB download)' % ((TEXTURES or {}).get('download', 0) / 1e9))
     parser.add_argument('--server', action='store_true', help='the server AppImage\'s Setup')
@@ -2126,6 +2130,10 @@ def main():
         return update_check(args)
     if args.update_job:
         return update_job(args)
+    if args.settings:
+        sys.modules.setdefault('setup', sys.modules['__main__'])     # settings_app.py imports this file as setup
+        import settings_app
+        return settings_app.main(Path(args.settings).expanduser().resolve())
     if args.server or args.service:
         set_mode('service' if args.service else 'server')
     if args.service:

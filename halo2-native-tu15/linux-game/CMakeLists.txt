@@ -157,6 +157,14 @@ enable_language(CXX)
 add_executable(halo2_vista ${H2_ROOT}/installer/halo2_vista.cpp)
 set_target_properties(halo2_vista PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
 target_link_options(halo2_vista PRIVATE -static-libstdc++)   # libgcc_s: on every system
+# halo2_videos: the Map Pack's bonus videos for the settings app (list, play, re-encode with the player's ffmpeg); the
+# decoder is config.exe's (native/config/media.c), its file calls the importers' (installer/posix)
+add_executable(halo2_videos halo2_videos.c ${H2_ROOT}/native/config/media.c ${H2_ROOT}/installer/posix/posix.c)
+target_include_directories(halo2_videos BEFORE PRIVATE ${H2_ROOT}/installer/posix)
+target_include_directories(halo2_videos PRIVATE ${H2_ROOT}/native/config ${H2_ROOT}/src)
+target_compile_definitions(halo2_videos PRIVATE H2_POSIX_NO_MAIN=1 _FILE_OFFSET_BITS=64)
+target_compile_options(halo2_videos PRIVATE -Wno-deprecated-declarations)
+target_link_libraries(halo2_videos PRIVATE SDL3::SDL3 OpenSSL::Crypto m dl)
 # the hi-res texture pack's unpacker for Setup (texture_unpack_cli.c, the Windows helper's decoder; LZMA SDK)
 set(H2_LZMA ${H2_ROOT}/third_party/lzma)
 add_executable(halo2_texunpack texture_unpack_cli.c ${H2_LZMA}/7zArcIn.c ${H2_LZMA}/7zBuf.c ${H2_LZMA}/7zCrc.c

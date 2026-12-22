@@ -20,6 +20,8 @@
 #include <windows.h>
 #include <bcrypt.h>
 #pragma comment(lib, "bcrypt.lib")
+#else
+#include "kernel.h"             /* xbox_XcHMAC (kernel_crypto.c, portable) */
 #endif
 
 static int s_done, s_have_eeprom, s_have_hdkey, s_verified;
@@ -68,6 +70,13 @@ static int hmac_sha1(const uint8_t *key, unsigned klen, const uint8_t *d, unsign
     BCryptCloseAlgorithmProvider(alg, 0);
     return st == 0;
 }
+#else
+static int hmac_sha1(const uint8_t *key, unsigned klen, const uint8_t *d, unsigned n, uint8_t out[20])
+{
+    xbox_XcHMAC(key, klen, d, n, NULL, 0, out);
+    return 1;
+}
+#endif
 
 static void rc4(const uint8_t *key, unsigned klen, uint8_t *d, unsigned n)
 {
@@ -101,9 +110,6 @@ static int decrypt_section(const uint8_t key[16], uint8_t hd[16])
     memset(rkey, 0, sizeof rkey);
     return 1;
 }
-#else
-static int decrypt_section(const uint8_t key[16], uint8_t hd[16]) { (void)key; (void)hd; return 0; }
-#endif
 
 /* The EEPROM key: RECOMP_XBOX_EEPROM_KEY (hex) or RECOMP_XBOX_EEPROM_KEY_FILE
  * (16 bytes, written by the title's Insignia Setup from the player's BIOS). */

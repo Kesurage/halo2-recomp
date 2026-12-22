@@ -27,14 +27,46 @@
  * valid eeprom.bin and a hard-drive key, console_id.c): without one the
  * router still answers locally but drops every packet bound beyond it, DNS
  * included, so Insignia is never contacted with a blank or made-up console.
+ *
+ * Linux (2026-12-22): the same router on BSD sockets, but off unless
+ * RECOMP_NET_NAT=1. The Linux game turns it on for a verified identity only
+ * (halo2 linux-server/server_main.c); the dedicated server and the Android
+ * app never do and keep their System Link addressing.
  */
 #include "nvnet_nat.h"
 #include "console_id.h"
 
-#if defined(_WIN32)
+#if defined(_WIN32) || defined(__linux__)
 #include <stddef.h>
+#if defined(_WIN32)
 #include <winsock2.h>
 #include <ws2tcpip.h>
+typedef int nat_socklen;
+#define NAT_NFDS(s)      0              /* Winsock ignores select's first argument */
+#define NAT_FD_OK(s)     1
+#define NAT_SEND_FLAGS   0
+#else
+#include "platform/win32_compat.h"
+#include <errno.h>
+#include <unistd.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/ioctl.h>
+#include <sys/select.h>
+#include <sys/socket.h>
+typedef int SOCKET;
+typedef socklen_t nat_socklen;
+#define INVALID_SOCKET   (-1)
+#define closesocket      close
+#define ioctlsocket      ioctl
+#define WSAGetLastError() errno
+#define WSAEWOULDBLOCK   EWOULDBLOCK
+#define SD_SEND          SHUT_WR
+#define strtok_s         strtok_r
+#define NAT_NFDS(s)      ((s) + 1)
+#define NAT_FD_OK(s)     ((s) < FD_SETSIZE) /* an fd_set is a bitmap of descriptor numbers here */
+#define NAT_SEND_FLAGS   MSG_NOSIGNAL
+#endif
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -212,10 +244,16 @@ static UdpMap *udp_for(uint16_t cport)
     }
     if (free_i < 0) return NULL;
     {
+#if defined(_WIN32)
         SOCKET s = WSASocketW(AF_INET, SOCK_DGRAM, IPPROTO_UDP, NULL, 0, WSA_FLAG_NO_HANDLE_INHERIT);
-        struct sockaddr_in a;
         u_long nb = 1;
+#else
+        SOCKET s = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, IPPROTO_UDP);
+        int nb = 1;
+#endif
+        struct sockaddr_in a;
         if (s == INVALID_SOCKET) return NULL;
+        if (!NAT_FD_OK(s)) { closesocket(s); return NULL; }
         memset(&a, 0, sizeof a);
         a.sin_family = AF_INET;
         a.sin_port = htons(cport);
@@ -228,7 +266,7 @@ static UdpMap *udp_for(uint16_t cport)
         s_udp[free_i].cport = cport;
         s_udp[free_i].used = now;
         {
-            int len = sizeof a;
+            nat_socklen len = sizeof a;
             getsockname(s, (struct sockaddr *)&a, &len);
             fprintf(stderr, "  [NAT] console UDP port %u -> host port %u\n", cport, ntohs(a.sin_port));
         }
@@ -467,7 +505,11 @@ static int tcp_from_console(uint32_t src, uint32_t dst, const uint8_t *p, int n)
         }
     if (!c) {
         struct sockaddr_in to;
+#if defined(_WIN32)
         u_long nb = 1;
+#else
+        int nb = 1;
+#endif
         char a[20];
         if (!(fl & TCP_SYN) || (fl & TCP_ACK)) { LeaveCriticalSection(&s_tcp_lock); tcp_reset_reply(src, dst, p, n); return 1; }
         if ((s_gate && s_gate()) || !s_identity) { LeaveCriticalSection(&s_tcp_lock); tcp_reset_reply(src, dst, p, n); return 1; }
@@ -475,7 +517,12 @@ static int tcp_from_console(uint32_t src, uint32_t dst, const uint8_t *p, int n)
         if (i == MAX_TCP) { LeaveCriticalSection(&s_tcp_lock); tcp_reset_reply(src, dst, p, n); return 1; }
         c = &s_tcp[i];
         memset(c, 0, offsetof(TcpConn, buf));
+#if defined(_WIN32)
         c->s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+#else
+        c->s = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, IPPROTO_TCP);
+#endif
+        if (c->s != INVALID_SOCKET && !NAT_FD_OK(c->s)) { closesocket(c->s); c->s = INVALID_SOCKET; }
         if (c->s == INVALID_SOCKET) { c->state = TC_FREE; LeaveCriticalSection(&s_tcp_lock); tcp_reset_reply(src, dst, p, n); return 1; }
         ioctlsocket(c->s, FIONBIO, &nb);
         memset(&to, 0, sizeof to);
@@ -515,7 +562,7 @@ static int tcp_from_console(uint32_t src, uint32_t dst, const uint8_t *p, int n)
         if (seq == c->c_next && c->state == TC_OPEN) {
             int sent = 0;
             if (plen > 0) {
-                sent = send(c->s, (const char *)p + hl, plen, 0);
+                sent = send(c->s, (const char *)p + hl, plen, NAT_SEND_FLAGS);
                 if (sent < 0) sent = 0;                    /* would block: the console resends */
                 if (sent > 0) { tcp_first_line(c->req, sizeof c->req, p + hl, sent, 1); c->up += (uint32_t)sent; }
                 c->c_next += (uint32_t)sent;
@@ -539,19 +586,20 @@ static DWORD WINAPI tcp_thread(LPVOID unused)
     for (;;) {
         fd_set rs, ws, es;
         struct timeval tv = { 0, 2000 };
-        int i, any = 0;
+        int i, any = 0, nfds = 0;
         FD_ZERO(&rs); FD_ZERO(&ws); FD_ZERO(&es);
         EnterCriticalSection(&s_tcp_lock);
         for (i = 0; i < MAX_TCP; i++) {
             TcpConn *c = &s_tcp[i];
             if (c->state == TC_FREE) continue;
             any = 1;
+            if (NAT_NFDS(c->s) > nfds) nfds = NAT_NFDS(c->s);
             if (c->state == TC_CONNECTING) { FD_SET(c->s, &ws); FD_SET(c->s, &es); }
             else if (!c->host_eof && c->buflen < TCP_BUF) FD_SET(c->s, &rs);
         }
         LeaveCriticalSection(&s_tcp_lock);
         if (!any) { Sleep(5); continue; }
-        select(0, &rs, &ws, &es, &tv);
+        if (select(nfds, &rs, &ws, &es, &tv) < 0) { FD_ZERO(&rs); FD_ZERO(&ws); FD_ZERO(&es); }
 
         EnterCriticalSection(&s_tcp_lock);
         s_tcp_queueing = 1;
@@ -562,6 +610,14 @@ static DWORD WINAPI tcp_thread(LPVOID unused)
             uint32_t inflight, unsent;
             if (c->state == TC_FREE) continue;
             if (c->state == TC_CONNECTING) {
+#if !defined(_WIN32)
+                /* a failed connect is "writable" here with the error on the socket; Winsock flags the exception set */
+                if (FD_ISSET(c->s, &ws)) {
+                    int err = 0;
+                    nat_socklen el = sizeof err;
+                    if (getsockopt(c->s, SOL_SOCKET, SO_ERROR, &err, &el) != 0 || err) FD_SET(c->s, &es);
+                }
+#endif
                 if (FD_ISSET(c->s, &es) || now - c->last_use > 20000) {
                     tcp_seg(c, 0, TCP_RST | TCP_ACK, NULL, 0, 0);
                     tcp_free(c, FD_ISSET(c->s, &es) ? "connect failed" : "connect timed out");
@@ -831,20 +887,22 @@ static DWORD WINAPI nat_thread(LPVOID unused)
         struct timeval tv = { 0, 5000 };
         SOCKET socks[MAX_UDP];
         uint16_t cports[MAX_UDP];
-        int i, n = 0;
+        int i, n = 0, nfds = 0;
         FD_ZERO(&rs);
         EnterCriticalSection(&s_lock);
         for (i = 0; i < MAX_UDP; i++)
             if (s_udp[i].s != INVALID_SOCKET) {
                 socks[n] = s_udp[i].s; cports[n] = s_udp[i].cport;
+                if (NAT_NFDS(socks[n]) > nfds) nfds = NAT_NFDS(socks[n]);
                 FD_SET(socks[n], &rs); n++;
             }
         LeaveCriticalSection(&s_lock);
         if (!n) { Sleep(5); continue; }
-        if (select(0, &rs, NULL, NULL, &tv) <= 0) continue;
+        if (select(nfds, &rs, NULL, NULL, &tv) <= 0) continue;
         for (i = 0; i < n; i++) {
             struct sockaddr_in from;
-            int fl = sizeof from, got;
+            nat_socklen fl = sizeof from;
+            int got;
             if (!FD_ISSET(socks[i], &rs)) continue;
             while ((got = recvfrom(socks[i], (char *)buf + 8, 65536, 0, (struct sockaddr *)&from, &fl)) > 0) {
                 uint32_t rip = ntohl(from.sin_addr.s_addr);
@@ -894,9 +952,20 @@ int nat_live_match_recent(unsigned ms)
     return t && GetTickCount() - t < ms;
 }
 
+/* RECOMP_NET_NAT: on unless 0 on Windows; elsewhere off unless 1 (the head of this file) */
+static int nat_wanted(void)
+{
+    const char *e = getenv("RECOMP_NET_NAT");
+#if defined(_WIN32)
+    return !(e && e[0] == '0');
+#else
+    return e && e[0] == '1';
+#endif
+}
+
 int nat_enabled(void)
 {
-    if (s_on < 0) { const char *e = getenv("RECOMP_NET_NAT"); s_on = !(e && e[0] == '0'); }
+    if (s_on < 0) s_on = nat_wanted();
     return s_on && s_inject != NULL;
 }
 
@@ -915,7 +984,7 @@ void nat_init(void (*inject)(const uint8_t *frame, int len))
     char buf[256], *tok, *ctx = NULL;
     int i;
     if (s_inject) return;
-    {   const char *e = getenv("RECOMP_NET_NAT"); if (e && e[0] == '0') { s_on = 0; return; } }
+    if (!nat_wanted()) { s_on = 0; return; }
     InitializeCriticalSection(&s_lock);
     for (i = 0; i < MAX_UDP; i++) s_udp[i].s = INVALID_SOCKET;
     strncpy(buf, d && *d ? d : "46.101.64.175,1.1.1.1", sizeof buf - 1);

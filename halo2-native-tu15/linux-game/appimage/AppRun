@@ -7,6 +7,8 @@
 #                                      into a folder the player chooses and puts a copy of the AppImage there
 #   ... --setup                        Setup even when the game is installed (repair, Map Pack, menu entry)
 #   ... --play                         play, never Setup
+#   ... --settings                     Halo 2 Settings (settings_app.py): the game's settings, keys, Xbox Live
+#                                      identity, Map Pack and Vista discs. Its own entry in the application menu
 #   ... --install <folder> [--iso <image>] [--mappack-iso <image>] [--no-menu] [--textures]
 #                                      install without a window (headless: scripts, SSH)
 #
@@ -24,7 +26,7 @@ PY="$HERE/usr/python/bin/python3"
 SELF=${APPIMAGE:-$HERE/AppRun}
 OWN=$(dirname "$SELF")
 
-# ---- the options (--setup and --play are AppRun's own: not passed on to the game) ----
+# ---- the options (--setup, --settings and --play are AppRun's own: not passed on to the game) ----
 MODE=auto
 prev=
 n=$#
@@ -43,6 +45,7 @@ for a in "$@"; do
     esac
     case "$a" in
         --setup) [ "$MODE" = auto ] && MODE=setup ;;
+        --settings) [ "$MODE" = auto ] && MODE=settings ;;
         --play) [ "$MODE" = auto ] && MODE=play ;;
         *) set -- "$@" "$a" ;;
     esac
@@ -57,6 +60,7 @@ Halo 2 Recomp: the original Xbox Halo 2 (title update 1.5), native on Linux.
   $(basename "$SELF")                  play (in an installed folder), else open Setup
   $(basename "$SELF") --setup          open Setup
   $(basename "$SELF") --play           play, never Setup
+  $(basename "$SELF") --settings       Halo 2 Settings: settings, controls, Xbox Live identity, discs
   $(basename "$SELF") --install <folder> [--iso <Halo 2 disc>] [--mappack-iso <Map Pack disc>] [--no-menu]
                 [--vista-iso <Halo 2 Vista disc>]  Uplift and District (also found by itself beside the AppImage)
                 [--textures]           install without a window (--textures: also the hi-res texture pack, a
@@ -71,6 +75,12 @@ fi
 
 DIR=${H2_DIR:-$OWN}
 
+# ---- Halo 2 Settings; with no game here yet, Setup ----
+if [ "$MODE" = settings ]; then
+    [ -f "$DIR/game_files/default.xbe" ] && exec "$PY" "$SHARE/setup.py" --settings "$DIR"
+    MODE=setup
+fi
+
 # ---- play ----
 if [ "$MODE" != setup ] && [ -f "$DIR/game_files/default.xbe" ]; then
     export H2_DIR="$DIR"
@@ -81,14 +91,27 @@ if [ "$MODE" != setup ] && [ -f "$DIR/game_files/default.xbe" ]; then
         if ! cmp -s "$s" "$DIR/$f" 2>/dev/null; then cp -f "$s" "$DIR/$f.tmp" 2>/dev/null && mv -f "$DIR/$f.tmp" "$DIR/$f"; fi
     done
     # Setup's menu entry follows the AppImage when the one it named is gone (moved or renamed)
-    E="${XDG_DATA_HOME:-$HOME/.local/share}/applications/halo2-recomp.desktop"
-    if [ -n "$APPIMAGE" ] && [ -f "$E" ]; then
-        old=$(sed -n 's/^Exec="\(.*\)"$/\1/p' "$E" | sed 's/\\\(.\)/\1/g')
-        if [ ! -e "$old" ]; then
-            q=$(printf '%s' "$APPIMAGE" | sed 's/["`$\\]/\\&/g')
-            sed -i "s|^Exec=.*|Exec=\"$(printf '%s' "$q" | sed 's/[|&\\]/\\&/g')\"|" "$E" 2>/dev/null
-        fi
+    APPS="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+    E="$APPS/halo2-recomp.desktop"
+    ES="$APPS/halo2-recomp-settings.desktop"
+    # $APPIMAGE as a quoted Exec argument, escaped again for sed's replacement
+    X=$(printf '%s' "$APPIMAGE" | sed 's/["`$\\]/\\&/g' | sed 's/[|&\\]/\\&/g')
+    # an install from before 1.2.5 (or updated from the F1 menu) has no Halo 2 Settings entry: added once, so a
+    # player who removes it keeps it removed. It names this AppImage: the one the game's entry names may be an older
+    # one, still beside this one, that has no settings app
+    if [ -n "$APPIMAGE" ] && [ -f "$E" ] && [ ! -f "$ES" ] && [ ! -f "$DIR/data/settings_entry.txt" ]; then
+        sed -e 's/^Name=.*/Name=Halo 2 Settings/' -e "s/^Comment=.*/Comment=Halo 2 Recomp's settings, controls and discs/" \
+            -e "s|^Exec=\".*\"\$|Exec=\"$X\" --settings|" "$E" > "$ES.tmp" 2>/dev/null && mv -f "$ES.tmp" "$ES"
+        mkdir -p "$DIR/data" && echo "added by $(basename "$APPIMAGE")" > "$DIR/data/settings_entry.txt"
+        command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$APPS" >/dev/null 2>&1
     fi
+    for e in "$E" "$ES"; do
+        [ -n "$APPIMAGE" ] && [ -f "$e" ] || continue
+        old=$(sed -n 's/^Exec="\(.*\)"\( --settings\)\{0,1\}$/\1/p' "$e" | sed 's/\\\(.\)/\1/g')
+        if [ ! -e "$old" ]; then
+            sed -i "s|^Exec=\".*\"|Exec=\"$X\"|" "$e" 2>/dev/null
+        fi
+    done
     exec "$BIN/halo2" "$@"
 fi
 if [ "$MODE" = play ]; then

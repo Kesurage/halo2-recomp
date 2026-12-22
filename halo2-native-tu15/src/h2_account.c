@@ -156,7 +156,14 @@ static int read_recover_input(void)
     HANDLE pipe;
     unsigned i, n = 0;
     if (!h || !*h) return 0;
+#ifdef _WIN32
     pipe = (HANDLE)(uintptr_t)_strtoui64(h, NULL, 10);
+#else
+    {   /* the Linux game: a file descriptor number (the settings app's h2_identity.py passes the pipe on) */
+        int fd = (int)strtol(h, NULL, 10);
+        if (fd < 3 || !(pipe = w32_open_handle(fd, ""))) return 0;
+    }
+#endif
     if (!read_line(pipe, s_name, sizeof s_name)) { CloseHandle(pipe); return 0; }
     read_line(pipe, raw, sizeof raw);
     CloseHandle(pipe);
@@ -582,6 +589,10 @@ static void finish(void)
     if (s_mode != MODE_RECOVER) return;
     fprintf(stderr, "[ACCT] account recovery finished: result %d\n", s_result);
     fflush(stderr);
+#ifndef _WIN32
+    Sleep(200);                 /* the log's own thread (h2_diag.c) takes the last lines from its pipe */
+    _exit(s_result);            /* not exit(): its teardown runs under the game's other threads (app_linux.c quit_now) */
+#endif
     TerminateProcess(GetCurrentProcess(), (UINT)s_result);
 }
 

@@ -24,6 +24,7 @@
 #include <fcntl.h>
 #include <errno.h>
 #include <sched.h>
+#include <time.h>
 #include <dirent.h>
 #include <pthread.h>
 
@@ -345,6 +346,177 @@ static void server_ini_ensure(const char *root)
         WritePrivateProfileStringA("server", "enabled", "1", p);
 }
 
+#ifdef H2_LINUX_GAME
+/* ---- the player's console identity for Xbox Live (Insignia), saved by the Halo 2 Settings app
+ * (linux-game/appimage/h2_identity.py; Windows: config.exe's XBOX LIVE tab, h2_release.c) ----
+ * The Linux game only, never the dedicated server or the Android app. Used when all of it is there and the
+ * console's EEPROM opens with the key from the player's own BIOS (toolkit console_id.c); else the game runs as it
+ * does with no identity. The hard-drive key comes out of the EEPROM itself: it is never put in the environment.
+ *
+ * With an identity the game signs its saves with the title's own signature key instead of the 16 zero bytes a
+ * player without one has, and every save signed with the other one reads as damaged. Each of the game's own save
+ * files ends in HMAC-SHA1(signature key, all before it), so the saves made before the identity was added are
+ * signed again for it at the start (h2_content.c does the same for the map packs), and back when the identity no
+ * longer verifies. Only a file whose signature is right for the other key is touched, and only its last 20 bytes.
+ * Before the first one is, the whole save folder is copied to data/backup (the user, 2026-12-22); without that copy
+ * nothing is signed and the identity is not used this time. */
+int xbox_ConsoleIdentityVerified(void);         /* toolkit console_id.c */
+void halo2_shader_build_background(void);       /* gpu/vk */
+void __stdcall xbox_XcHMAC(const UCHAR *key, ULONG kn, const UCHAR *d, ULONG n, const UCHAR *d2, ULONG n2, UCHAR *out);
+
+/* write 0: only asks whether the file is signed with `from` */
+static int save_resign(const char *path, const uint8_t from[16], const uint8_t to[16], int write)
+{
+    struct stat st;
+    uint8_t *b, was[20], now[20];
+    int fd = open(path, (write ? O_RDWR : O_RDONLY) | O_CLOEXEC | O_NOFOLLOW), r = 0;
+    size_t n = 0;
+    if (fd < 0) return 0;
+    if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 20 && st.st_size <= 16 * 1024 * 1024 &&
+        (b = malloc((size_t)st.st_size)) != NULL) {
+        while (n < (size_t)st.st_size) {
+            ssize_t k = read(fd, b + n, (size_t)st.st_size - n);
+            if (k <= 0) break;
+            n += (size_t)k;
+        }
+        if (n == (size_t)st.st_size) {
+            xbox_XcHMAC(from, 16, b, (ULONG)(n - 20), NULL, 0, was);
+            if (!memcmp(was, b + n - 20, 20) && !write) r = 1;
+            else if (!memcmp(was, b + n - 20, 20)) {
+                xbox_XcHMAC(to, 16, b, (ULONG)(n - 20), NULL, 0, now);
+                r = pwrite(fd, now, 20, (off_t)(n - 20)) == 20 ? 1 : -1;
+            }
+        }
+        free(b);
+    }
+    close(fd);
+    return r;
+}
+
+static int copy_file(const char *from, const char *to)
+{
+    char buf[65536];
+    ssize_t k = 0;
+    int in = open(from, O_RDONLY | O_CLOEXEC | O_NOFOLLOW), out, ok = 1;
+    if (in < 0) return 0;
+    if ((out = open(to, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600)) < 0) { close(in); return 0; }
+    while (ok && (k = read(in, buf, sizeof buf)) > 0) ok = write(out, buf, (size_t)k) == k;
+    if (k < 0 || fsync(out) != 0) ok = 0;
+    if (close(out) != 0) ok = 0;
+    close(in);
+    return ok;
+}
+
+#define SAVES_DIR "data/UDATA/4d530064"
+/* Every file of data/UDATA/4d530064/<save>/. backup NULL: signs those signed with `from` again (all but XAPI's own
+ * *.xbx), or with write 0 counts them; else copies every one there. Returns the count, -1 when one failed. */
+static int saves_each(const uint8_t from[16], const uint8_t to[16], int write, const char *backup)
+{
+    char dir[600], path[900], out[900];
+    struct dirent *e, *f;
+    int done = 0, bad = 0;
+    DIR *d = opendir(SAVES_DIR), *s;
+    if (!d) return 0;
+    while ((e = readdir(d)) != NULL) {
+        if (e->d_name[0] == '.') continue;
+        snprintf(dir, sizeof dir, SAVES_DIR "/%s", e->d_name);
+        if (!(s = opendir(dir))) {                      /* a file of the folder itself */
+            snprintf(out, sizeof out, "%s/%s", backup ? backup : "", e->d_name);
+            if (backup && !copy_file(dir, out)) bad++;
+            continue;
+        }
+        if (backup) {
+            snprintf(out, sizeof out, "%s/%s", backup, e->d_name);
+            if (mkdir(out, 0700) != 0) bad++;
+        }
+        while ((f = readdir(s)) != NULL) {
+            const char *dot = strrchr(f->d_name, '.');
+            struct stat st;
+            int r;
+            snprintf(path, sizeof path, "%s/%s", dir, f->d_name);
+            if (f->d_name[0] == '.' || lstat(path, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+            if (backup) {
+                snprintf(out, sizeof out, "%s/%s/%s", backup, e->d_name, f->d_name);
+                r = copy_file(path, out) ? 1 : -1;
+            } else if (dot && !strcasecmp(dot, ".xbx")) continue;
+            else r = save_resign(path, from, to, write);
+            if (r > 0) done++;
+            else if (r < 0) bad++;
+        }
+        closedir(s);
+    }
+    closedir(d);
+    return bad ? -1 : done;
+}
+
+/* 1 when the saves fit the key `to` now; 0 when they were left as they are */
+static int saves_resign(const uint8_t from[16], const uint8_t to[16], const char *what)
+{
+    char backup[200], day[40];
+    time_t now = time(NULL);
+    struct tm tm;
+    int n = saves_each(from, to, 0, NULL);
+    if (n == 0) return 1;
+    localtime_r(&now, &tm);
+    strftime(day, sizeof day, "%Y%m%d-%H%M%S", &tm);
+    mkdir("data/backup", 0755);
+    snprintf(backup, sizeof backup, "data/backup/saves-%s", day);
+    if (n < 0 || mkdir(backup, 0700) != 0 || saves_each(from, to, 0, backup) < 0) {
+        fprintf(stderr, "[IDENTITY] the saves could not be copied to %s: they are left as they are\n", backup);
+        return 0;
+    }
+    n = saves_each(from, to, 1, NULL);
+    fprintf(stderr, "[IDENTITY] saves copied to %s; %s %s\n", backup,
+            n < 0 ? "some could not be signed again" : "signed again", what);
+    return 1;
+}
+
+static void linux_identity_load(void)
+{
+    static const uint8_t zero[16];
+    uint8_t k[288];
+    int have_keys = 0;
+    FILE *f = fopen("data/Identity/titlekeys.bin", "rb");
+    if (f) {
+        have_keys = fread(k, 1, sizeof k, f) == sizeof k && fgetc(f) == EOF;
+        fclose(f);
+    }
+    if (!have_keys || !memcmp(k + 16, zero, 16)) {      /* no (complete) identity: as before */
+        SecureZeroMemory(k, sizeof k);
+        return;
+    }
+    if (access("data/Identity/eeprom.bin", R_OK) == 0 && access("data/Identity/eepromkey.bin", R_OK) == 0) {
+        set_default("RECOMP_XBOX_EEPROM", "data/Identity/eeprom.bin");
+        set_default("RECOMP_XBOX_EEPROM_KEY_FILE", "data/Identity/eepromkey.bin");
+    }
+    if (xbox_ConsoleIdentityVerified()) {
+        if (!saves_resign(zero, k + 16, "for this console identity")) {
+            SecureZeroMemory(k, sizeof k);
+            return;
+        }
+        set_default("RECOMP_XBOX_TITLE_KEYS", "data/Identity/titlekeys.bin");   /* Insignia checks the title by them */
+        set_default("RECOMP_NET_NAT", "1");             /* the way out to Insignia (toolkit nvnet_nat.c) */
+    } else
+        saves_resign(k + 16, zero, "for no console identity");
+    SecureZeroMemory(k, sizeof k);
+}
+
+static void linux_identity(void)
+{
+    const char *acct = getenv("H2_ACCT");
+    linux_identity_load();
+    if (!acct || !*acct) return;
+    /* an account recovery run (h2_account.c, started by h2_identity.py): only for a verified identity, and with
+     * nobody at the pad the first start's shader build must not hold the game */
+    if (!xbox_ConsoleIdentityVerified()) {
+        fprintf(stderr, "[ACCT] no verified console identity in data/Identity: nothing is sent\n");
+        fflush(NULL);
+        _exit(11);                  /* H2_ACCT_ERR_LOGON */
+    }
+    halo2_shader_build_background();
+}
+#endif
+
 #ifdef H2_APP
 /* The Android app (android/app_android.c): the game itself, not the server -- menus, campaign, split screen,
  * System Link as a player -- with the window, controllers and sound. app_android.c runs this on the game thread. */
@@ -501,8 +673,13 @@ int main(int argc, char **argv)
     {   /* the console identity, when the install has one (h2_release.c does the same on Windows) */
         struct stat st;
         if (stat("data/Identity/eeprom.bin", &st) == 0) set_default("RECOMP_XBOX_EEPROM", "data/Identity/eeprom.bin");
-        if (stat("data/Identity/eepromkey.bin", &st) == 0) set_default("RECOMP_XBOX_EEPROM_KEY_FILE", "data/Identity/eepromkey.bin");
-        /* Not the identity's title keys (data/Identity/titlekeys.bin): the signature key in them also signs saves,
+#ifdef H2_LINUX_GAME
+        linux_identity();           /* verified: Xbox Live, as on Windows */
+#endif
+        /* The server and the Android app take only the EEPROM (its network address). Not its key (eepromkey.bin):
+         * the toolkit can verify an identity on Linux since 2026-12-22, and a verified one gives the game the
+         * console's hard-drive key, which nothing here was ever made with.
+         * Not the identity's title keys either (data/Identity/titlekeys.bin): the signature key in them also signs saves,
          * so the server's own profiles, made without it, would read as damaged and it never got past the profile
          * list (2026-12-21). System Link needs only the LAN key (consoles=, above), and the server never goes on
          * Xbox Live. */

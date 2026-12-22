@@ -31,9 +31,17 @@ int media_frame_nv12(Media *m, uint8_t *dst);   /* 0 when the source has no YUV 
 /* Up to `frames` audio frames (interleaved 16-bit, media_channels() each); 0 at the end. */
 int media_audio(Media *m, int16_t *out, int frames);
 
+#ifdef _WIN32
 /* Re-encodes to H.264 + AAC (.mp4) with Windows' own encoders. progress gets 0..1; a non-zero *cancel stops it.
  * 1 done, 0 failed (err says why), -1 cancelled. The file is written as dst only when complete. */
 int media_encode_mp4(const WCHAR *const *src, int n, const WCHAR *dst, void (*progress)(double, void *), void *user,
                      volatile LONG *cancel, char *err, size_t errn);
+#else
+/* Linux (linux-game/halo2_videos.c): the area of the picture inside the frame, found by decoding the whole video (1, or
+ * 0 for the whole frame); and the last picture's own planes, Y Cb Cr. */
+int media_find_picture(const WCHAR *const *src, int n, int *x0, int *y0, int *cw, int *ch,
+                       void (*progress)(double, void *), void *user, volatile LONG *cancel);
+int media_frame_planes(Media *m, const uint8_t *plane[3], int stride[3]);
+#endif
 
 #endif

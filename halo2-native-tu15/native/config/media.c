@@ -5,13 +5,21 @@
  * in AIXP chunks, together 5.1). ADX is 4-bit ADPCM in 18-byte frames per channel (a 16-bit scale, then 32
  * nibbles) predicted from the two previous samples with coefficients made from the header's high-pass frequency.
  *
- * MPEG-4 (.mp4, from media_encode_mp4): read with Windows' Media Foundation source reader. */
+ * MPEG-4 (.mp4, from media_encode_mp4): read with Windows' Media Foundation source reader.
+ *
+ * Linux (linux-game/halo2_videos.c, with installer/posix/windows.h): the Sofdec decoder only. That program reads and
+ * writes .mp4 its own way, so everything with Media Foundation is under _WIN32. */
+#ifdef _WIN32
 #define COBJMACROS
 #include <windows.h>
 #include <mfapi.h>
 #include <mfidl.h>
 #include <mfreadwrite.h>
 #include <mferror.h>
+#else
+#include <windows.h>
+#define _wcsdup wcsdup
+#endif
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -136,7 +144,9 @@ struct Media {
     int16_t pcm[32 * 6];
     int pcm_pos, pcm_n;
     /* MPEG-4 */
+#ifdef _WIN32
     IMFSourceReader *rd;
+#endif
     int w, h, stride, ch, rate;
     double fps, t;
     uint8_t *bgrx;
@@ -305,6 +315,7 @@ static int audio_decode(Media *m)
 }
 
 /* ---- MPEG-4 through Media Foundation ------------------------------------------------------------------------------- */
+#ifdef _WIN32
 static int mf_started;
 static void mf_up(void)
 {
@@ -455,6 +466,12 @@ static int mp4_audio(Media *m, int16_t *out, int frames)
     return got;
 }
 
+#else   /* not Windows: media_open takes no .mp4 */
+static int mp4_open(Media *m, const WCHAR *path) { (void)m; (void)path; return 0; }
+static int mp4_frame(Media *m, double *t) { (void)m; (void)t; return 0; }
+static int mp4_audio(Media *m, int16_t *out, int frames) { (void)m; (void)out; (void)frames; return 0; }
+#endif
+
 /* ---- the interface ----------------------------------------------------------------------------------------------- */
 Media *media_open(const WCHAR *const *paths, int n)
 {
@@ -501,7 +518,9 @@ void media_close(Media *m)
     free(m->rb);
     fifo_free(&m->araw);
     for (i = 0; i < 3; i++) fifo_free(&m->adx[i].in);
+#ifdef _WIN32
     if (m->rd) IMFSourceReader_Release(m->rd);
+#endif
     free(m->bgrx);
     free(m->apcm);
     free(m);
@@ -600,10 +619,12 @@ int media_audio(Media *m, int16_t *out, int frames)
 }
 
 /* ---- re-encoding to H.264 + AAC ---------------------------------------------------------------------------------- */
+#ifdef _WIN32
 static void seterr(char *err, size_t n, const char *what, HRESULT hr)
 {
     if (err && n) snprintf(err, n, "%s (0x%08lX)", what, (unsigned long)hr);
 }
+#endif
 
 /* The picture's area: the disc's videos are 640x480 with black bars where the film is wider than 4:3 (or the picture
  * smaller than the frame). A first pass decodes the whole video and marks every row and column that has picture in
@@ -673,6 +694,7 @@ out:
     return ok;
 }
 
+#ifdef _WIN32
 /* The picture cropped to x0,y0 cw x ch as NV12 (Y rows of cw, then Cb Cr pairs). */
 static void frame_nv12_crop(Media *m, uint8_t *dst, int x0, int y0, int cw, int ch)
 {
@@ -872,3 +894,21 @@ done:
     if (progress && ok == 1) progress(1.0, user);
     return ok;
 }
+#else
+/* halo2_videos.c encodes with the player's own ffmpeg: it asks for the picture's area and the cropped pictures */
+int media_find_picture(const WCHAR *const *src, int n, int *x0, int *y0, int *cw, int *ch,
+                       void (*progress)(double, void *), void *user, volatile LONG *cancel)
+{
+    return find_picture(src, n, x0, y0, cw, ch, progress, user, cancel);
+}
+
+int media_frame_planes(Media *m, const uint8_t *plane[3], int stride[3])
+{
+    plm_frame_t *f = m->frame;
+    if (!f) return 0;
+    plane[0] = f->y.data;  stride[0] = (int)f->y.width;
+    plane[1] = f->cb.data; stride[1] = (int)f->cb.width;
+    plane[2] = f->cr.data; stride[2] = (int)f->cr.width;
+    return 1;
+}
+#endif

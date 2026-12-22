@@ -12,7 +12,8 @@
 extern const uint8_t g_nat_router_mac[6];
 
 /* Start the router; inject(frame, len) hands a frame to the console (the NIC's
- * receive queue, taking its own lock). Off unless RECOMP_NET_NAT is not 0. */
+ * receive queue, taking its own lock). Windows: on unless RECOMP_NET_NAT=0;
+ * Linux: off unless RECOMP_NET_NAT=1. */
 void nat_init(void (*inject)(const uint8_t *frame, int len));
 int  nat_enabled(void);
 
