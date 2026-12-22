@@ -51,4 +51,7 @@ extern int gpu_vsh_rz;
  * z = 4096, rc_hlsl.c). Returns the new source (malloc) and its length, or NULL when the program is not shaped so. */
 char *gpu_vsh_water_even(const char *src, size_t len, size_t *out_len);
 
+/* The same for the loose-debris program: adds the flashlight from c[188..191] (flash_debris.h). NULL: another program */
+char *gpu_vsh_debris_light(const char *src, size_t len, size_t *out_len);
+
 #endif

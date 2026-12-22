@@ -2337,6 +2337,7 @@ typedef struct {
     DWORD queued_tick;
     volatile LONG slow_reported;
     uint8_t water;                      /* Halo 2's open-water grid (water_widen) */
+    uint8_t debris, lightpass;          /* flash_debris.h */
     uint8_t hud_pass;                   /* position straight from input 0 (2D: HUD pieces, text; hud_anchor) */
     uint8_t world_vp;                   /* c[0..3] world -> clip and c[10]/c[11] viewport (motion blur's camera) */
     uint8_t hud_ky;                     /* and clip y = c[hud_ky] . input 0 (0: not found; split-screen HUD rows) */

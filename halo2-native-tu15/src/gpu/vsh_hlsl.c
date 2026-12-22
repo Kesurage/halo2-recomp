@@ -576,3 +576,36 @@ char *gpu_vsh_water_even(const char *src, size_t len, size_t *out_len)
     *out_len = len + sizeof add - 1;
     return ns;
 }
+
+char *gpu_vsh_debris_light(const char *src, size_t len, size_t *out_len)
+{
+    /* Both of the program's colours (front, back) get the light: it is carried at the eyes, so the side seen is
+     * the side lit. First the piece's facing, before the program reuses the register. */
+    static const char at1[] = "    R2.xyz = m.xyz;\n  }\n";
+    static const char add1[] = "  float3 flN = R2.xyz;\n";
+    static const char at2[] = "  VSOut o;\n";
+    static const char add2[] =
+        "  if (K[191].w > 0.5) {\n"
+        "    float3 d = R0.xyz - K[188].xyz; float al = dot(d, K[189].xyz);\n"
+        "    float off = al > 0.0 ? length(d - al * K[189].xyz) / max(al, 0.001) * K[188].w : 1.0;\n"
+        "    float s = (1.0 - smoothstep(0.3, 1.0, off)) * saturate(1.0 - saturate(al * K[189].w + K[190].x));\n"
+        "    float nl = dot(flN, -d) / max(length(d), 0.001);\n"
+        "    O3.xyz += K[191].xyz * s * abs(nl); O7.xyz += K[191].xyz * s * abs(nl); }\n";
+    const char *p, *q;
+    char *ns, *w;
+    if (!strstr(src, "    float4 a = I.i4.wwww;\n    float4 c = -K[7].xxxx;\n") || !strstr(src, "K[53].zzzz")
+        || !strstr(src, "    O3.xyz = (m).xyz;") || !strstr(src, "    O7.xyz = (m).xyz;")
+        || !(p = strstr(src, at1)) || !(q = strstr(p, at2)))
+        return NULL;
+    if (!(ns = (char *)malloc(len + sizeof add1 + sizeof add2)))
+        return NULL;
+    p += sizeof at1 - 1;
+    w = ns;
+    memcpy(w, src, (size_t)(p - src)); w += p - src;
+    memcpy(w, add1, sizeof add1 - 1); w += sizeof add1 - 1;
+    memcpy(w, p, (size_t)(q - p)); w += q - p;
+    memcpy(w, add2, sizeof add2 - 1); w += sizeof add2 - 1;
+    memcpy(w, q, len - (size_t)(q - src) + 1);
+    *out_len = len + sizeof add1 - 1 + sizeof add2 - 1;
+    return ns;
+}

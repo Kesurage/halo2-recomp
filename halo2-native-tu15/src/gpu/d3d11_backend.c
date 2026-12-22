@@ -81,6 +81,7 @@
 #include "fxaa.h"
 #include "smaa.h"
 #include "vsh_hlsl.h"
+#include "flash_debris.h"
 #include "../perf_counters.h"
 
 extern ptrdiff_t xbox_GetMemoryOffset(void);
@@ -9219,6 +9220,7 @@ typedef struct {
     DWORD queued_tick;
     volatile LONG slow_reported;
     uint8_t water;                      /* Halo 2's open-water grid (water_widen) */
+    uint8_t debris, lightpass;          /* flash_debris.h */
     uint8_t hud_pass;                   /* position straight from input 0 (2D: HUD pieces, text; hud_anchor) */
     uint8_t world_vp;                   /* c[0..3] world -> clip and c[10]/c[11] viewport (motion blur's camera) */
     uint8_t hud_ky;                     /* and clip y = c[hud_ky] . input 0 (0: not found; split-screen HUD rows) */
@@ -10222,6 +10224,17 @@ static Vsh *get_vsh(const Nv2aXVsBatch *b)
                 v->len = nl2;
             }
         }
+        {   /* loose debris: the flashlight added (flash_debris.h); and the programs of the light passes */
+            size_t nl2;
+            char *ns = gpu_vsh_debris_light(v->src, v->len, &nl2);
+            if (ns) {
+                free(v->src);
+                v->src = ns;
+                v->len = nl2;
+                v->debris = 1;
+            }
+            v->lightpass = strstr(src, "K[31]") && strstr(src, "K[33]") && strstr(src, "K[34]") && strstr(src, "K[35]");
+        }
         v->world_vp = strstr(src, "float4 b = K[0];") && strstr(src, "float4 b = K[3];") && strstr(src, "K[10]")
                       && strstr(src, "K[11]");
         {   /* "OP.x = c[n] . input 0" and "OP.w = c[m] . input 0" (the HUD's number and text programs) */
@@ -10653,6 +10666,8 @@ static int d3d_submit_vertex_draw(const Nv2aSurface *s, const Nv2aXVsBatch *b)
         static uint32_t kgen;
         static int kgen_ok;
         float vsinfo[4], foginfo[4], zinfo[4], wideinfo[4], viewinfo[4];
+        float flash[4][4];
+        int flash_on;
         /* Widescreen: a draw into the 640x480 screen with depth testing off
          * may be the 2D layer, which the geometry shader squeezes into the
          * middle 4:3 (gpu_vsh_gs_hlsl). "Off" includes a test that always
@@ -10694,6 +10709,15 @@ static int d3d_submit_vertex_draw(const Nv2aSurface *s, const Nv2aXVsBatch *b)
             fprintf(stderr, "[RTLOG] g%u hud view %.0f-%.0f wide kind %.0f (squeezed about its own middle)\n", s_gen,
                     s_view_x0, s_view_x1, wideinfo[2]);
         wideinfo[3] = water_widen(v, b->nindices, (const float (*)[4])b->consts);
+        if (v->lightpass)
+            flash_note((const float (*)[4])b->consts, s_gen);
+        else if (b->xb.rc)
+            flash_add(b->xb.rc, s_gen);
+        flash_on = v->debris && flash_debris((const float (*)[4])b->consts, s_gen, flash);
+        if (flash_on) {                         /* below 0, a new number each time: the constants are sent again */
+            static unsigned flash_n;
+            wideinfo[3] = -1.0f - (float)(flash_n++ & 0xFFFF);
+        }
         viewinfo[0] = s_cur ? (float)s_cur->pw : 0.0f;
         viewinfo[1] = s_cur ? (float)s_cur->ph : 0.0f;
         viewinfo[2] = zeta_max();
@@ -10872,7 +10896,9 @@ static int d3d_submit_vertex_draw(const Nv2aSurface *s, const Nv2aXVsBatch *b)
             s_st.kskip++;
         } else {
             memcpy(k.k, b->consts, sizeof k.k);
-            if (wideinfo[3] != 0.0f)            /* the water grid's sideways scale (see water_widen) */
+            if (flash_on)
+                memcpy(k.k[188], flash, sizeof flash);
+            if (wideinfo[3] > 0.0f)             /* the water grid's sideways scale (see water_widen) */
                 k.k[170][1] *= wideinfo[3];
             memcpy(k.vsinfo, vsinfo, sizeof vsinfo);
             memcpy(k.foginfo, foginfo, sizeof foginfo);

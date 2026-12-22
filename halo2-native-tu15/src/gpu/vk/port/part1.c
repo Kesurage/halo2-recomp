@@ -80,6 +80,7 @@
 #include "shader_cache.h"
 #include "texture_decode.h"
 #include "vsh_hlsl.h"
+#include "flash_debris.h"
 #include "../perf_counters.h"
 
 extern ptrdiff_t xbox_GetMemoryOffset(void);
