@@ -99,6 +99,10 @@ td.num, th.num { text-align:right; font-variant-numeric:tabular-nums; }
     <h2>Players <span id="pcount" class="muted"></span></h2>
     <table><thead><tr><th>Name</th><th id="thScore">Score</th><th class="num" title="Round trip to the player's PC (ms), every 2 s. Players on a build before 1.2.4 show none.">Ping</th><th class="num" title="How long they have been waiting in the lobby for a match">Waiting</th><th></th></tr></thead><tbody id="players"></tbody></table>
     <div id="pnote" class="muted" style="margin-top:8px"></div>
+    <form id="sayForm" class="row" style="margin-top:10px" title="Shown on every player's screen for a few seconds, in the lobby or a match (players on a build before 1.2.5 don't see it)">
+      <input id="sayText" type="text" maxlength="160" placeholder="Message to everyone playing" style="flex:1;min-width:180px" autocomplete="off">
+      <button id="bSay" type="submit">Send</button>
+    </form>
   </section>
 
   <section class="card">
@@ -724,6 +728,13 @@ $("bServer").onclick = async () => {
       name: $("sName").value, bot1: $("sBot1").value, bot2: $("sBot2").value, bot3: $("sBot3").value });
     $("sDirty").textContent = ""; toast("Server settings saved"); refresh();
   } catch (x) { toast(x.message, true); }
+};
+$("sayForm").onsubmit = async ev => {
+  ev.preventDefault();
+  const text = $("sayText").value.trim();
+  if (!text) return;
+  try { const r = await api("/api/say", { text }); $("sayText").value = ""; toast(r.sent ? `Sent to ${r.sent} ${r.sent === 1 ? "player's game" : "players' games"}` : "Nobody is connected to get it"); }
+  catch (x) { toast(x.message, true); }
 };
 $("bStart").onclick = async () => { try { await api("/api/start", {}); toast("Starting"); } catch (x) { toast(x.message, true); } };
 $("bSkip").onclick = async () => { try { await api("/api/skip", {}); toast(S.phase === "lobby" ? "Next entry" : "The next entry plays after this match"); refresh(); } catch (x) { toast(x.message, true); } };

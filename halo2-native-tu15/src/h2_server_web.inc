@@ -20,6 +20,7 @@
  *   POST /api/server                 min_players, start_delay, countdown, host
  *   POST /api/goto i=  /api/skip  /api/start  /api/end
  *   POST /api/kick slot=  /api/ban slot=  /api/unban i=  /api/lock on= /api/shuffle on=
+ *   POST /api/say text=              a message on every player's screen (nvlink_say)
  *   GET  /api/log                    the last lines of data\logs\server.log
  *   GET  /api/stats?days=N           the server's history (h2_server_stats.inc), the last N days (0: all)
  *   GET  /api/debug                  raw session player records (dev)
@@ -600,6 +601,8 @@ static void url_decode(const char *s, int n, char *out, int outn)
     }
     out[o] = 0;
 }
+int nvlink_say(const char *text);   /* nvnet_link.c: a message on every player's screen */
+
 /* a field of a form body or query string; 0 if missing */
 static int form_get(const char *src, const char *key, char *out, int outn)
 {
@@ -1352,6 +1355,20 @@ static void handle(SOCKET c, WebReq *q)
             mod_unban(form_int(body, "i", -1), "web");
         } else if (!strcmp(path, "/api/lock")) {
             mod_lock(form_int(body, "on", 0), "web");
+        } else if (!strcmp(path, "/api/say")) {
+            char text[400];
+            int n;
+            form_get(body, "text", text, sizeof text);
+            while (text[0] == ' ') memmove(text, text + 1, strlen(text));
+            if (!text[0]) { reply_json(c, 400, "{\"error\":\"the message is empty\"}"); return; }
+            if (strlen(text) > 160) {         /* UTF-8: cut on a character */
+                n = 160;
+                while (n > 0 && ((unsigned char)text[n] & 0xC0) == 0x80) n--;
+                text[n] = 0;
+            }
+            n = nvlink_say(text);
+            srv_log("web: message to %d machine(s): %s\n", n, text);
+            snprintf(msg, sizeof msg, "{\"ok\":true,\"sent\":%d}", n);
         } else if (!strcmp(path, "/api/shuffle")) {
             /* on=1: the playlist in a random order (from the next match on); on=0: top to bottom */
             srv_set_shuffle(form_int(body, "on", 0), "web");

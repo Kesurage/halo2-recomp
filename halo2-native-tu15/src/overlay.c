@@ -121,9 +121,8 @@ static UiHit s_hits[160];                                              /* CONTRO
 static int s_nhits;
 static RECT s_quit_r[2];                                               /* NO, YES */
 
-#ifdef RECOMP_DEBUG_TOOLS
-/* Debug only (RECOMP_DEBUG_TOOLS builds, RECOMP_DEBUG_FPS=1, set by the dev
- * launchers): the game's frame rate in the top-left corner of the picture,
+/* The game's frame rate in the top-left corner of the picture (settings.ini [display] show_fps=1, or
+ * RECOMP_DEBUG_FPS=1 in debug builds set by the dev launchers; all builds since 2026-12-20),
  * updated twice a second -- green at 55+, yellow at 28+, red below. A small
  * layered window of its own, under the F1 menu, letting the mouse through. */
 extern uint32_t halo2_gpu_flip_count(void);
@@ -230,8 +229,11 @@ static void fps_tick(void)
 static void fps_create(HINSTANCE inst)
 {
     const char *e = getenv("RECOMP_DEBUG_FPS");
+    char ini[MAX_PATH];
     WNDCLASSA wc;
-    if (!(e && e[0] == '1'))
+    ini[0] = 0;
+    halo2_settings_ini_path(ini, sizeof ini);
+    if (!(e && e[0] == '1') && !(ini[0] && GetPrivateProfileIntA("display", "show_fps", 0, ini)))
         return;
     memset(&wc, 0, sizeof wc);
     wc.lpfnWndProc = DefWindowProcA;
@@ -240,9 +242,8 @@ static void fps_create(HINSTANCE inst)
     RegisterClassA(&wc);
     s_fps_hwnd = CreateWindowExA(WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW,
                                  "Halo2NativeFps", "FPS", WS_POPUP, 0, 0, 16, 16, s_game, NULL, inst, NULL);
-    fprintf(stderr, "[OVERLAY] debug FPS counter %s\n", s_fps_hwnd ? "on" : "could not be created");
+    fprintf(stderr, "[OVERLAY] FPS counter %s\n", s_fps_hwnd ? "on" : "could not be created");
 }
-#endif
 
 /* Notices (co-op: the other player left, the games went out of sync): one line of text in a dark box at the top
  * centre of the picture for a few seconds. A layered window of its own that lets the mouse through. Any thread may
@@ -386,6 +387,153 @@ static void note_create(HINSTANCE inst)
     RegisterClassA(&wc);
     s_note_hwnd = CreateWindowExA(WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW,
                                   "Halo2NativeNotice", "Notice", WS_POPUP, 0, 0, 16, 16, s_game, NULL, inst, NULL);
+}
+
+/* Server messages (2026-12-20, user: "print onto the screen like a kill does"): what a server's admin sends from
+ * its web page (nvlink_say) is drawn like the game's own kill messages: white text with a dark edge and no box, at
+ * the lower left above the motion tracker, for 8 s. The network thread posts it; the overlay's timer draws it. */
+void nvlink_set_say_handler(void (*cb)(const char *text));   /* toolkit nvnet_link.c */
+static HWND s_feed_hwnd;
+static char s_feed_text[200];
+static volatile LONG s_feed_seq;
+static LONG s_feed_shown;
+static DWORD s_feed_until;
+
+static void feed_from_server(const char *text)
+{
+    InitOnceExecuteOnce(&s_note_once, note_lock_init, NULL, NULL);
+    EnterCriticalSection(&s_note_lock);
+    snprintf(s_feed_text, sizeof s_feed_text, "Server: %s", text);
+    LeaveCriticalSection(&s_note_lock);
+    InterlockedIncrement(&s_feed_seq);
+    fprintf(stderr, "[OVERLAY] server message: %s\n", text);
+}
+
+static void feed_paint(const char *text)
+{
+    static const int ox[8] = { -2, -1, 0, 1, 2, 1, 0, -1 }, oy[8] = { 0, -1, -2, -1, 0, 1, 2, 1 };
+    wchar_t wt[200];
+    RECT cr, tr;
+    POINT o = { 0, 0 }, src = { 0, 0 }, dst;
+    SIZE size, ts;
+    BITMAPINFO bi;
+    BLENDFUNCTION blend;
+    unsigned int *px = NULL;
+    unsigned char *edge;
+    HDC sdc, mem;
+    HBITMAP bm, old;
+    HFONT font, oldf;
+    int fh, pad, w, h, i, k, wn;
+
+    if (!s_feed_hwnd || !s_game || !GetClientRect(s_game, &cr) || cr.bottom <= 0 || !ClientToScreen(s_game, &o))
+        return;
+    wn = MultiByteToWideChar(CP_UTF8, 0, text, -1, wt, 200);
+    if (wn <= 0) return;
+    fh = cr.bottom / 34 < 14 ? 14 : cr.bottom / 34;
+    pad = fh / 6 + 2;
+    sdc = GetDC(NULL);
+    mem = CreateCompatibleDC(sdc);
+    font = CreateFontW(-fh, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                       CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+    oldf = SelectObject(mem, font);
+    GetTextExtentPoint32W(mem, wt, wn - 1, &ts);
+    w = ts.cx + pad * 2;
+    if (w > cr.right * 3 / 5) w = cr.right * 3 / 5;
+    h = ts.cy + pad * 2;
+    memset(&bi, 0, sizeof bi);
+    bi.bmiHeader.biSize = sizeof bi.bmiHeader;
+    bi.bmiHeader.biWidth = w;
+    bi.bmiHeader.biHeight = -h;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bm = CreateDIBSection(sdc, &bi, DIB_RGB_COLORS, (void **)&px, NULL, 0);
+    edge = (unsigned char *)calloc((size_t)w * h, 1);
+    if (!bm || !px || !edge) {
+        if (bm) DeleteObject(bm);
+        free(edge);
+        SelectObject(mem, oldf);
+        DeleteObject(font);
+        DeleteDC(mem);
+        ReleaseDC(NULL, sdc);
+        return;
+    }
+    old = SelectObject(mem, bm);
+    SetBkMode(mem, TRANSPARENT);
+    SetTextColor(mem, RGB(255, 255, 255));
+    memset(px, 0, (size_t)w * h * 4);
+    for (k = 0; k < 8; k++) {                     /* the dark edge: the text drawn around itself */
+        SetRect(&tr, pad + ox[k], pad + oy[k], w - pad + ox[k], h - pad + oy[k]);
+        DrawTextW(mem, wt, -1, &tr, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    }
+    GdiFlush();
+    for (i = 0; i < w * h; i++) edge[i] = (unsigned char)(px[i] & 0xFF);
+    memset(px, 0, (size_t)w * h * 4);
+    SetRect(&tr, pad, pad, w - pad, h - pad);
+    DrawTextW(mem, wt, -1, &tr, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    GdiFlush();
+    for (i = 0; i < w * h; i++) {                 /* white text over its dark edge, premultiplied */
+        unsigned v = px[i] & 0xFF, e = edge[i] * 210u / 255u;
+        unsigned a = v > e ? v : e;
+        px[i] = (a << 24) | (v << 16) | (v << 8) | v;
+    }
+    free(edge);
+    size.cx = w;
+    size.cy = h;
+    dst.x = o.x + cr.right / 20;
+    dst.y = o.y + cr.bottom * 2 / 3 - h;
+    memset(&blend, 0, sizeof blend);
+    blend.BlendOp = AC_SRC_OVER;
+    blend.SourceConstantAlpha = 255;
+    blend.AlphaFormat = AC_SRC_ALPHA;
+    UpdateLayeredWindow(s_feed_hwnd, sdc, &dst, &size, mem, &src, 0, &blend, ULW_ALPHA);
+    if (!IsWindowVisible(s_feed_hwnd))
+        ShowWindow(s_feed_hwnd, SW_SHOWNOACTIVATE);
+    SelectObject(mem, oldf);
+    DeleteObject(font);
+    SelectObject(mem, old);
+    DeleteObject(bm);
+    DeleteDC(mem);
+    ReleaseDC(NULL, sdc);
+}
+
+static void feed_tick(void)
+{
+    static DWORD placed;
+    char text[200];
+    DWORD now = GetTickCount();
+    LONG seq = s_feed_seq;
+    if (!s_feed_hwnd) return;
+    if (seq != s_feed_shown) {
+        s_feed_shown = seq;
+        s_feed_until = now + 8000;
+        placed = 0;
+    }
+    if (!s_feed_until) return;
+    if ((LONG)(now - s_feed_until) >= 0) {
+        s_feed_until = 0;
+        if (IsWindowVisible(s_feed_hwnd)) ShowWindow(s_feed_hwnd, SW_HIDE);
+        return;
+    }
+    if (placed && now - placed < 250) return;
+    placed = now;
+    EnterCriticalSection(&s_note_lock);
+    memcpy(text, s_feed_text, sizeof text);
+    LeaveCriticalSection(&s_note_lock);
+    feed_paint(text);
+}
+
+static void feed_create(HINSTANCE inst)
+{
+    WNDCLASSA wc;
+    InitOnceExecuteOnce(&s_note_once, note_lock_init, NULL, NULL);
+    memset(&wc, 0, sizeof wc);
+    wc.lpfnWndProc = DefWindowProcA;
+    wc.hInstance = inst;
+    wc.lpszClassName = "Halo2NativeServerMsg";
+    RegisterClassA(&wc);
+    s_feed_hwnd = CreateWindowExA(WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW,
+                                  "Halo2NativeServerMsg", "Server message", WS_POPUP, 0, 0, 16, 16, s_game, NULL, inst, NULL);
+    if (s_feed_hwnd) nvlink_set_say_handler(feed_from_server);
 }
 
 /* ---- Choose Profile (the four boxes): "Y ADD BOT  X REMOVE BOT" beside the game's own "A SELECT B CANCEL"
@@ -725,6 +873,9 @@ static void start_update(void)
  * do. */
 extern ptrdiff_t g_xbox_mem_offset;
 
+int nvlink_sent_recent(unsigned ms);   /* toolkit nvnet_link.c */
+int nvlink_kai_playing(unsigned ms);
+int nat_live_recent(unsigned ms);      /* toolkit nvnet_nat.c */
 static int game_may_pause(void)
 {
     const volatile uint8_t *m = (const volatile uint8_t *)g_xbox_mem_offset;
@@ -740,8 +891,14 @@ static int game_may_pause(void)
         if (opt) {
             int32_t state = *(const volatile int32_t *)(m + opt + 0x08);
             int8_t mode = *(const volatile int8_t *)(m + opt + 0x0C);
-            may = state == 1 && !(mode >= 2 && mode <= 5);
-        }
+            if (state == 1)
+                may = !(mode >= 2 && mode <= 5);
+            else   /* intro, title screen, menus (user 2026-12-20: they pause too), unless the game is talking to
+                    * other players: a System Link lobby or browser, Xbox Live, XLink Kai */
+                may = !nvlink_sent_recent(5000) && !nat_live_recent(5000) && !nvlink_kai_playing(5000) &&
+                      !h2_mouse_live_rules();
+        } else
+            may = 1;   /* before the game's globals exist: the intro */
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         may = 0;
     }
@@ -1137,6 +1294,25 @@ static int hires_installed(void)
     return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY) && !hires_outdated();
 }
 
+/* The Hi-res row's help while the pack is missing or an earlier revision: what pressing it downloads */
+static const char *hires_offer_text(void)
+{
+    static char h[400];
+    double dl = 0, inst = 0, mb = tj_update_mb();
+    tj_pack_sizes(&dl, &inst);
+    if (hires_outdated() && mb > 0)
+        snprintf(h, sizeof h, T("An earlier revision of the hi-res texture pack is installed. Enter, A or a click "
+                 "downloads the update (%.1f MB) while you play; the game uses it from its next start."),
+                 mb < 0.1 ? 0.1 : mb);
+    else if (hires_outdated())
+        snprintf(h, sizeof h, T("An earlier revision of the hi-res texture pack is installed. Enter, A or a click "
+                 "downloads the new one (%.1f GB) while you play; the game uses it from its next start."), dl);
+    else
+        snprintf(h, sizeof h, T("The hi-res texture pack is not installed. Enter, A or a click downloads it (%.1f GB) "
+                 "and installs it (%.1f GB) while you play; the game uses it from the next level."), dl, inst);
+    return h;
+}
+
 /* Why a setting can't be changed now (NULL: it can). */
 static const char *row_off(int id)
 {
@@ -1402,8 +1578,7 @@ static void draw_settings(HDC hdc, int w, int h)
                         ? (tj_state() == TJ_RUNNING
                            ? "The hi-res texture pack is downloading and installing while you play. Enter, A or a click "
                              "stops it; the download so far is kept for next time."
-                           : "The hi-res texture pack is not installed. Enter, A or a click downloads it (3.8 GB) and "
-                             "installs it (6.8 GB) while you play; the game uses it from the next level.")
+                           : hires_offer_text())
                         : su_rows[sel_id].help, why, su_rows[sel_id].next_start);
         else
             ui_help_box(hdc, &f, &help, PAGE_TITLE[s_page], PAGE_ABOUT[s_page], NULL, 0);
@@ -2066,10 +2241,9 @@ static LRESULT CALLBACK overlay_proc(HWND h, UINT m, WPARAM w, LPARAM l)
         video_sound_tick();
         tex_job_watch();
 #endif
-#ifdef RECOMP_DEBUG_TOOLS
         fps_tick();
-#endif
         note_tick();
+        feed_tick();
         bp_tick();
         if (s_mode != MODE_NONE && s_mode != MODE_BUILD)
             paint();
@@ -2100,7 +2274,9 @@ static DWORD WINAPI overlay_thread(LPVOID unused)
     s_game = game;
     s_oldproc = (WNDPROC)SetWindowLongPtrA(s_game, GWLP_WNDPROC, (LONG_PTR)subclass_proc);
 
-    s_hwnd = CreateWindowExA(WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_TOPMOST,
+    /* owned by the game window, not topmost (2026-12-20: windowed, clicking another program left the menu over it):
+     * an owned window stays above its owner, goes behind other programs with it, and is topmost when the game is */
+    s_hwnd = CreateWindowExA(WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
                              "Halo2NativeOverlay", "Halo 2 Settings",
                              WS_POPUP, 0, 0, 64, 64, s_game, NULL, wc.hInstance, NULL);
     if (!s_hwnd) {
@@ -2109,10 +2285,9 @@ static DWORD WINAPI overlay_thread(LPVOID unused)
         return 0;
     }
     ShowWindow(s_hwnd, SW_HIDE);
-#ifdef RECOMP_DEBUG_TOOLS
     fps_create(wc.hInstance);
-#endif
     note_create(wc.hInstance);
+    feed_create(wc.hInstance);
     bp_create(wc.hInstance);
     SetTimer(s_hwnd, 1, 16, NULL);
     {   /* the quiet update check, once at launch (at most once every 2 hours) */

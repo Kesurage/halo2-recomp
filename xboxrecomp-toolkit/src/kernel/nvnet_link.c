@@ -39,9 +39,9 @@
  *     hears of us and answers us directly like any machine heard over a VPN;
  *   - RECOMP_NET_PEERS_FILE (the Android app sets it): the machines heard over a VPN are remembered there (the last
  *     SEEN_MAX) and searched from the start next time; nvlink_set_extra_peers: the app's "Server address" setting.
- * One path per machine: a machine heard on two paths (the LAN and a VPN) is taken
- * from the first only while it stays fresh (LAN_FRESH_MS), a broadcast path before a
- * routed one, so no frame is delivered twice.
+ * One path per machine for what we send it: a machine heard on two paths (the LAN and a VPN) keeps the first while
+ * it stays fresh (LAN_FRESH_MS), a broadcast path before a routed one. What arrives is taken from both paths and a
+ * copy already delivered is dropped by its content (frame_dup), so neither path's losses cut a player off.
  *
  * Datagram: "XBL1" then the frame (14-byte Ethernet header first, no FCS).
  * RECOMP_NET_PORT sets the UDP port (default 30740). The model filters by
@@ -128,6 +128,35 @@ typedef socklen_t nvl_socklen;
 #define PONG_MAGIC "XBLQ"
 #define PING_MS 2000
 static volatile int s_ping_on;
+/* Server messages (2026-12-20): "XBLS" + the sender's MAC + a 4-byte number + UTF-8 text, sent by a server
+ * (nvlink_say) to every machine it pings, three times (UDP). A game shows it (nvlink_set_say_handler) only when it
+ * comes from an address that pinged it in the last 30 s, once per number. Old builds drop it (not LINK_MAGIC).
+ * Every server on the LAN pings the games it hears, so a game keeps all of them (2026-12-20: with one remembered,
+ * the Pi's and Tower's pings took turns and every other message from the Pi was dropped). */
+#define SAY_MAGIC "XBLS"
+#define SAY_MAX 160
+static void (*volatile s_say_cb)(const char *text);
+#define SRV_MAX 8
+static struct { uint32_t ip; unsigned short port; DWORD at; } s_srv[SRV_MAX];   /* recv thread only */
+static void srv_pinged(const struct sockaddr_in *from)
+{
+    DWORD now = GetTickCount() | 1u;
+    int i, old = 0;
+    for (i = 0; i < SRV_MAX; i++) {
+        if (s_srv[i].ip == from->sin_addr.s_addr && s_srv[i].port == from->sin_port) { s_srv[i].at = now; return; }
+        if (s_srv[i].at < s_srv[old].at) old = i;
+    }
+    s_srv[old].ip = from->sin_addr.s_addr; s_srv[old].port = from->sin_port; s_srv[old].at = now;
+}
+static int srv_known(const struct sockaddr_in *from)
+{
+    DWORD now = GetTickCount();
+    int i;
+    for (i = 0; i < SRV_MAX; i++)
+        if (s_srv[i].at && now - s_srv[i].at < 30000 && s_srv[i].ip == from->sin_addr.s_addr && s_srv[i].port == from->sin_port)
+            return 1;
+    return 0;
+}
 #define SEEN_MAX 8
 
 static SOCKET s_sock = INVALID_SOCKET;
@@ -1042,6 +1071,7 @@ static void kai_text(const char *buf, int n)
  * path_at: the last frame on that path */
 typedef struct { uint8_t mac[6]; uint32_t ip; unsigned short port; char via; DWORD first, last; unsigned long long rx, rx_bytes; int quiet;
                  int lan; DWORD path_at;
+                 DWORD multi_at;               /* last frame from a second path: copies are then dropped by content */
                  /* ping (a server's statistics page, 2026-12-17): sent/answered counts, last and smoothed round trip */
                  unsigned ping_sent, ping_got; int rtt_last, rtt_avg; DWORD rtt_at; } LinkPeer;
 static LinkPeer s_peer[PEER_MAX];
@@ -1068,7 +1098,11 @@ static void peer_line(const LinkPeer *p, const char *what, DWORD now)
     else fprintf(stderr, "\n");
     (void)now;
 }
-/* 0: the same machine's frame on a second path (the LAN and a VPN, two VPNs): dropped, so nothing arrives twice */
+/* 2: the machine is heard on a second path lately (the LAN and a VPN, two VPNs), so the caller drops a frame it
+ * already delivered (frame_dup). Not the whole second path (2026-12-21): Wi-Fi does not retry broadcasts, so on a
+ * Wi-Fi server the LAN copies were lost in runs while the VPN copies arrived and were dropped as "the second path",
+ * and players were cut off in the middle of a match. Now each path fills the other's gaps. */
+#define MULTI_MS 10000
 static int peer_heard(const uint8_t *mac, const struct sockaddr_in *from, char via, int bytes)
 {
     DWORD now = GetTickCount();
@@ -1079,9 +1113,10 @@ static int peer_heard(const uint8_t *mac, const struct sockaddr_in *from, char v
         if (s_peer[i].first && !memcmp(s_peer[i].mac, mac, 6)) break;
     if (i < PEER_MAX && via == 'l' && s_peer[i].via == 'l' && from &&
         (s_peer[i].ip != from->sin_addr.s_addr || s_peer[i].port != from->sin_port)) {
+        s_peer[i].multi_at = now ? now : 1;
         if (now - s_peer[i].path_at < LAN_FRESH_MS && !(lan && !s_peer[i].lan)) {
             LeaveCriticalSection(&s_peer_lock);
-            return 0;                           /* the path in use is fresh and no worse: drop this copy */
+            return 2;                           /* the path in use is fresh and no worse: keep it, deliver if new */
         }
         s_peer[i].ip = from->sin_addr.s_addr;   /* the old path went silent, or this one is the LAN: take it */
         s_peer[i].port = from->sin_port;
@@ -1121,9 +1156,30 @@ static int peer_heard(const uint8_t *mac, const struct sockaddr_in *from, char v
     s_peer[i].rx_bytes += (unsigned)bytes;
     if (via == 'l' && from && !lan)             /* over a routed VPN: remembered for the next start */
         remember = seen_add(from->sin_addr.s_addr, from->sin_port);
+    i = s_peer[i].multi_at && now - s_peer[i].multi_at < MULTI_MS ? 2 : 1;
     LeaveCriticalSection(&s_peer_lock);
     if (remember) seen_save();
-    return 1;
+    return i;
+}
+
+/* A frame already delivered in the last DUP_MS (the same bytes from the same machine, its copy on the other path).
+ * Receive thread only. A lost record only lets one copy through twice, which the game's own protocol survives. */
+#define DUP_SLOTS 4096
+#define DUP_MS 2000
+static struct { unsigned long long h; DWORD at; } s_dup[DUP_SLOTS];
+static unsigned long long s_dup_dropped;
+static int frame_dup(const uint8_t *f, int n)
+{
+    unsigned long long h = 1469598103934665603ULL;
+    DWORD now = GetTickCount();
+    int k;
+    for (k = 0; k < n; k++) { h ^= f[k]; h *= 1099511628211ULL; }
+    h ^= (unsigned long long)n << 48;
+    k = (int)(h & (DUP_SLOTS - 1));
+    if (s_dup[k].h == h && s_dup[k].at && now - s_dup[k].at < DUP_MS) return 1;
+    s_dup[k].h = h;
+    s_dup[k].at = now ? now : 1;
+    return 0;
 }
 
 /* "I'm here" to every single machine we send to, every HELLO_MS: a machine without a peer list (Android) hears of
@@ -1148,6 +1204,59 @@ static void hello_tick(void)
 }
 
 void nvlink_ping_enable(int on) { s_ping_on = on; }
+void nvlink_set_say_handler(void (*cb)(const char *text)) { s_say_cb = cb; }
+
+/* a server's message to everyone it plays with: the number of machines it went to */
+int nvlink_say(const char *text)
+{
+    static unsigned seq;
+    struct sockaddr_in to[PEER_MAX];
+    char msg[4 + 6 + 4 + SAY_MAX + 1];
+    DWORD now = GetTickCount();
+    int i, k, n = 0, len = text ? (int)strlen(text) : 0;
+    if (s_sock == INVALID_SOCKET || !s_peer_ready || len <= 0) return 0;
+    if (len > SAY_MAX) len = SAY_MAX;
+    EnterCriticalSection(&s_peer_lock);
+    for (i = 0; i < PEER_MAX; i++) {
+        LinkPeer *p = &s_peer[i];
+        if (!p->first || p->quiet || p->via != 'l' || !p->ip || now - p->last > 10000) continue;
+        memset(&to[n], 0, sizeof to[n]);
+        to[n].sin_family = AF_INET; to[n].sin_addr.s_addr = p->ip; to[n].sin_port = p->port;
+        n++;
+    }
+    LeaveCriticalSection(&s_peer_lock);
+    memcpy(msg, SAY_MAGIC, 4);
+    memcpy(msg + 4, s_mac, 6);
+    seq = seq ? seq + 1 : (now | 1u);
+    memcpy(msg + 10, &seq, 4);
+    memcpy(msg + 14, text, (size_t)len);
+    for (k = 0; k < 3; k++)
+        for (i = 0; i < n; i++)
+            sendto(s_sock, msg, 14 + len, 0, (const struct sockaddr *)&to[i], sizeof to[i]);
+    return n;
+}
+
+static void say_heard(const char *buf, int n, const struct sockaddr_in *from)
+{
+    static uint32_t last_seq;
+    char text[SAY_MAX + 1];
+    uint32_t seq;
+    int i, o = 0;
+    void (*cb)(const char *) = s_say_cb;
+    if (!cb || n <= 14 || !srv_known(from))
+        return;                               /* only a server that pings us */
+    memcpy(&seq, buf + 10, 4);
+    if (seq == last_seq) return;              /* the copies */
+    last_seq = seq;
+    n -= 14;
+    if (n > SAY_MAX) n = SAY_MAX;
+    for (i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)buf[14 + i];
+        text[o++] = c < 32 || c == 127 ? ' ' : (char)c;
+    }
+    text[o] = 0;
+    cb(text);
+}
 static void ping_tick(void)
 {
     static DWORD last;
@@ -1269,7 +1378,8 @@ int nvlink_peers(char *out, int n)
     out[0] = 0;
     if (!s_peer_ready) return 0;
     EnterCriticalSection(&s_peer_lock);
-    o += snprintf(out + o, n - o, "link: UDP port %u, sent %llu frames (%llu KB)\n", s_port + (s_inst > 0 ? s_inst : 0), s_tx, s_tx_bytes / 1024);
+    o += snprintf(out + o, n - o, "link: UDP port %u, sent %llu frames (%llu KB), %llu copies from a second path dropped\n",
+                  s_port + (s_inst > 0 ? s_inst : 0), s_tx, s_tx_bytes / 1024, s_dup_dropped);
     for (i = 0; i < PEER_MAX && o < n - 200; i++) {
         const LinkPeer *p = &s_peer[i];
         if (!p->first) continue;
@@ -1789,9 +1899,12 @@ int nvlink_open(const uint8_t mac[6])
     return 0;
 }
 
+static volatile DWORD s_tx_t;   /* when the game last sent a frame (nvlink_sent_recent) */
+int nvlink_sent_recent(unsigned ms) { DWORD t = s_tx_t; return t && GetTickCount() - t < ms; }
+
 void nvlink_send(const uint8_t *frame, int len)
 {
-    s_tx++; s_tx_bytes += (unsigned)len;
+    s_tx++; s_tx_bytes += (unsigned)len; s_tx_t = GetTickCount();
     char buf[4 + NVLINK_MAX_FRAME];
     int i;
     if (s_sock == INVALID_SOCKET || len < 14 || len > NVLINK_MAX_FRAME)
@@ -1902,6 +2015,7 @@ int nvlink_recv(uint8_t *frame, int max, int timeout_ms)
         n = recvfrom(s_sock, buf, sizeof buf, 0, (struct sockaddr *)&from, &fl);
         if (n == 4 + 6 + 8 && !memcmp(buf, PING_MAGIC, 4)) {   /* a server's ping: echoed with our MAC */
             if (memcmp(buf + 4, s_mac, 6) != 0) {
+                srv_pinged(&from);
                 memcpy(buf, PONG_MAGIC, 4);
                 memcpy(buf + 4, s_mac, 6);
                 sendto(s_sock, buf, n, 0, (const struct sockaddr *)&from, sizeof from);
@@ -1909,6 +2023,7 @@ int nvlink_recv(uint8_t *frame, int max, int timeout_ms)
             return 0;
         }
         if (n == 4 + 6 + 8 && !memcmp(buf, PONG_MAGIC, 4)) { pong_heard(buf); return 0; }
+        if (n > 14 && !memcmp(buf, SAY_MAGIC, 4)) { say_heard(buf, n, &from); return 0; }
         if (n >= 4 && !memcmp(buf, CON_MAGIC, 4) && from.sin_addr.s_addr == htonl(INADDR_LOOPBACK)) {
             if (n == 4) {                       /* the helper's "I'm here" */
                 if (!s_con_helper_at) fprintf(stderr, "  [NVNET] consoles on the LAN: on, through h2_console_link\n");
@@ -1941,8 +2056,13 @@ int nvlink_recv(uint8_t *frame, int max, int timeout_ms)
     s_last_xemu = off == 0;
     if (memcmp(buf + off + 6, s_mac, 6) == 0)   /* our own, looped back */
         return 0;
-    if (!peer_heard((const uint8_t *)buf + off + 6, &from, off == 0 ? 'x' : 'l', n))
-        return 0;                               /* this machine's frame again, on a second path */
+    {   int ph = peer_heard((const uint8_t *)buf + off + 6, &from, off == 0 ? 'x' : 'l', n);
+        int dup = off != 0 && frame_dup((const uint8_t *)buf + off, n);   /* every frame recorded, the first copy too */
+        if (!ph || (ph == 2 && dup)) {
+            s_dup_dropped++;
+            return 0;                           /* this machine's frame again, from its other path */
+        }
+    }
     lan_seen((const uint8_t *)buf + off + 6);
     if (n > max) n = max;
     memcpy(frame, buf + off, (size_t)n);
@@ -1955,6 +2075,9 @@ int nvlink_recv(uint8_t *frame, int max, int timeout_ms)
 int  nvlink_open(const uint8_t mac[6]) { (void)mac; return -1; }
 int  nvlink_instance(void) { return 0; }
 void nvlink_send(const uint8_t *frame, int len) { (void)frame; (void)len; }
+int  nvlink_sent_recent(unsigned ms) { (void)ms; return 0; }
+void nvlink_set_say_handler(void (*cb)(const char *text)) { (void)cb; }
+int  nvlink_say(const char *text) { (void)text; return 0; }
 int  nvlink_recv(uint8_t *frame, int max, int timeout_ms) { (void)frame; (void)max; (void)timeout_ms; return 0; }
 int  nvlink_last_from_xemu(void) { return 0; }
 void nvlink_send_xemu(const uint8_t *frame, int len) { (void)frame; (void)len; }
