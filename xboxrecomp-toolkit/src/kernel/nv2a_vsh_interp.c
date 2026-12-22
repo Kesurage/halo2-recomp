@@ -362,6 +362,18 @@ static vec4 run_ilu(uint32_t op, vec4 c)
     return r;
 }
 
+/* oFog is one number: the first slot the program names is the fog, whichever it is. Halo 2's open water
+ * writes oFog.w only (GitHub issue #32). */
+static void write_fog(float *reg, const vec4 *src, uint32_t mask)
+{
+    int k;
+    for (k = 0; k < 4; k++)
+        if (mask & (8u >> k)) {
+            reg[0] = src->v[k];
+            return;
+        }
+}
+
 static void vsh_finish(Nv2aVshOutput *out, const vec4 *opos,
                        float outregs[13][4])
 {
@@ -593,6 +605,8 @@ static int vsh_run_decoded(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *ou
                     write_masked(s_const[d->oaddr], src, d->omask);
             } else if (d->oaddr == 0) {
                 write_masked(regs[12].v, src, d->omask);
+            } else if (d->oaddr == 5) {
+                write_fog(outregs[5], src, d->omask);
             } else if (d->oaddr < 13) {
                 write_masked(outregs[d->oaddr], src, d->omask);
             }
@@ -718,6 +732,8 @@ static int vsh_run_fields(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *out
                 }
             } else if (oaddr == 0) {
                 write_masked(opos.v, src, omask);
+            } else if (oaddr == 5) {
+                write_fog(outregs[5], src, omask);
             } else if (oaddr < 13) {
                 write_masked(outregs[oaddr], src, omask);
             }

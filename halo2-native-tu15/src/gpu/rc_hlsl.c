@@ -421,7 +421,7 @@ size_t gpu_rc_hlsl(const GpuRcKey *k, char *out, size_t cap)
     put(&b,
         "  R[0] = 0; R[1] = 0; R[2] = 0; R[6] = 0; R[7] = 0;\n"
         "  R[12] = 0; R[13] = 0; R[14] = 0; R[15] = 0;\n"
-        "  R[3] = float4(fogc.rgb, i.fog); R[4] = i.d0; R[5] = i.d1;\n"
+        "  R[3] = float4(fogc.rgb, saturate(i.fog)); R[4] = i.d0; R[5] = i.d1;\n"
         "  R[8] = T[0]; R[9] = T[1]; R[10] = T[2]; R[11] = T[3];\n"
         "  R[12].a = %s;\n", (k->stage_program & 0x1F) ? "T[0].a" : "1.0");
 

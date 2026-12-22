@@ -314,7 +314,8 @@ static const char s_head[] =
     "  float s = nh == 0.0 ? (p == 0.0 ? 1.0 : (p > 0.0 ? 0.0 : asfloat(0x7f800000)))\n"
     "                      : pow(nh, p);\n"
     "  return float4(1.0, nl, c.x > 0.0 ? s : 0.0, 1.0); }\n"
-    /* fog_factor */
+    /* fog_factor, not limited to 0..1 here: the pixel shader does that after the interpolation, as the NV2A
+     * does. Limited at the corners, the far row of Halo 2's water grid lost most of its fog (issue #32). */
     "float fogf(float d) {\n"
     "  if (foginfo.x < 0.5) return 1.0;\n"
     "  int m = (int)foginfo.y; float px = foginfo.z, py = foginfo.w, f;\n"
@@ -323,7 +324,7 @@ static const char s_head[] =
     "  else f = px + d * py - 1.0;\n"
     "  if (m == 0x802 || m == 0x803 || m == 0x804) f = abs(f);\n"
     "  if (f != f) f = 1.0;\n"
-    "  return f < 0.0 ? 0.0 : (f > 1.0 ? 1.0 : f); }\n";
+    "  return clamp(f, -1e30, 1e30); }\n";
 
 /* The integer formats' conversion, through the table the back end fills
  * with fetch_attr's own expressions: x/1023 for x in -1024..1023 at x + 1024,
@@ -472,7 +473,10 @@ size_t gpu_vsh_hlsl(const uint32_t (*prog)[4], uint32_t n, uint32_t input_mask,
             mask_str(omask, ms);
             if (oaddr == 0)
                 put(&b, "    OP%s = (%s)%s;\n", ms, src, ms);
-            else if (oaddr == 3 || oaddr == 4 || oaddr == 5 || oaddr == 7 || oaddr == 8
+            else if (oaddr == 5)    /* oFog is one number: the first slot the program names is the fog, whichever
+                                     * it is. Halo 2's open water writes oFog.w only (GitHub issue #32) */
+                put(&b, "    O5.x = (%s).%c;\n", src, ms[1]);
+            else if (oaddr == 3 || oaddr == 4 || oaddr == 7 || oaddr == 8
                      || (oaddr >= 9 && oaddr <= 12))
                 put(&b, "    O%u%s = (%s)%s;\n", oaddr, ms, src, ms);
         }
