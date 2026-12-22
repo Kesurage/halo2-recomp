@@ -76,6 +76,7 @@
 #include "render_scale.h"
 #include "kernel/recomp_perf.h"
 #include "rc_hlsl.h"
+#include "volume_tex.h"
 #include "shader_cache.h"
 #include "texture_decode.h"
 #include "vsh_hlsl.h"

@@ -17,7 +17,7 @@
  * from SET_DOT_RGBMAPPING and the input stage from SET_SHADER_OTHER_STAGE_
  * INPUT. Halo 2 uses DOT_PRODUCT + DOT_RFLCT_DIFF + DOT_RFLCT_SPEC for its
  * bump-mapped cube-map reflections (visors, weapons, metal); those read
- * black before. Still unsupported: BRDF, DOT_STR_3D (no 3D textures here)
+ * black before. A 3D texture (mode 2) is a stack of slices, volume_tex.h. Still unsupported: BRDF, DOT_STR_3D
  * and DOT_ZW's depth replacement. Only texture level 0 is sampled. Colours and fog are
  * interpolated affinely in screen space and fog is clamped per vertex, as
  * the CPU rasteriser does; texture coordinates are perspective-correct.
@@ -28,6 +28,7 @@
 #include <string.h>
 
 #include "rc_hlsl.h"
+#include "volume_tex.h"
 
 typedef struct {
     char *p;
@@ -198,7 +199,7 @@ size_t gpu_rc_hlsl(const GpuRcKey *k, char *out, size_t cap)
     put(&b, GPU_RC_CBUFFER GPU_WINDOW_CLIP_HLSL GPU_SHADOW_HLSL);
     /* A stage bound to a six-face cube map is a TextureCube. */
     for (st = 0; st < 4; st++)
-        put(&b, "%s t%d : register(t%d);\n", k->tex_cube[st] ? "TextureCube" : "Texture2D", st, st);
+        put(&b, "%s t%d : register(t%d);\n", k->tex_cube[st] == 1 ? "TextureCube" : "Texture2D", st, st);
     put(&b,
         "SamplerState s0 : register(s0); SamplerState s1 : register(s1);\n"
         "SamplerState s2 : register(s2); SamplerState s3 : register(s3);\n");
@@ -340,6 +341,26 @@ size_t gpu_rc_hlsl(const GpuRcKey *k, char *out, size_t cap)
                  * a huge circle on additive glow / flare meshes when a stage
                  * failed softly. Black is also safe for opaque sampling. */
                 put(&b, "  T[%d] = float4(0, 0, 0, 0);\n", st);
+                break;
+            }
+            if (mode == 2 && k->tex_cube[st] == GPU_TEX_VOLUME) {
+                /* PROJECT3D on a 3D texture (volume_tex.h: its slices one under the other; texinfo.z the depth, .w which
+                 * axes repeat): the eight texels around the point, blended. */
+                put(&b, "  { float3 vc = tc[%d].xyz / (tc[%d].w != 0.0 ? tc[%d].w : 1.0);\n"
+                        "    uint vw, vh; t%d.GetDimensions(vw, vh);\n"
+                        "    float3 vn = float3((float)vw, (float)vh / texinfo[%d].z, texinfo[%d].z);\n"
+                        "    float3 vr = float3(fmod(texinfo[%d].w, 2.0) >= 1.0 ? 1.0 : 0.0,"
+                        " fmod(texinfo[%d].w, 4.0) >= 2.0 ? 1.0 : 0.0, texinfo[%d].w >= 4.0 ? 1.0 : 0.0);\n"
+                        "    float3 vp = clamp(vc, -1024.0, 1024.0) * vn - 0.5, vb = floor(vp), vf = vp - vb;\n"
+                        "    float4 vs = float4(0, 0, 0, 0);\n"
+                        "    for (int vi = 0; vi < 8; vi++) {\n"
+                        "      float3 vo = float3((float)(vi & 1), (float)((vi >> 1) & 1), (float)(vi >> 2)), vt = vb + vo;\n"
+                        "      float3 va = clamp(vt, 0.0, vn - 1.0), vl = vt - vn * floor(vt / vn);\n"
+                        "      vt = va + (vl - va) * vr;\n"
+                        "      float3 vk = 1.0 - vo + (2.0 * vo - 1.0) * vf;\n"
+                        "      vs += t%d.Load(int3((int)vt.x, (int)(vt.y + vt.z * vn.y), 0)) * (vk.x * vk.y * vk.z);\n"
+                        "    }\n"
+                        "    T[%d] = vs; }\n", st, st, st, st, st, st, st, st, st, st, st);
                 break;
             }
             if (mode == 3 && k->tex_cube[st]) {

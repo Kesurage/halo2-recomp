@@ -1,3 +1,64 @@
+/* 3D textures (volume_tex.h): a handful in the whole game, so a list of their own. Their bytes are read again once a
+ * frame, and the picture made again when they changed (another map's textures at the same address). */
+typedef struct {
+    uint32_t offset, w, h, d, color, gen;
+    uint64_t hash;
+    VkrImage *tex;
+    VkImageView srv;
+} VolumeTex;
+static VolumeTex s_vol[8];
+static int s_nvol;
+
+static VkImageView volume_texture(const Nv2aTexture *t, uint32_t format)
+{
+    uint32_t d = (uint32_t)gpu_volume_depth(format);
+    unsigned bpp = gpu_volume_bpp(t->color), i;
+    size_t texels = (size_t)t->width * t->height * d;
+    GuestSpanIdentity id = {0};
+    VolumeTex *v = NULL;
+    uint64_t hash;
+    if (!bpp || !d || !t->width || !t->height || (t->width & (t->width - 1)) || (t->height & (t->height - 1)) ||
+        t->width > 512 || t->height * d > 4096)
+        return NULL;
+    for (i = 0; i < (unsigned)s_nvol; i++)
+        if (s_vol[i].offset == t->offset && s_vol[i].w == t->width && s_vol[i].h == t->height && s_vol[i].d == d &&
+            s_vol[i].color == t->color)
+            v = &s_vol[i];
+    if (v && v->gen == s_gen)
+        return v->srv;
+    if (!ensure_tex_probe(texels * bpp) ||
+        checked_guest_copy(t->offset, texels * bpp, s_tex_probe, s_tex_strict_bounds, &id, GUEST_READ_TEXELS) != GUEST_COPY_OK)
+        return v ? v->srv : NULL;
+    hash = hash_bytes(s_tex_probe, texels * bpp);
+    if (v && v->hash == hash) {
+        v->gen = s_gen;
+        return v->srv;
+    }
+    if (!v) {                                   /* a free place, or the one unused for longest */
+        if (s_nvol < 8) v = &s_vol[s_nvol++];
+        else for (v = &s_vol[0], i = 1; i < 8; i++) if (s_vol[i].gen < v->gen) v = &s_vol[i];
+    }
+    if (v->tex) vkr_image_release(v->tex);
+    memset(v, 0, sizeof *v);
+    v->offset = t->offset; v->w = t->width; v->h = t->height; v->d = d; v->color = t->color;
+    v->hash = hash; v->gen = s_gen;
+    {
+        uint8_t *px = (uint8_t *)malloc(texels * 4);
+        if (px) {
+            gpu_volume_decode(t->color, t->width, t->height, d, s_tex_probe, px);
+            v->tex = vkr_image_create(t->width, t->height * d, 1, 1, VK_FORMAT_R8G8B8A8_UNORM, VKR_IMG_SAMPLED, 1);
+            if (v->tex) {
+                vkr_image_upload(v->tex, 0, 0, 0, 0, t->width, t->height * d, px, t->width * 4);
+                v->srv = v->tex->view;
+            }
+            free(px);
+        }
+    }
+    fprintf(stderr, "[GPU-VK] 3D texture %08X %ux%ux%u format %02X: %s\n", t->offset, t->width, t->height, d, t->color,
+            v->srv ? "ready" : "failed");
+    return v->srv;
+}
+
 static VkImageView get_texture(const Nv2aTexture *t, int cube, unsigned stage,
                                              float *tw, float *th, unsigned *mip_levels)
 {
@@ -1997,6 +2058,17 @@ static int xdraw_prepare_impl(const Nv2aSurface *s, const Nv2aXBatch *b)
         }
         if (!b->tex_valid[st] || !samples)
             continue;
+        if (mode == 2 && !b->tex_cube[st] && gpu_volume_depth(nv2a_backend_reg(0x1B04 + st * 0x40)) &&
+            (srv[st] = volume_texture(&b->tex[st], nv2a_backend_reg(0x1B04 + st * 0x40))) != NULL) {
+            /* a 3D texture (volume_tex.h, issue #52): the lights' falloff, the energy shields' noise */
+            key.tex_valid[st] = 1;
+            key.tex_normalized[st] = 1;
+            key.tex_cube[st] = GPU_TEX_VOLUME;
+            ss[st] = get_required_sampler(3, 3, 0x01010000u, tex_lod_control(0x40000000u, 0), 1, 0, 0);
+            c.texinfo[st][2] = (float)gpu_volume_depth(nv2a_backend_reg(0x1B04 + st * 0x40));
+            c.texinfo[st][3] = gpu_volume_wrap(nv2a_backend_reg(0x1B08 + st * 0x40));
+            continue;
+        }
         /* A cube map on a stage whose mode reads a 2D texture (2D, projective, bump-env, DOT_ST, the AR/GB
          * reads) has nothing to sample, as in xemu, where the cube is bound to the cube target and the 2D
          * sampler finds none: the stage reads 0. Read as a 2D texture it gave face 0 -- on Warlock the puddle
