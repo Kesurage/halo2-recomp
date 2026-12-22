@@ -707,6 +707,8 @@ static void sge_capture(unsigned int entry, uint32_t prd)
     s_sge_seen[entry] = 1;
 }
 
+static int vp_silent(void);   /* below: RECOMP_APU_SILENT */
+
 /* Once a frame: entries the title rewrote since the last look take their
  * answer while the title's own name for the page is still the latest. */
 static void sge_scan(MCPXAPUState *d)
@@ -716,6 +718,7 @@ static void sge_scan(MCPXAPUState *d)
     const uint8_t *page = NULL;
     unsigned int i;
     if (!base || ++frame % 4u) return;   /* every 4th frame: ~2.7 ms */
+    if (vp_silent()) return;             /* a dedicated server reads no samples: which copy an entry means is moot */
     for (i = 0; i < SGE_TRACK; i++) {
         uint32_t prd;
         hwaddr at = base + i * 8u;
@@ -1317,6 +1320,7 @@ static int vp_silent(void)
     }
     return silent;
 }
+int mcpx_apu_vp_silent(void) { return vp_silent(); }   /* apu_dsp.c: no output mixdown either */
 
 static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
                        int num_samples_requested)
@@ -1702,6 +1706,31 @@ static int voice_resample(MCPXAPUState *d, uint16_t v, float samples[][2],
 
     got = need > 0 ? voice_get_samples(d, v, src, need) : 0;
     if (got < 0) got = 0;
+
+    if (vp_silent()) {
+        /* A dedicated server: the same steps through the source as below, so positions, loops and stream
+         * buffers move exactly as they would, but no history and no 8-tap kernel (voice_get_samples left src
+         * unfilled, and nothing reads these outputs). The kernel was most of the server's audio thread. With
+         * every source sample there (the usual case), the outputs step past exactly `need` of them: one sum
+         * instead of the per-output walk (its last bits of rounding differ; nobody hears a server's position). */
+        if (got >= need && requested_num > 0) {
+            f->rs_pos += (float)requested_num * step - (float)need;
+            if (f->rs_pos < 0.0f) f->rs_pos = 0.0f;
+            out = requested_num;
+            goto done;
+        }
+        {   /* Short of source (the buffer ends inside this frame; a voice pitched far up steps past dozens of
+             * samples per output): output k needs floor(rs_pos + k * step) <= got, so the outputs made are the k
+             * with rs_pos + k * step < got + 1, and every sample fetched is stepped past. The walk this replaces
+             * moved one source sample at a time and was most of what was left of the server's audio thread. */
+            double x = ((double)got + 1.0 - (double)f->rs_pos) / (double)step;
+            out = x <= 0.0 ? 0 : (int)ceil(x);
+            if (out > requested_num) out = requested_num;
+            f->rs_pos += (float)out * step - (float)got;
+            if (f->rs_pos < 0.0f) f->rs_pos = 0.0f;
+        }
+        goto done;
+    }
 
     for (in = 0, out = 0; out < requested_num; out++) {
         const float *w;

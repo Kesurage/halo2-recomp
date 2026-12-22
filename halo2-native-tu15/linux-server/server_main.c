@@ -23,6 +23,9 @@
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <errno.h>
+#include <sched.h>
+#include <dirent.h>
+#include <pthread.h>
 
 #include <xbox/xboxrecomp.h>
 #include <kernel/nv2a_backend.h>
@@ -261,6 +264,69 @@ static int load_file(const char *path, void **out, size_t *size)
     return 1;
 }
 
+/* ---- cores (2026-12-21, an 8-core big.LITTLE board): the game runs on one thread (the Xbox had one CPU), so a
+ * server copy can keep that thread on one fast core and send every other thread -- sound, the GPU's command
+ * walker, the bots, the network, the web page -- to the small cores, leaving the other fast core for a second
+ * copy. data/server.ini [server] cpu_game=7 cpu_side=0-5 (H2_CPU_GAME / H2_CPU_SIDE come first): lists like
+ * "0-3,5". Either alone works; neither leaves the scheduler alone. Threads made later are caught every 2 s. */
+static int cpu_list(const char *s, cpu_set_t *set)
+{
+    int n = 0;
+    CPU_ZERO(set);
+    while (s && *s) {
+        char *e;
+        long a = strtol(s, &e, 10), b;
+        if (e == s) break;
+        b = a;
+        if (*e == '-') { s = e + 1; b = strtol(s, &e, 10); if (e == s) break; }
+        for (; a <= b && a >= 0 && a < CPU_SETSIZE; a++) { CPU_SET((int)a, set); n++; }
+        s = *e == ',' ? e + 1 : e;
+        if (*e != ',') break;
+    }
+    return n;
+}
+static cpu_set_t s_cpu_game, s_cpu_side;
+static int s_cpu_have_game, s_cpu_have_side;
+static void *cpu_pin_thread(void *arg)
+{
+    pid_t done[256];
+    int ndone = 0;
+    (void)arg;
+    for (;;) {
+        DIR *dir = opendir("/proc/self/task");
+        struct dirent *de;
+        while (dir && (de = readdir(dir)) != NULL) {
+            pid_t t = (pid_t)atoi(de->d_name);
+            int i, game = t == getpid();
+            if (t <= 0) continue;
+            for (i = 0; i < ndone && done[i] != t; i++) ;
+            if (i < ndone) continue;
+            if (game ? s_cpu_have_game : s_cpu_have_side)
+                sched_setaffinity(t, sizeof(cpu_set_t), game ? &s_cpu_game : &s_cpu_side);
+            if (ndone < 256) done[ndone++] = t;
+        }
+        if (dir) closedir(dir);
+        sleep(2);
+    }
+    return NULL;
+}
+static void cpu_pin_start(const char *root)
+{
+    char ini[4096], g[64] = "", s[64] = "";
+    pthread_t th;
+    snprintf(ini, sizeof ini, "%s\\data\\server.ini", root);
+    if (getenv("H2_CPU_GAME") && *getenv("H2_CPU_GAME")) snprintf(g, sizeof g, "%s", getenv("H2_CPU_GAME"));
+    else GetPrivateProfileStringA("server", "cpu_game", "", g, sizeof g, ini);
+    if (getenv("H2_CPU_SIDE") && *getenv("H2_CPU_SIDE")) snprintf(s, sizeof s, "%s", getenv("H2_CPU_SIDE"));
+    else GetPrivateProfileStringA("server", "cpu_side", "", s, sizeof s, ini);
+    s_cpu_have_game = g[0] && cpu_list(g, &s_cpu_game) > 0;
+    s_cpu_have_side = s[0] && cpu_list(s, &s_cpu_side) > 0;
+    if (!s_cpu_have_game && !s_cpu_have_side) return;
+    fprintf(stderr, "[SERVER] cores: the game thread on %s, the other threads on %s\n",
+            s_cpu_have_game ? g : "any", s_cpu_have_side ? s : "any");
+    if (pthread_create(&th, NULL, cpu_pin_thread, NULL) == 0) pthread_detach(th);
+}
+
 static void set_default(const char *name, const char *value)
 {
     if (!getenv(name) || !*getenv(name)) setenv(name, value, 1);
@@ -473,6 +539,7 @@ int main(int argc, char **argv)
         extern void h2_prof_start(void);
         h2_prof_start();
     }
+    cpu_pin_start(root);            /* [server] cpu_game / cpu_side: which cores the threads run on */
 #endif
 
     fprintf(stderr, "[BOOT] Halo 2 dedicated server (Linux) in %s\n", root);

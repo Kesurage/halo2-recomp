@@ -188,8 +188,11 @@ static int interp_enabled(void)
     if (s_on < 0) {
         const char *e = getenv("RECOMP_HALO2_INTERP");
         LARGE_INTEGER f;
+        extern int h2_server_headless(void);
         s_override = e && *e ? (e[0] == '1') : -1;
         s_on = s_override >= 0 ? s_override : s_setting;
+        if (h2_server_headless())
+            s_on = 0;   /* the dedicated server draws nothing: frames between ticks were only work */
         s_no_live = getenv("RECOMP_HALO2_INTERP_NOLIVE") != NULL;
         s_fp_rule = !(getenv("RECOMP_HALO2_INTERP_FP") && getenv("RECOMP_HALO2_INTERP_FP")[0] == '0');
         s_cam_cut_rule = !(getenv("RECOMP_HALO2_INTERP_CAMCUT") && getenv("RECOMP_HALO2_INTERP_CAMCUT")[0] == '0');
@@ -2880,7 +2883,8 @@ static void interp_switch_pending(void)
 {
     LONG w = InterlockedExchange(&s_want, -1);
     uint32_t i, a;
-    if (w < 0 || s_on < 0 || s_override >= 0 || w == s_on)
+    extern int h2_server_headless(void);
+    if (w < 0 || s_on < 0 || s_override >= 0 || w == s_on || h2_server_headless())
         return;
     if (w) {
         for (i = 0; i < MAX_OBJECTS; i++)

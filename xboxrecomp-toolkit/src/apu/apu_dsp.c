@@ -303,9 +303,13 @@ static void bin_stats(float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME])
     memset(acc, 0, sizeof acc); frames = 0;
 }
 
+int mcpx_apu_vp_silent(void);   /* apu_vp.c: RECOMP_APU_SILENT, a dedicated server */
+
 void mcpx_apu_dsp_frame(MCPXAPUState *d,
                          float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME])
 {
+    if (mcpx_apu_vp_silent())
+        return;   /* nothing was mixed into the bins and nobody listens: no statistics, no mixdown */
     bin_stats(mixbins);
     /* Bypass DSP: take mixbin 0 (front-left) and mixbin 1 (front-right)
      * and write them directly to the monitor frame buffer as the final
