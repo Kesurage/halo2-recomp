@@ -1535,6 +1535,9 @@ struct Builder {
                     } else if (es && !es->empty()) {
                         uint32_t al = 4;
                         if (key) al = key->ptr % 16 == 0 ? 16 : key->ptr % 8 == 0 ? 8 : 4;
+                        /* lightmap palettes: the GPU reads them from their own address, which SET_TEXTURE_PALETTE takes in
+                         * bits 6-31. 16 bytes off sets a reserved bit, and a real Xbox stops with a GPU error (#55). */
+                        if (ends_with(path_of(f), "/Section Palette") || ends_with(path_of(f), "/Writable Palettes")) al = 64;
                         uint32_t first = alloc(f.esize * (uint32_t)es->size(), al);
                         if (key) memo[*key] = first;
                         for (size_t k = 0; k < es->size(); k++) emit((*es)[k], sub_of(f), f.esize, first + (uint32_t)k * f.esize, true);
@@ -1812,7 +1815,7 @@ static const struct { const char *name, *sha1; } VISTA_FILES[] = {
     { "shared.map", "4b7d0918bf3eb597720c13502b4b1c722ff6df5b" },
     { "mainmenu.map", "8230517063a1fda858288155d523ce734481d285" },
 };
-static const char *const TESTED_SHA1[2] = { "f6e981e73a3e02a6e12864c3fda6dc763233d99c", "778fc488ec6ea80e543d032e483fd46aef9723d1" };
+static const char *const TESTED_SHA1[2] = { "f6e981e73a3e02a6e12864c3fda6dc763233d99c", "868ead7b33236718e068ffc41927eee3fd5a0553" };
 
 static bool write_file(const fs::path &p, const Bytes &b)
 {
