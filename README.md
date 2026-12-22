@@ -85,6 +85,13 @@ Vulkan; from 1.2.2). Make it executable (`chmod +x`, or Properties > Permissions
   themselves. It can also add Halo 2 to the application menu and to Steam (Library >
   Non-Steam, with its artwork), and install the hi-res texture pack. With no desktop it installs
   into its own folder with no questions; `--help` lists the options.
+- **Halo 2 Settings** (from 1.2.5): what `config.exe` is on Windows, in the application menu: all settings, the
+  controls, the Xbox Live identity, the Map Pack and Vista discs, and the Map Pack's bonus videos. The AppImage's
+  `--settings` opens it too. On a Steam Deck it is in Desktop Mode only; Setup does not add it to Steam.
+  Turning the videos into H.264 needs `ffmpeg` on your system; they play without it. When you add an Xbox Live
+  identity, the game signs your saves for it and first copies them to `data/backup/`.
+- **VSync, widescreen shape, SMAA and 5.1 sound** (from 1.2.5) are in F1 and Halo 2 Settings. SMAA is off by
+  default on Linux.
 - **Settings:** **F1**, or **View + Menu** (BACK + START) on a controller and the Steam Deck. The
   menu matches the Windows one: render scale, mouse aim and sensitivity, key bindings, button
   prompts, draw distance and the rest. The keyboard layout is the same as on Windows, and **ESC**
