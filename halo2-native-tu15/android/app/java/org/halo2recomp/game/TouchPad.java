@@ -10,13 +10,15 @@ import java.util.ArrayList;
 
 /* The on-screen touch controls (the user, 2026-12-15), drawn over the game; app_touch.c turns them into player 1's
  * pad. Two layouts: playing (a player in control): a floating move stick on the left, the rest of the right side
- * turns the view by dragging (as a mouse would, not a stick) and fires on a double tap (the user, 2026-12-15: double
- * tap = one shot, double tap and hold = the trigger held while the finger stays down, still aiming; so no Fire button),
- * Jump, Melee, Reload, Switch, Grenade, Zoom in a tight arc around the right thumb's corner, Crouch by the stick,
+ * turns the view by dragging (as a mouse would, not a stick), Fire under the right thumb (dragging on it aims too;
+ * issue #54), Jump, Melee, Reload, Switch, Grenade, Zoom in a tight arc around it, Crouch by the stick,
  * grenade swap, flashlight, Pause and Score along the top; menus and cutscenes: a D-pad, A, B, X, Y,
  * Start and Back. Face buttons show their Xbox letter so the game's "Press X" prompts match.
- * Settings (the settings menu, app_menu.c): Touch controls on/off, opacity, size, look speed. While they are on, a
- * controller in use puts them away (nothing drawn, the pad's input alone) until the screen is touched again. */
+ * Settings (the settings menu, app_menu.c): Touch controls on/off, opacity, size, look speed, and double tap to fire
+ * (off by default: a double tap on the aiming side = one shot, held = the trigger held, still aiming). While they are on, a
+ * controller in use puts them away (nothing drawn, the pad's input alone) until the screen is touched again.
+ * Both layouts are the player's to change (Edit touch controls, TouchEditor): each control's place and size, which ones
+ * are there, also twice; kept in <install>/touch_layout.txt. */
 final class TouchPad extends View {
     static native void nativeTouchPad(int buttons, int analog, int lx, int ly, boolean on);
     static native void nativeTouchLook(float dx, float dy);
@@ -29,27 +31,63 @@ final class TouchPad extends View {
     /* analog buttons: bit n = XBOX_BUTTON_* n */
     private static final int A = 1, B = 2, X = 4, Y = 8, BLACK = 16, WHITE = 32, LT = 64, RT = 128;
 
-    /* a button: its place in dp (from the right or left edge, from the bottom or top), radius in dp */
+    /* a control: its place in dp (from the right or left edge or the middle, from the bottom or top), radius in dp */
     private static final class Btn {
-        final String letter, label;
-        final float ax, ay, r;
-        final boolean fromRight, fromTop, center, look;
+        final String key, letter, label;
+        float ax, ay, r;
+        boolean fromRight, fromTop, center;
+        final boolean look;             /* dragging on it aims (Fire) */
         final int wbit, abit;
         float cx, cy, pr;               /* px, set by layout() */
         int held;                       /* fingers on it */
-        Btn(String letter, String label, float ax, float ay, float r, boolean fromRight, boolean fromTop, boolean center,
-            int wbit, int abit, boolean look) {
-            this.letter = letter; this.label = label; this.ax = ax; this.ay = ay; this.r = r; this.fromRight = fromRight;
-            this.fromTop = fromTop; this.center = center; this.wbit = wbit; this.abit = abit; this.look = look;
+        Btn(String key, String letter, String label, int wbit, int abit, boolean look) {
+            this.key = key; this.letter = letter; this.label = label; this.wbit = wbit; this.abit = abit; this.look = look;
+        }
+        boolean stick() { return key.equals("STICK"); }
+    }
+
+    /* what a control can be, in the Add list's order; the move stick is for playing only */
+    private static final String[] KEYS = { "RT", "A", "B", "X", "Y", "LT", "RS", "LS", "BLACK", "WHITE", "START", "BACK",
+            "UP", "DOWN", "LEFT", "RIGHT", "STICK" };
+
+    private static Btn make(String key, boolean play) {
+        switch (key) {
+        case "A": return new Btn(key, "A", play ? "JUMP" : "", 0, A, false);
+        case "B": return new Btn(key, "B", play ? "MELEE" : "", 0, B, false);
+        case "X": return new Btn(key, "X", play ? "RELOAD" : "", 0, X, false);
+        case "Y": return new Btn(key, "Y", play ? "SWITCH" : "", 0, Y, false);
+        case "LT": return new Btn(key, "LT", play ? "GRENADE" : "", 0, LT, false);
+        case "RT": return new Btn(key, "RT", play ? "FIRE" : "", 0, RT, play);
+        case "LS": return new Btn(key, "LS", play ? "CROUCH" : "", LTHUMB, 0, false);
+        case "RS": return new Btn(key, "RS", play ? "ZOOM" : "", RTHUMB, 0, false);
+        case "BLACK": return new Btn(key, "", play ? "SWAP" : "BLACK", 0, BLACK, false);
+        case "WHITE": return new Btn(key, "", play ? "LIGHT" : "WHITE", 0, WHITE, false);
+        case "START": return new Btn(key, "", play ? "PAUSE" : "START", START, 0, false);
+        case "BACK": return new Btn(key, "", play ? "SCORE" : "BACK", BACK, 0, false);
+        case "UP": return new Btn(key, "\u25B2", "", DPAD_UP, 0, false);
+        case "DOWN": return new Btn(key, "\u25BC", "", DPAD_DOWN, 0, false);
+        case "LEFT": return new Btn(key, "\u25C0", "", DPAD_LEFT, 0, false);
+        case "RIGHT": return new Btn(key, "\u25B6", "", DPAD_RIGHT, 0, false);
+        case "STICK": return play ? new Btn(key, "", "", 0, 0, false) : null;
+        default: return null;
         }
     }
+
+    /* the editor (TouchEditor); fields first: the constructor reads the layout */
+    static final int SIZE_MIN = 50, SIZE_MAX = 250;
+    private static final int MOST = 40;         /* controls in a layout */
+    private boolean mEdit, mLayoutLoaded;
+    private Btn mSel;
+    private Runnable mSelChanged;
+    private int mDragId = -1;
+    private float mDragDx, mDragDy, mPinch, mPinchR, mMovedPx, mDownX, mDownY;
 
     private final ArrayList<Btn> mPlay = new ArrayList<>(), mMenu = new ArrayList<>();
     private ArrayList<Btn> mBtns;
     private final Paint mFill = new Paint(Paint.ANTI_ALIAS_FLAG), mEdge = new Paint(Paint.ANTI_ALIAS_FLAG),
             mText = new Paint(Paint.ANTI_ALIAS_FLAG), mSmall = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final float mDensity;
-    private boolean mEnabled = true, mAway, mInPlay, mLaidOut;
+    private boolean mEnabled = true, mAway, mInPlay, mLaidOut, mDoubleTap;
     private int mAlpha = 50, mSize = 100, mLook = 100;
     private int mStyle;                 /* the prompts' style: the buttons show the same letters (face()) */
     private int mW, mH;
@@ -63,7 +101,7 @@ final class TouchPad extends View {
     private int mStickId = -1;
     private float mStickX, mStickY, mKnobX, mKnobY, mStickR;
     private int mLx, mLy;
-    /* double-tap fire on the aiming side */
+    /* double-tap fire on the aiming side (a setting) */
     private static final long TAP_MS = 250, DOUBLE_MS = 320, SHOT_MS = 120;
     private final boolean[] mFire = new boolean[10];
     private final long[] mDownAt = new long[10];
@@ -80,36 +118,262 @@ final class TouchPad extends View {
         mText.setTextAlign(Paint.Align.CENTER);
         mSmall.setTypeface(Typeface.DEFAULT_BOLD);
         mSmall.setTextAlign(Paint.Align.CENTER);
-        /* playing: no Fire button (double tap the aiming side, the user 2026-12-15); the right thumb's buttons in a tight
-         * arc around the bottom right corner (Jump in the corner, the most used), leaving the middle of the right side
-         * free for aiming; left side the stick and Crouch; top row the small ones (Swap and Light left of the weapon and
-         * ammo display in the top right corner) */
-        mPlay.add(new Btn("A", "JUMP", 50, 60, 32, true, false, false, 0, A, false));
-        mPlay.add(new Btn("X", "RELOAD", 140, 48, 28, true, false, false, 0, X, false));
-        mPlay.add(new Btn("B", "MELEE", 48, 150, 28, true, false, false, 0, B, false));
-        mPlay.add(new Btn("LT", "GRENADE", 128, 128, 28, true, false, false, 0, LT, false));
-        mPlay.add(new Btn("Y", "SWITCH", 48, 234, 26, true, false, false, 0, Y, false));
-        mPlay.add(new Btn("RS", "ZOOM", 222, 44, 24, true, false, false, RTHUMB, 0, false));
-        mPlay.add(new Btn("LS", "CROUCH", 250, 56, 28, false, false, false, LTHUMB, 0, false));
-        mPlay.add(new Btn("", "SWAP", 220, 34, 24, true, true, false, 0, BLACK, false));
-        mPlay.add(new Btn("", "LIGHT", 160, 34, 24, true, true, false, 0, WHITE, false));
-        mPlay.add(new Btn("", "PAUSE", 36, 30, 20, false, true, true, START, 0, false));
-        mPlay.add(new Btn("", "SCORE", -36, 30, 20, false, true, true, BACK, 0, false));
-        /* menus: a D-pad on the left, A B X Y on the right */
-        mMenu.add(new Btn("▲", "", 130, 204, 30, false, false, false, DPAD_UP, 0, false));
-        mMenu.add(new Btn("▼", "", 130, 76, 30, false, false, false, DPAD_DOWN, 0, false));
-        mMenu.add(new Btn("◀", "", 66, 140, 30, false, false, false, DPAD_LEFT, 0, false));
-        mMenu.add(new Btn("▶", "", 194, 140, 30, false, false, false, DPAD_RIGHT, 0, false));
-        mMenu.add(new Btn("A", "", 118, 76, 32, true, false, false, 0, A, false));
-        mMenu.add(new Btn("B", "", 54, 140, 32, true, false, false, 0, B, false));
-        mMenu.add(new Btn("X", "", 182, 140, 32, true, false, false, 0, X, false));
-        mMenu.add(new Btn("Y", "", 118, 204, 32, true, false, false, 0, Y, false));
-        mMenu.add(new Btn("", "START", 36, 30, 20, false, true, true, START, 0, false));
-        mMenu.add(new Btn("", "BACK", -36, 30, 20, false, true, true, BACK, 0, false));
+        defaults(mPlay, true);
+        defaults(mMenu, false);
         mBtns = mMenu;
         setWillNotDraw(false);
         tick();
     }
+
+    private static void put(ArrayList<Btn> list, boolean play, String key, float ax, float ay, float r, boolean fromRight,
+                            boolean fromTop, boolean center) {
+        Btn b = make(key, play);
+        if (b == null) return;
+        b.ax = ax; b.ay = ay; b.r = r; b.fromRight = fromRight; b.fromTop = fromTop; b.center = center;
+        list.add(b);
+    }
+
+    private static void defaults(ArrayList<Btn> l, boolean play) {
+        l.clear();
+        if (play) {
+            /* Fire where the right thumb rests, the biggest, and it aims as well; the others in a tight arc around it at
+             * the bottom right corner (Jump in the corner), leaving the middle of the right side free for aiming; left
+             * side the stick and Crouch; top row the small ones (Swap and Light left of the weapon and ammo display in
+             * the top right corner) */
+            put(l, true, "STICK", 130, 140, 58, false, false, false);
+            put(l, true, "RT", 132, 134, 40, true, false, false);
+            put(l, true, "A", 50, 60, 32, true, false, false);
+            put(l, true, "X", 140, 48, 28, true, false, false);
+            put(l, true, "B", 48, 150, 28, true, false, false);
+            put(l, true, "LT", 128, 222, 28, true, false, false);
+            put(l, true, "Y", 48, 234, 26, true, false, false);
+            put(l, true, "RS", 222, 44, 24, true, false, false);
+            put(l, true, "LS", 250, 56, 28, false, false, false);
+            put(l, true, "BLACK", 220, 34, 24, true, true, false);
+            put(l, true, "WHITE", 160, 34, 24, true, true, false);
+            put(l, true, "START", 36, 30, 20, false, true, true);
+            put(l, true, "BACK", -36, 30, 20, false, true, true);
+        } else {
+            /* a D-pad on the left, A B X Y on the right */
+            put(l, false, "UP", 130, 204, 30, false, false, false);
+            put(l, false, "DOWN", 130, 76, 30, false, false, false);
+            put(l, false, "LEFT", 66, 140, 30, false, false, false);
+            put(l, false, "RIGHT", 194, 140, 30, false, false, false);
+            put(l, false, "A", 118, 76, 32, true, false, false);
+            put(l, false, "B", 54, 140, 32, true, false, false);
+            put(l, false, "X", 182, 140, 32, true, false, false);
+            put(l, false, "Y", 118, 204, 32, true, false, false);
+            put(l, false, "START", 36, 30, 20, false, true, true);
+            put(l, false, "BACK", -36, 30, 20, false, true, true);
+        }
+    }
+
+    /* a control's own size (dp) in a layout: 100 % in the editor; one the layout does not have is 28 */
+    private static float baseSize(String key, boolean play) {
+        ArrayList<Btn> l = new ArrayList<>();
+        defaults(l, play);
+        for (Btn b : l) if (b.key.equals(key)) return b.r;
+        return 28;
+    }
+
+    /* ---- the player's layout: "[play]" and "[menu]", then a line a control:
+     * key, left|right|middle, bottom|top, how far from there (dp), radius (dp). A layout not in the file, or a file that
+     * cannot be read, is the app's own. ---- */
+    String layoutText() {
+        StringBuilder t = new StringBuilder();
+        for (int k = 0; k < 2; k++) {
+            t.append(k == 0 ? "[play]\n" : "[menu]\n");
+            for (Btn b : k == 0 ? mPlay : mMenu)
+                t.append(String.format(java.util.Locale.ROOT, "%s %s %s %.1f %.1f %.1f\n", b.key,
+                        b.center ? "middle" : b.fromRight ? "right" : "left", b.fromTop ? "top" : "bottom", b.ax, b.ay, b.r));
+        }
+        return t.toString();
+    }
+
+    void layoutRead(String text) {
+        ArrayList<Btn> play = null, menu = null, cur = null;
+        for (String line : text.split("\n")) {
+            line = line.trim();
+            if (line.equals("[play]")) { cur = play = new ArrayList<>(); continue; }
+            if (line.equals("[menu]")) { cur = menu = new ArrayList<>(); continue; }
+            String[] f = line.split("\\s+");
+            if (cur == null || f.length != 6 || cur.size() >= MOST) continue;
+            try {
+                float ax = Float.parseFloat(f[3]), ay = Float.parseFloat(f[4]), r = Float.parseFloat(f[5]);
+                if (!(Math.abs(ax) < 5000) || !(Math.abs(ay) < 5000) || !(r > 0)) continue;     /* NaN too */
+                put(cur, cur == play, f[0], ax, ay, Math.max(8, Math.min(r, 200)), f[1].equals("right"), f[2].equals("top"),
+                    f[1].equals("middle"));
+            } catch (NumberFormatException e) { }
+        }
+        releaseAll();
+        if (play != null) { mPlay.clear(); mPlay.addAll(play); } else defaults(mPlay, true);
+        if (menu != null) { mMenu.clear(); mMenu.addAll(menu); } else defaults(mMenu, false);
+        if (mW > 0) layout();
+        invalidate();
+    }
+
+    private static java.io.File layoutFile() {
+        String d = "";
+        try { d = MainActivity.nativeInstallDir(); } catch (Throwable t) { }
+        return d == null || d.isEmpty() ? null : new java.io.File(d, "touch_layout.txt");
+    }
+
+    /* the folder is known once the native side has started: tried from tick() till then */
+    private void layoutLoad() {
+        java.io.File f = layoutFile();
+        if (f == null) return;
+        mLayoutLoaded = true;
+        if (!f.exists() || f.length() > 65536) return;
+        try { layoutRead(new String(java.nio.file.Files.readAllBytes(f.toPath()), java.nio.charset.StandardCharsets.UTF_8)); }
+        catch (java.io.IOException e) { android.util.Log.w("halo2", "touch_layout.txt: " + e); }
+    }
+
+    void layoutSave() {
+        java.io.File f = layoutFile();
+        if (f == null) return;
+        java.io.File part = new java.io.File(f.getPath() + ".part");
+        try {
+            java.nio.file.Files.write(part.toPath(), layoutText().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            if (!part.renameTo(f)) throw new java.io.IOException("rename");
+        } catch (java.io.IOException e) {
+            part.delete();
+            android.widget.Toast.makeText(getContext(), MainActivity.tr("The layout could not be saved."),
+                    android.widget.Toast.LENGTH_LONG).show();
+        }
+    }
+
+    /* ---- the editor's side (TouchEditor): one layout shown whole, the finger moves what it touches ---- */
+    void editStart(Runnable selChanged) {
+        releaseAll();
+        mEdit = true; mSel = null; mDragId = -1; mSelChanged = selChanged;
+        send();                                 /* nothing held while editing */
+        invalidate();
+    }
+    void editEnd() {
+        mEdit = false; mSel = null; mSelChanged = null;
+        mBtns = mInPlay ? mPlay : mMenu;
+        invalidate();
+    }
+    void editShow(boolean play) { mBtns = play ? mPlay : mMenu; mSel = null; mDragId = -1; invalidate(); }
+    boolean editPlaying() { return mBtns == mPlay; }
+    String editName() { return mSel == null ? null : name(mSel.key); }
+    int editSizeNow() { return mSel == null ? 100 : Math.round(mSel.r * 100 / baseSize(mSel.key, editPlaying())); }
+
+    void editSize(int percent) {
+        if (mSel == null) return;
+        mSel.r = baseSize(mSel.key, editPlaying()) * Math.max(SIZE_MIN, Math.min(percent, SIZE_MAX)) / 100f;
+        place(mSel, mSel.cx, mSel.cy);
+    }
+
+    void editRemove() {
+        if (mSel != null) mBtns.remove(mSel);
+        mSel = null;
+        invalidate();
+    }
+
+    void editReset() { defaults(mBtns, editPlaying()); mSel = null; layout(); invalidate(); }
+
+    /* what can be added: everything, also a second one of what is there (Fire on both sides), but one stick */
+    String[] editKeys() {
+        ArrayList<String> k = new ArrayList<>();
+        for (String key : KEYS)
+            if (make(key, editPlaying()) != null && !(key.equals("STICK") && stick() != null)) k.add(key);
+        return k.toArray(new String[0]);
+    }
+
+    void editAdd(String key, float x, float y) {
+        if (mBtns.size() >= MOST) return;
+        Btn b = make(key, editPlaying());
+        if (b == null) return;
+        b.r = baseSize(key, editPlaying());
+        for (Btn o : mBtns)                     /* not right on top of one added just before */
+            if (Math.abs(o.cx - x) < 8 && Math.abs(o.cy - y) < 8) { x += 24 * mDensity; y += 24 * mDensity; }
+        mBtns.add(b);
+        mSel = b;
+        place(b, x, y);
+    }
+
+    String name(String key) {
+        String n;
+        Btn b = make(key, editPlaying());
+        if (b == null) return key;
+        switch (key) {
+        case "UP": return MainActivity.tr("D-pad up");
+        case "DOWN": return MainActivity.tr("D-pad down");
+        case "LEFT": return MainActivity.tr("D-pad left");
+        case "RIGHT": return MainActivity.tr("D-pad right");
+        case "STICK": return MainActivity.tr("Move stick");
+        case "RT": n = "Fire"; break;
+        case "A": n = "Jump"; break;
+        case "B": n = "Melee"; break;
+        case "X": n = "Reload / action"; break;
+        case "Y": n = "Switch weapon"; break;
+        case "LT": n = "Grenade"; break;
+        case "RS": n = "Zoom"; break;
+        case "LS": n = "Crouch"; break;
+        case "BLACK": n = "Swap grenades"; break;
+        case "WHITE": n = "Flashlight"; break;
+        case "START": n = "Pause"; break;
+        default: n = "Scoreboard"; break;
+        }
+        String f = face(key);
+        boolean plain = b.letter.isEmpty() && !key.equals("START") && !key.equals("BACK");  /* Black, White: no such letter on a pad today */
+        return !editPlaying() ? f : plain ? MainActivity.tr(n) : MainActivity.tr(n) + "  (" + f + ")";
+    }
+
+    /* a control's centre put at x, y: kept as a distance from the nearest edges, or from the middle of the top or bottom,
+     * so it stays there on another screen size and with another Touch size */
+    private void place(Btn b, float x, float y) {
+        float u = u(), l = mIl, r = mW - mIr, mid = (l + r) / 2f, pr = b.r * u;
+        x = r - l < 2 * pr ? mid : Math.max(l + pr, Math.min(x, r - pr));
+        y = mH - mIt - mIb < 2 * pr ? mH / 2f : Math.max(mIt + pr, Math.min(y, mH - mIb - pr));
+        b.center = Math.abs(x - mid) < (r - l) * 0.15f;
+        b.fromRight = !b.center && x > mid;
+        b.fromTop = y < mH / 2f;
+        b.ax = (b.center ? x - mid : b.fromRight ? r - x : x - l) / u;
+        b.ay = (b.fromTop ? y - mIt : mH - mIb - y) / u;
+        layout();
+        invalidate();
+    }
+
+    private boolean editTouch(MotionEvent ev) {
+        int act = ev.getActionMasked(), idx;
+        if (act == MotionEvent.ACTION_DOWN) {
+            Btn b = hit(ev.getX(), ev.getY());
+            mSel = b;
+            mDragId = b != null ? ev.getPointerId(0) : -1;
+            if (b != null) { mDragDx = b.cx - ev.getX(); mDragDy = b.cy - ev.getY(); }
+            mPinch = 0; mMovedPx = 0; mDownX = ev.getX(); mDownY = ev.getY();
+        } else if (act == MotionEvent.ACTION_POINTER_DOWN && ev.getPointerCount() == 2 && mSel != null) {
+            mPinch = span(ev); mPinchR = mSel.r;            /* two fingers: the size, no more moving */
+            mDragId = -1;
+        } else if (act == MotionEvent.ACTION_MOVE && mSel != null) {
+            if (mPinch > 0 && ev.getPointerCount() >= 2)
+                editSize(Math.round(mPinchR * span(ev) / mPinch * 100 / baseSize(mSel.key, editPlaying())));
+            else if (mDragId >= 0 && (idx = ev.findPointerIndex(mDragId)) >= 0) {
+                mMovedPx = Math.max(mMovedPx, (float) Math.hypot(ev.getX(idx) - mDownX, ev.getY(idx) - mDownY));
+                if (mMovedPx > 6 * mDensity)                /* a tap only chooses */
+                    place(mSel, ev.getX(idx) + mDragDx, ev.getY(idx) + mDragDy);
+            }
+        } else if (act == MotionEvent.ACTION_POINTER_UP || act == MotionEvent.ACTION_UP || act == MotionEvent.ACTION_CANCEL) {
+            mPinch = 0;
+            mDragId = -1;
+        }
+        if (mSelChanged != null) mSelChanged.run();
+        invalidate();
+        return true;
+    }
+
+    private static float span(MotionEvent ev) {
+        return Math.max(1, (float) Math.hypot(ev.getX(0) - ev.getX(1), ev.getY(0) - ev.getY(1)));
+    }
+
+    /* the move stick when the layout has one, and the side of the screen that is its own: where it rests */
+    private Btn stick() {
+        for (Btn b : mBtns) if (b.stick()) return b;
+        return null;
+    }
+    private boolean stickSide(Btn st, float x) { return st.cx <= mW / 2f ? x < mW * 0.42f : x >= mW * 0.58f; }
 
     private float u() { return mDensity * mSize / 100f; }
 
@@ -120,21 +384,20 @@ final class TouchPad extends View {
                 b.pr = b.r * u;
                 b.cx = b.center ? (mIl + mW - mIr) / 2f + b.ax * u : b.fromRight ? mW - mIr - b.ax * u : mIl + b.ax * u;
                 b.cy = b.fromTop ? mIt + b.ay * u : mH - mIb - b.ay * u;
+                b.cx = Math.max(0, Math.min(b.cx, mW));     /* never lost off a smaller screen */
+                b.cy = Math.max(0, Math.min(b.cy, mH));
+                if (b.stick()) mStickR = b.pr;
             }
-        mStickR = 58 * u;
         mLaidOut = true;
     }
 
     /* keep the controls out of a camera cut-out or the system bars */
     @Override
     public android.view.WindowInsets onApplyWindowInsets(android.view.WindowInsets in) {
-        int l = in.getSystemWindowInsetLeft(), t = in.getSystemWindowInsetTop(), r = in.getSystemWindowInsetRight(),
-            b = in.getSystemWindowInsetBottom();
-        android.view.DisplayCutout c = in.getDisplayCutout();
-        if (c != null) {
-            l = Math.max(l, c.getSafeInsetLeft()); t = Math.max(t, c.getSafeInsetTop());
-            r = Math.max(r, c.getSafeInsetRight()); b = Math.max(b, c.getSafeInsetBottom());
-        }
+        /* the bars only while they show: hidden, their place is the game's */
+        android.graphics.Insets n = in.getInsets(android.view.WindowInsets.Type.systemBars()
+                | android.view.WindowInsets.Type.displayCutout());
+        int l = n.left, t = n.top, r = n.right, b = n.bottom;
         if (l != mIl || t != mIt || r != mIr || b != mIb) {
             mIl = l; mIt = t; mIr = r; mIb = b;
             if (mW > 0) { layout(); invalidate(); }
@@ -152,25 +415,28 @@ final class TouchPad extends View {
     private void tick() {
         postDelayed(new Runnable() {
             @Override public void run() {
-                int on, alpha, size, look, play, style;
+                if (!mLayoutLoaded) layoutLoad();
+                int on, alpha, size, look, play, style, tap;
                 try {
                     on = MainActivity.nativeSettingValue("touch_controls");
                     alpha = MainActivity.nativeSettingValue("touch_opacity");
                     size = MainActivity.nativeSettingValue("touch_size");
                     look = MainActivity.nativeSettingValue("touch_look");
+                    tap = MainActivity.nativeSettingValue("touch_double_tap");
                     play = nativeTouchInPlay();
                     style = nativeBtnStyle();
-                } catch (Throwable t) { on = -1; alpha = 50; size = 100; look = 100; play = 0; style = 0; }
+                } catch (Throwable t) { on = -1; alpha = 50; size = 100; look = 100; play = 0; style = 0; tap = 0; }
                 boolean redraw = false;
                 if (on >= 0 && (on != 0) != mEnabled) { mEnabled = on != 0; releaseAll(); redraw = true; }
                 if (alpha > 0 && alpha != mAlpha) { mAlpha = alpha; redraw = true; }
                 if (size > 0 && size != mSize) { mSize = size; layout(); redraw = true; }
                 if (look > 0) mLook = look;
+                mDoubleTap = tap > 0;
                 if (style != mStyle) { mStyle = style; redraw = true; }
                 if ((play != 0) != mInPlay) {
                     mInPlay = play != 0;
                     releaseAll();               /* a held button or stick does not carry into the other layout */
-                    mBtns = mInPlay ? mPlay : mMenu;
+                    if (!mEdit) mBtns = mInPlay ? mPlay : mMenu;
                     redraw = true;
                 }
                 if (redraw) invalidate();
@@ -181,13 +447,13 @@ final class TouchPad extends View {
 
     /* a controller was used: step aside until the screen is touched */
     void padUsed() {
-        if (mAway || !mEnabled) return;
+        if (mAway || !mEnabled || mEdit) return;
         mAway = true;
         releaseAll();
         invalidate();
     }
 
-    private boolean shown() { return mEnabled && !mAway; }
+    private boolean shown() { return mEdit || (mEnabled && !mAway); }
 
     private void releaseAll() {
         for (int i = 0; i < mKind.length; i++) { mKind[i] = F_NONE; mOn[i] = null; }
@@ -202,7 +468,7 @@ final class TouchPad extends View {
 
     private void send() {
         int w = 0, a = 0;
-        if (shown()) {
+        if (shown() && !mEdit) {
             for (Btn b : mBtns) if (b.held > 0) { w |= b.wbit; a |= b.abit; }
             if (mInPlay && (mFireHeld > 0 || android.os.SystemClock.uptimeMillis() < mFireUntil)) a |= RT;
         }
@@ -213,8 +479,9 @@ final class TouchPad extends View {
         Btn best = null;
         float bd = Float.MAX_VALUE;
         for (Btn b : mBtns) {
-            float dx = x - b.cx, dy = y - b.cy, d = dx * dx + dy * dy, rr = b.pr * 1.2f;
-            if (d <= rr * rr && d < bd) { bd = d; best = b; }
+            if (b.stick() && !mEdit) continue;      /* anywhere on its side is the stick, behind the buttons */
+            float dx = x - b.cx, dy = y - b.cy, rr = b.pr * 1.2f, d = (dx * dx + dy * dy) / (rr * rr);
+            if (d <= 1 && d < bd) { bd = d; best = b; }
         }
         return best;
     }
@@ -229,6 +496,7 @@ final class TouchPad extends View {
 
     @Override
     public boolean onTouchEvent(MotionEvent ev) {
+        if (mEdit) return !mLaidOut || editTouch(ev);
         if (!mEnabled) return false;                    /* off: the touches are the game window's */
         int act = ev.getActionMasked(), idx = ev.getActionIndex();
         if (mAway && (act == MotionEvent.ACTION_DOWN)) {    /* back after a controller */
@@ -242,20 +510,26 @@ final class TouchPad extends View {
             int id = ev.getPointerId(idx);
             if (id >= mKind.length) break;
             float x = ev.getX(idx), y = ev.getY(idx);
-            Btn b = hit(x, y);
+            Btn b = hit(x, y), st = stick();
             long now = android.os.SystemClock.uptimeMillis();
             mLastX[id] = x; mLastY[id] = y;
             mDownAt[id] = now; mMoved[id] = 0; mFire[id] = false;
             if (b != null) {
                 mKind[id] = F_BTN; mOn[id] = b; b.held++;
-            } else if (mInPlay && mStickId < 0 && x < mW * 0.42f && y > mH * 0.25f) {
-                mKind[id] = F_STICK; mStickId = id;
-                mStickX = x; mStickY = y; mKnobX = x; mKnobY = y; mLx = mLy = 0;
-            } else if (mInPlay && x >= mW * 0.42f) {
+                if (mInPlay && b.abit == RT) {          /* a quick tap still fires one shot (SHOT_MS) */
+                    mFireUntil = now + SHOT_MS;
+                    postDelayed(new Runnable() { @Override public void run() { send(); } }, SHOT_MS + 5);
+                }
+            } else if (mInPlay && st != null && stickSide(st, x)) {
+                if (mStickId < 0 && y > Math.min(mH * 0.25f, st.cy - st.pr)) {
+                    mKind[id] = F_STICK; mStickId = id;
+                    mStickX = x; mStickY = y; mKnobX = x; mKnobY = y; mLx = mLy = 0;
+                }
+            } else if (mInPlay) {
                 mKind[id] = F_LOOK;
                 /* the second tap of a double tap, near the first: the trigger, held while this finger stays down */
                 float near = 70 * mDensity, ddx = x - mTapX, ddy = y - mTapY;
-                if (mTapUpAt != 0 && now - mTapUpAt <= DOUBLE_MS && ddx * ddx + ddy * ddy <= near * near) {
+                if (mDoubleTap && mTapUpAt != 0 && now - mTapUpAt <= DOUBLE_MS && ddx * ddx + ddy * ddy <= near * near) {
                     mFire[id] = true; mFireHeld++; mTapUpAt = 0;
                 }
             }
@@ -271,7 +545,8 @@ final class TouchPad extends View {
                 float x = ev.getX(i), y = ev.getY(i);
                 if (mKind[id] == F_STICK) stickTo(x, y);
                 else if (mKind[id] == F_LOOK || (mKind[id] == F_BTN && mOn[id] != null && mOn[id].look)) {
-                    ldx += x - mLastX[id]; ldy += y - mLastY[id];
+                    /* on Fire, a thumb's wobble as it taps does not move the aim: only a drag does */
+                    if (mKind[id] == F_LOOK || mMoved[id] > 8 * mDensity) { ldx += x - mLastX[id]; ldy += y - mLastY[id]; }
                     mMoved[id] += Math.abs(x - mLastX[id]) + Math.abs(y - mLastY[id]);
                 }
                 mLastX[id] = x; mLastY[id] = y;
@@ -325,8 +600,19 @@ final class TouchPad extends View {
         int a = Math.round(255 * mAlpha / 100f);
         float u = u();
         mEdge.setStrokeWidth(2 * u);
-        if (mInPlay) {      /* the stick: where the thumb is, or its resting place */
-            float sx = mStickId >= 0 ? mStickX : mIl + 130 * u, sy = mStickId >= 0 ? mStickY : mH - mIb - 140 * u;
+        if (mEdit) {        /* the game dimmed, the controls plain to see */
+            c.drawColor(0x90000000);
+            a = Math.max(a, 170);
+            if (mSel != null) {
+                mFill.setColor(0x2A5A9A); mFill.setAlpha(150);
+                c.drawCircle(mSel.cx, mSel.cy, mSel.pr + 5 * mDensity, mFill);
+                mEdge.setColor(0xFFC83D); mEdge.setAlpha(255);
+                c.drawCircle(mSel.cx, mSel.cy, mSel.pr + 5 * mDensity, mEdge);
+            }
+        }
+        Btn st = stick();
+        if (st != null) {   /* the stick: where the thumb is, or its resting place */
+            float sx = mStickId >= 0 ? mStickX : st.cx, sy = mStickId >= 0 ? mStickY : st.cy;
             float kx = mStickId >= 0 ? mKnobX : sx, ky = mStickId >= 0 ? mKnobY : sy;
             mFill.setColor(0x000000); mFill.setAlpha(a * 2 / 5);
             c.drawCircle(sx, sy, mStickR, mFill);
@@ -336,6 +622,7 @@ final class TouchPad extends View {
             c.drawCircle(kx, ky, mStickR * 0.42f, mFill);
         }
         for (Btn b : mBtns) {
+            if (b.stick()) continue;
             boolean down = b.held > 0;
             mFill.setColor(down ? 0x4A90E2 : 0x000000);
             mFill.setAlpha(down ? Math.min(255, a * 3 / 2) : a * 2 / 5);

@@ -103,7 +103,7 @@ Vulkan; from 1.2.2). Make it executable (`chmod +x`, or Properties > Permissions
 ## Android
 
 `Halo2-Recomp-1.2.2-Android-arm64.apk`, for 64-bit Android with Vulkan (from 1.2.2). A controller
-is recommended; on-screen touch controls are there too (double-tap the screen to fire).
+is recommended; on-screen touch controls are there too (a Fire button, or double tap as a setting).
 
 - **First start:** choose your Halo 2 disc image, and the Map Pack disc image if you have it (put
   them in Downloads). The game is set up on the device, or on a removable SD card where the game

@@ -60,13 +60,14 @@ typedef struct { const char *name; int value, lo, hi, step; } Setting;
  * next start. A RECOMP_XC_LANGUAGE in env.txt (a test) wins. The voices are the disc's own. */
 /* touch_controls (the user, 2026-12-15): the on-screen controls (MainActivity's TouchPad, app_touch.c) on or off;
  * on, they still step aside while a controller is used and come back at the next touch. touch_opacity 10-100 %,
- * touch_size 60-160 %, touch_look: how far a look finger turns the view (100 = 0.25 degrees per dp). Android only:
+ * touch_size 60-160 %, touch_look: how far a look finger turns the view (100 = 0.25 degrees per dp),
+ * touch_double_tap: a double tap on the aiming side fires too, beside the Fire button (issue #54). Android only:
  * the desktop's menu (linux_menu.c) stops at S_TOUCH. */
 /* touch_gear, settings_hint (the user, 2026-12-15; the Linux game, linux_menu.c, kept but not rows here): a tap on a
  * touchscreen shows a gear that opens the menu (its own row in the Linux menu when there is a touchscreen); the
  * "how to open the settings" hint was shown once. */
 enum { S_RES, S_FPS, S_SHOWFPS, S_HIRES, S_FOV, S_CROSS, S_BLUR, S_CUT, S_BOT, S_SHARE, S_LANG, S_PUBLIC,
-       S_TOUCH, S_TOUCH_ALPHA, S_TOUCH_SIZE, S_TOUCH_LOOK, S_COUNT, S_ASKED = S_COUNT, S_GEAR, S_HINT,
+       S_TOUCH, S_TOUCH_ALPHA, S_TOUCH_SIZE, S_TOUCH_LOOK, S_TOUCH_TAP, S_COUNT, S_ASKED = S_COUNT, S_GEAR, S_HINT,
        S_MOUSE, S_MSENS, S_MINV, S_DRAW, S_PROMPTS, S_SMOOTH, S_ANISO,
        S_SPEAKERS, S_REVERB, S_VMASTER, S_VMUSIC, S_VDIALOGUE, S_VEFFECTS, S_VAMBIENT, S_VIBRATION, S_CROUCH, S_ZOOM, S_ALL };
 /* vibration (the user, 2026-12-17; the PC's Controller vibration, #36): 0 keeps every pad still
@@ -103,6 +104,7 @@ static Setting s_set[S_ALL] = {
     { "touch_opacity", 50, 10, 100, 10 },
     { "touch_size", 100, 60, 160, 10 },
     { "touch_look", 100, 25, 300, 25 },
+    { "touch_double_tap", 0, 0, 1, 1 },
     { "share_asked", 0, 0, 1, 1 },
     { "touch_gear", 1, 0, 1, 1 },
     { "settings_hint", 0, 0, 1, 1 },
