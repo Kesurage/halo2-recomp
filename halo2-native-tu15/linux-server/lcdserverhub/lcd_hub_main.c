@@ -227,7 +227,7 @@ int lcd_hub_main(int argc, char **argv)
                 else if (r < 0) touring = 0;    /* it went away: the screen comes back on the next look */
                 if (r == 1) continue;           /* back here: on to the next one (below) */
             }
-            tick.tv_nsec = 100000000;
+            tick.tv_nsec = 25000000;           /* a hand-off back here is served within 25 ms */
             nanosleep(&tick, NULL);
             continue;
         }

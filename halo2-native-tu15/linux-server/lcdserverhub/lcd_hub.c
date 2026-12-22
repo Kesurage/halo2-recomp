@@ -96,7 +96,8 @@ static const unsigned s_key_pins[] = { 21, 20, 16, 6, 19, 5, 26, 13 };   /* KEY1
 static int s_spi = -1, s_out = -1, s_in = -1, s_rot;
 static uint8_t s_tx[LCD_W * LCD_H * 2];
 
-static int gpio_lines(int chip, const unsigned *pins, int n, int out)
+/* out: the lines start at these values (bit i = pins[i]), so opening them changes nothing on the panel */
+static int gpio_lines(int chip, const unsigned *pins, int n, int out, uint64_t values)
 {
     struct gpio_v2_line_request r;
     int i;
@@ -105,6 +106,12 @@ static int gpio_lines(int chip, const unsigned *pins, int n, int out)
     r.num_lines = (unsigned)n;
     snprintf(r.consumer, sizeof r.consumer, "lcd-hub");
     r.config.flags = out ? GPIO_V2_LINE_FLAG_OUTPUT : (GPIO_V2_LINE_FLAG_INPUT | GPIO_V2_LINE_FLAG_BIAS_PULL_UP);
+    if (out) {
+        r.config.num_attrs = 1;
+        r.config.attrs[0].attr.id = GPIO_V2_LINE_ATTR_ID_OUTPUT_VALUES;
+        r.config.attrs[0].attr.values = values;
+        r.config.attrs[0].mask = (1ull << n) - 1;
+    }
     if (ioctl(chip, GPIO_V2_GET_LINE_IOCTL, &r) < 0) return -1;
     return r.fd;
 }
@@ -163,18 +170,31 @@ static void lcd_init(void)
     sleep_ms(120);
     lcd_cmd(0x29, NULL, 0);                    /* on */
 }
-void lcd_flush(const uint16_t *fb)
+static int s_wipe;                             /* the next frame sweeps in over the one on the panel (a hand-off) */
+static void flush_cols(const uint16_t *fb, int x0, int x1)   /* columns x0..x1-1, every row */
 {
-    int i, xo = s_rot == 180 ? 80 : 0;
-    uint8_t ca[4] = { (uint8_t)(xo >> 8), (uint8_t)xo, (uint8_t)((xo + LCD_W - 1) >> 8), (uint8_t)(xo + LCD_W - 1) };
+    int x, y, k = 0, a = (s_rot == 180 ? 80 : 0) + x0, b = a + (x1 - x0) - 1;
+    uint8_t ca[4] = { (uint8_t)(a >> 8), (uint8_t)a, (uint8_t)(b >> 8), (uint8_t)b };
     uint8_t ra[4] = { 0, 0, 0, LCD_H - 1 };
-    if (s_spi < 0) return;
-    for (i = 0; i < LCD_W * LCD_H; i++) { s_tx[i * 2] = (uint8_t)(fb[i] >> 8); s_tx[i * 2 + 1] = (uint8_t)fb[i]; }
+    for (y = 0; y < LCD_H; y++)
+        for (x = x0; x < x1; x++) { s_tx[k++] = (uint8_t)(fb[y * LCD_W + x] >> 8); s_tx[k++] = (uint8_t)fb[y * LCD_W + x]; }
     lcd_cmd(0x2A, ca, 4);
     lcd_cmd(0x2B, ra, 4);
     lcd_cmd(0x2C, NULL, 0);
     gpio_set(0, 1);
-    spi_write(s_tx, sizeof s_tx);
+    spi_write(s_tx, (size_t)k);
+}
+void lcd_flush(const uint16_t *fb)
+{
+    if (s_spi < 0) return;
+    if (s_wipe) {   /* after a hand-off: the new screen sweeps in from the left over the old one, in about 0.2 s, easing out */
+        static const int edge[] = { 0, 38, 72, 102, 128, 151, 170, 187, 201, 213, 223, 231, 237, 240 };
+        int i;
+        s_wipe = 0;
+        for (i = 0; i + 1 < (int)(sizeof edge / sizeof *edge); i++) { flush_cols(fb, edge[i], edge[i + 1]); sleep_ms(12); }
+        return;
+    }
+    flush_cols(fb, 0, LCD_W);
 }
 unsigned lcd_keys(void)
 {
@@ -200,7 +220,7 @@ static void hw_close(void)
     s_in = s_out = s_spi = -1;
 }
 /* opens and starts the screen; 0 with why when it cannot (another program has the pins, no SPI, no rights) */
-static int hw_open(int rot, int lit, char *why, int n)
+static int hw_open(int rot, int lit, int warm, char *why, int n)
 {
     static const char *const chips[] = { "/dev/gpiochip0", "/dev/gpiochip4" };   /* Pi 1-4, then a Pi 5 on older kernels */
     unsigned out_pins[3] = { PIN_DC, PIN_RST, PIN_BL };
@@ -217,8 +237,9 @@ static int hw_open(int rot, int lit, char *why, int n)
     ioctl(s_spi, SPI_IOC_WR_MAX_SPEED_HZ, &hz);
     for (i = 0; i < 2 && s_out < 0; i++) {
         if ((chip = open(chips[i], O_RDWR | O_CLOEXEC)) < 0) continue;
-        s_out = gpio_lines(chip, out_pins, 3, 1);
-        if (s_out >= 0) s_in = gpio_lines(chip, s_key_pins, KEYS, 0);
+        /* DC high, RST high (low would blank the panel), the backlight as asked */
+        s_out = gpio_lines(chip, out_pins, 3, 1, 1u | 2u | (lit ? 4u : 0u));
+        if (s_out >= 0) s_in = gpio_lines(chip, s_key_pins, KEYS, 0, 0);
         else if (i == 0) snprintf(why, n, "GPIO: %s", errno == EBUSY ? "another program has the screen's pins" : strerror(errno));
         close(chip);
     }
@@ -229,8 +250,15 @@ static int hw_open(int rot, int lit, char *why, int n)
         return 0;
     }
     s_rot = rot == 180 ? 180 : 0;
-    gpio_set(2, lit);
-    lcd_init();
+    if (warm) {     /* handed over: the panel is set up and still shows the last screen; only its turn may differ */
+        lcd_rotate(s_rot);
+        lcd_cmd(0x29, NULL, 0);
+        s_wipe = lit;
+    } else {        /* at boot, or after a holder died: the whole start, then the light */
+        gpio_set(2, 0);
+        lcd_init();
+        gpio_set(2, lit);
+    }
     return 1;
 }
 
@@ -366,10 +394,11 @@ static void answer(int r, const char *why)
     pthread_cond_broadcast(&s_cv);
     pthread_mutex_unlock(&s_mx);
 }
-static int take(int rot, int dark, char *why, int n)
+/* warm: another program just let it go (a hand-off), so the panel is running: no restart, and the next frame sweeps in */
+static int take(int rot, int dark, int warm, char *why, int n)
 {
     if (s_hold) return 1;
-    if (!hw_open(rot, !dark, why, n)) return 0;
+    if (!hw_open(rot, !dark, warm, why, n)) return 0;
     s_hold = 1;
     s_dark = dark;
     s_visit = 0; s_recalled = 0;
@@ -408,7 +437,7 @@ int lcd_hub_poll(int rot)
     wt = s_want_take; wg = s_want_give;
     pthread_mutex_unlock(&s_mx);
     if (wt) {                                   /* another server handed it here */
-        if (take(rot, wt == 2, why, sizeof why)) { answer(1, NULL); if (wt == 3) { s_visit = 1; s_touched = 0; } }
+        if (take(rot, wt == 2, 1, why, sizeof why)) { answer(1, NULL); if (wt == 3) { s_visit = 1; s_touched = 0; } }
         else answer(-1, why);
         return s_hold;
     }
@@ -429,14 +458,14 @@ int lcd_hub_poll(int rot)
             if (home_here && !s_home_tried) {
                 char r[96];
                 s_home_tried = 1;
-                if (hub_ask(who, "GIVE", r, sizeof r, 3500) && !strncmp(r, "OK", 2)) take(rot, 0, why, sizeof why);
+                if (hub_ask(who, "GIVE", r, sizeof r, 3500) && !strncmp(r, "OK", 2)) take(rot, 0, 1, why, sizeof why);
             }
             return s_hold;
         }
         s_home_tried = 1;
         /* nobody has it: take it, unless the home server is another one that runs (it takes it) */
         if (s_home[0] && !home_here && is_running(s_home)) return s_hold;
-        take(rot, 0, why, sizeof why);          /* fails quietly when a program without the hub has the pins */
+        take(rot, 0, 0, why, sizeof why);       /* fails quietly when a program without the hub has the pins */
     }
     return s_hold;
 }
@@ -482,7 +511,7 @@ static int switch_to(const char *id, int dark, char *why, int n)
         return 1;
     }
     snprintf(why, n, "%s", r[0] ? (r[3] ? r + 4 : r) : "It did not answer.");
-    if (!take(rot, 0, r, sizeof r)) snprintf(why, n, "%s", r);
+    if (!take(rot, 0, 1, r, sizeof r)) snprintf(why, n, "%s", r);
     return 0;
 }
 int lcd_hub_switch(const char *id, char *why, int n) { return switch_to(id, 0, why, n); }
@@ -494,7 +523,7 @@ int lcd_hub_recall(const char *id)
     char r[96], why[96];
     if (!hub_ask(id, "GIVE", r, sizeof r, 3500)) return -1;   /* gone: the screen comes back on the next look */
     if (strncmp(r, "OK", 2)) return 0;                     /* someone is using it */
-    if (!take(s_rot, 0, why, sizeof why)) return -1;
+    if (!take(s_rot, 0, 1, why, sizeof why)) return -1;
     s_recalled = 1;
     return 1;
 }
