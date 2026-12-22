@@ -2763,12 +2763,16 @@ static uint32_t s_qfree[QSLOTS], s_nqfree;
 static VkrQuery *s_active[64];
 static int s_nactive;
 static uint32_t s_reset[QSLOTS], s_nreset;     /* slots to reset in the next batch, before use */
+/* The game wants the number of pixels (a lens flare's strength is that number over its full size). Without the precise
+ * flag a driver may answer 1 for "some": Mali does, and no lens flare was ever drawn there. A device without precise
+ * queries gets a number so large that the game takes it as fully visible. */
+static int s_qprecise;
 
 static void seg_begin(VkrQuery *q)
 {
     if (q->open || !s_nqfree || q->nseg >= 64) return;
     q->seg[q->nseg] = s_qfree[--s_nqfree];
-    vkCmdBeginQuery(vkr_cmd(), s_qpool, q->seg[q->nseg], 0);
+    vkCmdBeginQuery(vkr_cmd(), s_qpool, q->seg[q->nseg], s_qprecise ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
     q->nseg++;
     q->open = 1;
 }
@@ -2852,7 +2856,7 @@ int vkr_query_result(VkrQuery *q, uint64_t *samples, int dont_flush)
         v = 0;
         vkGetQueryPoolResults(vkr.dev, s_qpool, q->seg[i], 1, sizeof v, &v, sizeof v,
                               VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
-        sum += v;
+        sum += !s_qprecise && v ? (uint64_t)1 << 24 : v;
     }
     release_segments(q);
     if (samples) *samples = sum;
@@ -3008,6 +3012,8 @@ int vkr_init(void)
     want.shaderStorageImageWriteWithoutFormat = have.shaderStorageImageWriteWithoutFormat;
     want.shaderStorageImageReadWithoutFormat = have.shaderStorageImageReadWithoutFormat;
     want.occlusionQueryPrecise = have.occlusionQueryPrecise;
+    s_qprecise = have.occlusionQueryPrecise == VK_TRUE;
+    VKR_LOG("visibility counts: %s\n", s_qprecise ? "exact" : "yes or no only");
     vkd_hlsl_set_clip_emulation(1);
     {
         VkFormatProperties fp;
