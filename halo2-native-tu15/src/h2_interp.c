@@ -1836,6 +1836,7 @@ void h2_interp_camera_copied(void)
     camera_probe_measure(z);
 }
 
+static unsigned s_dbg_eye_turns;      /* frames the facing at the eyes was blended (#51) */
 static uint32_t s_cam_va, s_cam_va2;   /* where the blended camera was written (a second copy: va2) */
 
 /* Track one part (n floats from first) of the camera; returns the blend factor for
@@ -1982,6 +1983,82 @@ static void blend_camera_at(uint32_t va)
      * platform and everyone on it jumped ahead of their blended places for one frame at each turn. */
     if (camera_at_a_body(raw)) {
         s_dbg_cam_fp++;
+        /* GitHub issue #51: the place at the eyes follows the blended body and moves every frame, but the facing
+         * stepped with the updates; turning while riding Regret's underwater elevators, the view moved smoothly on
+         * one frame and jumped with the turn on the next, 4 pixels back and forth (Smooth Motion on). The
+         * facing is blended with the body: an update's turn comes in a frame before the body's move, so it waits for
+         * that move and is then shown as far along as the body is drawn between its last two places. A blend on its
+         * own clock ran ahead of the body's on a machine that missed frames (3 pixels back and forth). Standing still
+         * (the body not blended) the facing is the game's own. */
+        {
+            static float eye_prev[CAM_FLOATS - 3], eye_cur[CAM_FLOATS - 3], eye_next[CAM_FLOATS - 3], eye_raw[CAM_FLOATS - 3];
+            static int eye_have, eye_pending;
+            static uint32_t eye_va, eye_upd, eye_body_frame;
+            float *r = raw + 3, a = -1.0f;
+            const Obj *o = NULL;
+            uint32_t hdr = MEM32(PLAYERS_ARRAY_PTR);
+            if (hdr >= 0x80000000u && hdr < GUEST_HIGH_END && MEM32(hdr + 0x2C) == DATA_ARRAY_SIG &&
+                (MEM32(MEM32(hdr + ARRAY_DATA)) & 0xFFFFu)) {
+                uint32_t unit = MEM32(MEM32(hdr + ARRAY_DATA) + PLAYER_UNIT), idx = unit & 0xFFFFu;
+                if (unit != 0xFFFFFFFFu && idx < MAX_OBJECTS && s_obj[idx].handle == unit && s_obj[idx].cur && s_obj[idx].prev)
+                    o = &s_obj[idx];
+            }
+            if (!eye_have || eye_va != va) {
+                memcpy(eye_prev, r, sizeof eye_prev);
+                memcpy(eye_cur, r, sizeof eye_cur);
+                memcpy(eye_raw, r, sizeof eye_raw);
+                eye_pending = 0;
+                eye_have = 1;
+                eye_va = va;
+            } else if (memcmp(r, eye_raw, sizeof eye_raw)) {
+                memcpy(eye_raw, r, sizeof eye_raw);
+                memcpy(eye_next, r, sizeof eye_next);   /* this update's turn, shown with its move */
+                eye_pending = 1;
+            }
+            if (o) {
+                float d2 = dist2(o->cur, o->prev);
+                if (o->upd_frame != eye_upd) {   /* the body's new update: its turn starts now */
+                    eye_upd = o->upd_frame;
+                    memcpy(eye_prev, eye_cur, sizeof eye_prev);
+                    if (eye_pending)
+                        memcpy(eye_cur, eye_next, sizeof eye_cur);
+                    eye_pending = 0;
+                }
+                const float *q = guest_floats(o->data + OBJECT_POSITION);   /* where the body is drawn this frame */
+                if (d2 > 1e-8f && s_frame - o->upd_frame <= 4u) {
+                    a = ((q[0] - o->prev[0]) * (o->cur[0] - o->prev[0]) + (q[1] - o->prev[1]) * (o->cur[1] - o->prev[1]) +
+                         (q[2] - o->prev[2]) * (o->cur[2] - o->prev[2])) / d2;
+                    eye_body_frame = s_frame;
+                }
+            }
+            if (a >= 0.0f)
+                ;
+            else if (s_frame - eye_body_frame <= 3u)
+                a = 1.0f;                       /* the body at its update's place: the turn's end, the next turn waits */
+            if (a < 0.0f || eye_prev[0] * eye_cur[0] + eye_prev[1] * eye_cur[1] + eye_prev[2] * eye_cur[2] < 0.7f) {
+                /* standing still, a jump or a big turn: the game's own facing, and the next blend starts from it */
+                memcpy(eye_prev, r, sizeof eye_prev);
+                memcpy(eye_cur, r, sizeof eye_cur);
+                eye_pending = 0;
+                return;
+            }
+            if (a > 1.0f)
+                a = 1.0f;
+            memcpy(s_cam_shown, raw, sizeof raw);
+            for (k = 3; k < CAM_FLOATS; k++)
+                s_cam_shown[k] = eye_prev[k - 3] + (eye_cur[k - 3] - eye_prev[k - 3]) * a;
+            normalize3(s_cam_shown + 3);
+            d = s_cam_shown[6] * s_cam_shown[3] + s_cam_shown[7] * s_cam_shown[4] + s_cam_shown[8] * s_cam_shown[5];
+            for (k = 0; k < 3; k++)
+                s_cam_shown[6 + k] -= d * s_cam_shown[3 + k];
+            normalize3(s_cam_shown + 6);
+            memcpy(s_cam_raw, raw, sizeof raw);
+            memcpy(guest_floats(va), s_cam_shown, sizeof s_cam_shown);
+            s_cam_va = va;
+            s_cam_moved = 1;
+            if (++s_dbg_eye_turns % 1800u == 1u)
+                fprintf(stderr, "[INTERP] facing at the eyes blended: %u frames\n", s_dbg_eye_turns);
+        }
         return;
     }
     /* A cut in either part is a cut of the camera, until the next update: a
@@ -2306,6 +2383,64 @@ static void quarter_bounds_centre(uint32_t camera, uint32_t bounds)
     b[2] = -hy; b[3] = hy;
 }
 
+/* ---- the turn one frame ahead of the move (GitHub issue #51)
+ *
+ * At 60 fps the game runs an update every other frame. On the frame where the tick counter moves on, the camera at a
+ * player's eyes already has the update's turn (the control update ran) but is still at the last update's place, and
+ * the world is drawn as the last update left it; the move (the body, everything around it, the camera's place) shows
+ * only on the next frame. Standing still that is only a turn a frame early, but on the move each update drew a turn
+ * and then a move: on Regret's underwater elevators, turning while riding, the whole view swung 5 to 7 pixels one
+ * way and back every frame (measured with Smooth Motion and motion blur off: the view's angles changed on one
+ * frame, its place on the next). On such a frame the camera keeps the last frame's facing, so the turn and the move
+ * of an update show together a frame later; the game's own facing is put back after the draw. Only while the camera
+ * is moving: standing still the turn is not held back. */
+static uint32_t s_hold_va, s_hold_va2, s_hold_tick;
+static float s_hold_last[9];          /* the last frame's camera as the game made it: place, forward, up */
+static int s_hold_have, s_hold_on;
+static unsigned s_hold_still;         /* frames since the camera's place last changed */
+static float s_hold_raw[9], s_hold_shown[9];
+static unsigned s_dbg_turn_held;
+
+static void turn_hold(uint32_t camera, uint32_t camera2)
+{
+    float *c = guest_floats(camera);
+    uint32_t tick = MEM32(GAME_TICK_COUNTER);
+    int same_place = s_hold_have && camera == s_hold_va && dist2(c, s_hold_last) < 1e-8f;   /* remade each frame */
+    /* moving: the place changed one or two frames ago, at the last update */
+    int hold = same_place && s_hold_still <= 2 && tick != s_hold_tick && memcmp(c + 3, s_hold_last + 3, 6 * sizeof(float));
+    memcpy(s_hold_raw, c, sizeof s_hold_raw);
+    if (hold) {
+        memcpy(s_hold_shown, c, sizeof s_hold_shown);
+        memcpy(s_hold_shown + 3, s_hold_last + 3, 6 * sizeof(float));
+        memcpy(c, s_hold_shown, sizeof s_hold_shown);
+        s_hold_va2 = 0;
+        if (camera2 && camera2 != camera && camera2 >= 0x10000u && camera2 < GUEST_HIGH_END &&
+            !memcmp(guest_floats(camera2), s_hold_raw, sizeof s_hold_raw)) {
+            memcpy(guest_floats(camera2), s_hold_shown, sizeof s_hold_shown);
+            s_hold_va2 = camera2;
+        }
+        s_hold_on = 1;
+        if (++s_dbg_turn_held % 1800u == 1u)
+            fprintf(stderr, "[VIEW] turn held back to its move: %u frames\n", s_dbg_turn_held);
+    }
+    s_hold_still = s_hold_have && camera == s_hold_va && !same_place ? 1 : (same_place && s_hold_still < 1000u ? s_hold_still + 1 : 1000u);
+    memcpy(s_hold_last, s_hold_raw, sizeof s_hold_last);
+    s_hold_va = camera;
+    s_hold_tick = tick;
+    s_hold_have = 1;
+}
+
+static void turn_hold_end(void)   /* after the draw: the game's own facing back */
+{
+    if (!s_hold_on)
+        return;
+    s_hold_on = 0;
+    if (!memcmp(guest_floats(s_hold_va), s_hold_shown, sizeof s_hold_shown))
+        memcpy(guest_floats(s_hold_va), s_hold_raw, sizeof s_hold_raw);
+    if (s_hold_va2 && !memcmp(guest_floats(s_hold_va2), s_hold_shown, sizeof s_hold_shown))
+        memcpy(guest_floats(s_hold_va2), s_hold_raw, sizeof s_hold_raw);
+}
+
 void h2_interp_view_render(uint32_t camera, uint32_t camera2, uint32_t bounds)
 {
     int seated = 0;
@@ -2314,6 +2449,8 @@ void h2_interp_view_render(uint32_t camera, uint32_t camera2, uint32_t bounds)
     if (camera2 && camera2 != camera)
         quarter_window_centre(camera2);
     view_adjust(camera, camera2);   /* field of view (settings) */
+    if (camera >= 0x10000u && camera < GUEST_HIGH_END)
+        turn_hold(camera, camera2);
     if (camera >= 0x10000u && camera < GUEST_HIGH_END) {
         seated = blur_near_update(guest_floats(camera));
         {   /* GitHub issue #28: no motion blur while a scope is zoomed in. The game's own vertical field of view is
@@ -2693,6 +2830,7 @@ static void clip_note(void)
 void h2_interp_render_end(void)
 {
     phase_probe('E');
+    turn_hold_end();
     if (s_on <= 0) {
         if (s_on == 0 && !g_rclip_note[0])
             snprintf(g_rclip_note, sizeof g_rclip_note, "smoothing off (RECOMP_HALO2_INTERP not set)");
