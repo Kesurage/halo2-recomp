@@ -296,8 +296,12 @@ static void read_env_txt(const char *dir)
 }
 
 /* Test only (H2_VPAD=<file>): a virtual Xbox pad driven by lines read from that file (a FIFO): a, b, x, y, start,
- * back, up, down, left, right, lb, rb (a press), backstart (Back held, Start pressed). For testing the controller
+ * back, up, down, left, right, lb, rb (a press), backstart (Back held, Start pressed), backrs (Back held, right
+ * stick pressed). For testing the controller
  * path where there is no pad (WSL); the game and the settings menu see it as any pad. */
+/* The capture build (bugcapture_linux.c, -DH2_BUGCAPTURE=ON) takes Delete from the event, so a tap shorter than a
+ * frame still starts a capture; other builds have this empty one. */
+__attribute__((weak)) void h2cap_key_pressed(void) {}
 static SDL_Joystick *s_vpad;
 
 static void vpad_press(const int *buttons, int n)
@@ -328,6 +332,10 @@ static void *vpad_thread(void *path)
             if (!strcmp(line, "backstart")) {
                 int bs[2] = { SDL_GAMEPAD_BUTTON_BACK, SDL_GAMEPAD_BUTTON_START };
                 vpad_press(bs, 2);
+            }
+            if (!strcmp(line, "backrs")) {          /* the capture build's trigger (bugcapture_linux.c) */
+                int br[2] = { SDL_GAMEPAD_BUTTON_BACK, SDL_GAMEPAD_BUTTON_RIGHT_STICK };
+                vpad_press(br, 2);
             }
             for (i = 0; i < sizeof names / sizeof names[0]; i++)
                 if (!strcmp(line, names[i].name)) vpad_press(&names[i].b, 1);
@@ -467,6 +475,7 @@ int main(int argc, char **argv)
             give_window();      /* a new swapchain at the window's size */
             break;
         case SDL_EVENT_KEY_DOWN:
+            if (e.key.key == SDLK_DELETE && !e.key.repeat) h2cap_key_pressed();   /* the capture build: a tap counts */
             if (!e.key.repeat && (e.key.key == SDLK_F11 || (e.key.key == SDLK_RETURN && (e.key.mod & SDL_KMOD_ALT)))) {
                 toggle_fullscreen();
                 break;

@@ -48,9 +48,9 @@ extern int h2_mouse_live_rules(void);     /* h2_mouse.c */
 extern ptrdiff_t g_xbox_mem_offset;
 
 /* ---- the moments before Delete: frame times and input (h2cap_frame), the screen (gpu_present history) ---- */
-#define HIST_FRAMES 90                    /* 6 s at 60 presents a second, every 4th */
-#define HIST_EVERY 4
-#define HIST_W 400u
+#define HIST_FRAMES 180                   /* 6 s at 60 presents a second, every 2nd (2026-12-17: #32 ground movement) */
+#define HIST_EVERY 2
+#define HIST_W 960u
 #define TL_N 1800                         /* 30 s at 60 frames a second */
 typedef struct { double ms; WORD buttons; BYTE lt, rt; SHORT lx, ly, rx, ry; uint16_t keys; } TlEntry;
 static TlEntry s_tl[TL_N], s_tl_saved[TL_N];
@@ -93,8 +93,8 @@ static void timeline_save(void)
     s_tl_saved_n = s_tl_count;
 }
 
-#define CAP_PRESENTS 150
-#define CAP_PRESENT_W 480u
+#define CAP_PRESENTS 180
+#define CAP_PRESENT_W 960u
 
 enum { PH_IDLE, PH_PACK_ON, PH_PACK_OFF_WAIT, PH_PACK_OFF, PH_PRESENTS, PH_WRITING };
 static int s_phase = PH_IDLE, s_wait, s_del_was, s_pack_toggled;

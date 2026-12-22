@@ -1624,6 +1624,12 @@ static int d3d_readback_ex(uint32_t color_va, int present)
         publish_shared_present(sf);
     else
         s_shared_ok = 0;                            /* no async readback: the title reads it now */
+#ifdef H2_BUGCAPTURE   /* before the flip-readback skip below: the Linux game skips it on every flip */
+    if (present)
+        capstats_frame();
+    if (present)
+        h2cap_frame();                              /* Delete: the player bug capture's steps, once a flip */
+#endif
     {   /* A frame the window shows from the GPU is not copied back into guest memory: the Android
          * presenter only shows GPU images, and the per-flip copy and its waits cost the Moto G ~10 ms a
          * frame (17.0 -> 20.6 fps, 2026-12-11). VKR_NO_FLIP_READBACK=0 copies it again. */
@@ -1641,12 +1647,6 @@ static int d3d_readback_ex(uint32_t color_va, int present)
             goto done;
         }
     }
-#ifdef H2_BUGCAPTURE
-    if (present)
-        capstats_frame();
-    if (present)
-        h2cap_frame();                              /* Delete: the player bug capture's steps, once a flip */
-#endif
 #ifdef RECOMP_DEBUG_TOOLS
     /* VK-TODO: screenshots (halo2_screenshot_try_copy / _finalize take D3D11 objects) */
 #endif

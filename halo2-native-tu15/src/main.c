@@ -548,6 +548,9 @@ static void halo2_debug_unlock_setup(void)
 {
     const char *on = getenv("RECOMP_HALO2_UNLOCK_LEVELS");
     char root[MAX_PATH], data[MAX_PATH], dir[MAX_PATH];
+#ifdef H2_BUGCAPTURE
+    if (!on || !*on) on = "1";   /* the capture build: every level, to reach a bug quickly (=0 turns it off) */
+#endif
     if (!on || *on != '1')
         return;
     g_halo2_unlock_levels = 1;

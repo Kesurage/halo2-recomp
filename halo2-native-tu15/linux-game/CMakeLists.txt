@@ -128,6 +128,13 @@ target_include_directories(halo2 BEFORE PRIVATE ${H2_SERVER}/compat)
 target_include_directories(halo2 PRIVATE ${H2_ROOT}/src ${H2_RECOMP_DIR} ${XBOXRECOMP_DIR}/include ${XBOXRECOMP_DIR}/src
     ${XBOXRECOMP_DIR}/src/kernel ${XBOXRECOMP_DIR}/src/input ${H2_SERVER})
 target_compile_definitions(halo2 PRIVATE H2_LINUX_SERVER=1 H2_LINUX_GAME=1 H2_VULKAN=1 H2_APP=1)
+# the player test build with the Delete-key bug capture (bugcapture_linux.c; the Windows build_capture.cmd): never a release
+option(H2_BUGCAPTURE "Delete-key bug capture (a player test build)" OFF)
+if(H2_BUGCAPTURE)
+    target_sources(halo2 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/bugcapture_linux.c)
+    target_compile_definitions(halo2 PRIVATE H2_BUGCAPTURE=1)
+    target_compile_definitions(h2_vk PRIVATE H2_BUGCAPTURE=1)
+endif()
 target_compile_options(halo2 PRIVATE -Wno-deprecated-declarations -Wno-int-conversion -Wno-incompatible-pointer-types -Wno-pointer-sign)
 set_target_properties(halo2 PROPERTIES LINKER_LANGUAGE CXX
     BUILD_WITH_INSTALL_RPATH ON INSTALL_RPATH "$ORIGIN/lib;$ORIGIN")   # libSDL3.so.0 ships beside it

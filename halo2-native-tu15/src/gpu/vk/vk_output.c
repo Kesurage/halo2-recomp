@@ -580,14 +580,194 @@ void xbox_render_idle_tick(void)
 }
 #endif
 
+#ifdef H2_BUGCAPTURE
+/* ======================================================================== */
+/* the bug capture's pictures (linux-game bugcapture_linux.c, a test build)  */
+/* ======================================================================== */
+/* gpu_present.h's capture and history, as the Windows presenter keeps them: each wanted frame is blitted on the GPU to
+ * at most max_w across (the source divided by a whole number, as the Windows box scale), read back without waiting,
+ * and stored as BGRA when its batch is done. */
+typedef struct { uint8_t *bgra; uint32_t w, h, src_w, src_h; int route; uint64_t frame_id; double ms; } CapFrame;
+#define CAPV_SLOTS 6
+typedef struct { VkrImage *small; VkrReadback rb; int pending, hist, cap; uint32_t w, h, src_w, src_h;
+                 uint64_t frame_id; double ms; } CapSlot;
+static CapSlot s_cs[CAPV_SLOTS];
+static CapFrame *s_cap, *s_hist;
+static volatile int s_cap_want, s_cap_stored = -1, s_hist_frozen;
+static int s_cap_max, s_cap_taken, s_hist_n, s_hist_every = 4;
+static uint32_t s_cap_max_w = 480, s_hist_max_w = 400;
+static long long s_hist_pos;
+static unsigned s_present_no;
+
+static double cap_ms(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (double)t.tv_sec * 1000.0 + (double)t.tv_nsec / 1e6;
+}
+
+void gpu_present_capture_free(void);
+void gpu_present_capture_start(int frames, uint32_t max_w)
+{
+    if (frames <= 0 || __atomic_load_n(&s_cap_want, __ATOMIC_ACQUIRE)) return;
+    gpu_present_capture_free();
+    if (!(s_cap = (CapFrame *)calloc((size_t)frames, sizeof *s_cap))) return;
+    s_cap_max = frames;
+    s_cap_taken = 0;
+    s_cap_max_w = max_w ? max_w : 480;
+    __atomic_store_n(&s_cap_stored, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&s_cap_want, 1, __ATOMIC_RELEASE);
+}
+int gpu_present_capture_count(void) { return __atomic_load_n(&s_cap_stored, __ATOMIC_ACQUIRE); }
+int gpu_present_capture_frame(int i, const uint8_t **bgra, uint32_t *w, uint32_t *h, int *route,
+                              uint64_t *frame_id, double *ms, uint32_t *src_w, uint32_t *src_h)
+{
+    if (!s_cap || i < 0 || i >= gpu_present_capture_count() || !s_cap[i].bgra) return 0;
+    *bgra = s_cap[i].bgra; *w = s_cap[i].w; *h = s_cap[i].h; *route = s_cap[i].route;
+    *frame_id = s_cap[i].frame_id; *ms = s_cap[i].ms; *src_w = s_cap[i].src_w; *src_h = s_cap[i].src_h;
+    return 1;
+}
+void gpu_present_capture_free(void)
+{
+    int i;
+    if (__atomic_load_n(&s_cap_want, __ATOMIC_ACQUIRE)) return;    /* still recording */
+    if (s_cap) for (i = 0; i < s_cap_max; i++) free(s_cap[i].bgra);
+    free(s_cap);
+    s_cap = NULL;
+    s_cap_max = 0;
+    __atomic_store_n(&s_cap_stored, -1, __ATOMIC_RELEASE);
+}
+void gpu_present_history_start(int frames, int every, uint32_t max_w)
+{
+    if (frames <= 0 || s_hist) return;
+    if (!(s_hist = (CapFrame *)calloc((size_t)frames, sizeof *s_hist))) return;
+    s_hist_n = frames;
+    s_hist_every = every > 0 ? every : 1;
+    s_hist_max_w = max_w ? max_w : 400;
+    s_hist_pos = 0;
+}
+void gpu_present_history_freeze(int frozen) { __atomic_store_n(&s_hist_frozen, frozen ? 1 : 0, __ATOMIC_RELEASE); }
+int gpu_present_history_count(void) { return !s_hist ? 0 : (int)(s_hist_pos < s_hist_n ? s_hist_pos : s_hist_n); }
+int gpu_present_history_frame(int i, const uint8_t **bgra, uint32_t *w, uint32_t *h, int *route,
+                              uint64_t *frame_id, double *ms)
+{
+    int n = gpu_present_history_count();
+    CapFrame *cf;
+    if (i < 0 || i >= n) return 0;
+    cf = &s_hist[(s_hist_pos - n + i) % s_hist_n];
+    if (!cf->bgra) return 0;
+    *bgra = cf->bgra; *w = cf->w; *h = cf->h; *route = cf->route; *frame_id = cf->frame_id; *ms = cf->ms;
+    return 1;
+}
+
+static int cap_store(CapFrame *cf, const CapSlot *s, const uint8_t *px)
+{
+    uint32_t y;
+    uint8_t *b = (uint8_t *)malloc((size_t)s->w * s->h * 4);
+    if (!b) return 0;
+    for (y = 0; y < s->h; y++) memcpy(b + (size_t)y * s->w * 4, px + (size_t)y * s->rb.pitch, (size_t)s->w * 4);
+    cf->bgra = b; cf->w = s->w; cf->h = s->h; cf->src_w = s->src_w; cf->src_h = s->src_h;
+    cf->route = 0; cf->frame_id = s->frame_id; cf->ms = s->ms;
+    return 1;
+}
+
+/* the read-backs that are done: into the history ring and the capture */
+static void cap_drain(void)
+{
+    int i;
+    for (i = 0; i < CAPV_SLOTS; i++) {
+        CapSlot *s = &s_cs[i];
+        const uint8_t *px;
+        if (!s->pending || !(px = vkr_readback_map(&s->rb, 1))) continue;
+        if (s->hist && s_hist && !__atomic_load_n(&s_hist_frozen, __ATOMIC_ACQUIRE)) {
+            CapFrame *cf = &s_hist[s_hist_pos % s_hist_n];
+            free(cf->bgra);
+            cf->bgra = NULL;
+            if (cap_store(cf, s, px)) s_hist_pos++;
+        }
+        if (s->cap && s_cap) {
+            int n = __atomic_load_n(&s_cap_stored, __ATOMIC_ACQUIRE);
+            if (n >= 0 && n < s_cap_max && cap_store(&s_cap[n], s, px))
+                __atomic_store_n(&s_cap_stored, n + 1, __ATOMIC_RELEASE);
+        }
+        s->pending = 0;
+    }
+}
+
+static void cap_frame(VkrImage *img, uint32_t w, uint32_t h, uint64_t frame_id)
+{
+    int want_cap, want_hist, i;
+    uint32_t max_w, f, dw, dh;
+    CapSlot *s = NULL;
+    cap_drain();
+    s_present_no++;
+    want_cap = __atomic_load_n(&s_cap_want, __ATOMIC_ACQUIRE) && s_cap && s_cap_taken < s_cap_max;
+    want_hist = s_hist && !__atomic_load_n(&s_hist_frozen, __ATOMIC_ACQUIRE) && s_present_no % (unsigned)s_hist_every == 0;
+    if (!want_cap && !want_hist) return;
+    for (i = 0; i < CAPV_SLOTS && !s; i++) if (!s_cs[i].pending) s = &s_cs[i];
+    if (!s) return;                                 /* all still reading: this one is skipped */
+    max_w = want_cap ? s_cap_max_w : s_hist_max_w;
+    if (want_cap && want_hist && s_hist_max_w > max_w) max_w = s_hist_max_w;
+    f = (w + max_w - 1) / max_w;
+    if (f < 1) f = 1;
+    dw = w / f; dh = h / f;
+    if (!dw || !dh) return;
+    if (!s->small || s->small->w != dw || s->small->h != dh) {
+        if (s->small) vkr_image_release(s->small);
+        s->small = vkr_image_create(dw, dh, 1, 1, VK_FORMAT_B8G8R8A8_UNORM, VKR_IMG_COLOR | VKR_IMG_SAMPLED, 1);
+        if (!s->small) return;
+    }
+    if (!s->rb.buf || s->rb.size < (VkDeviceSize)dw * dh * 4) {
+        vkr_readback_free(&s->rb);
+        if (!vkr_readback_alloc(&s->rb, (VkDeviceSize)dw * dh * 4)) return;
+    }
+    vkr_end_pass();
+    vkr_image_blit(s->small, 0, 0, 0, (int32_t)dw, (int32_t)dh, img, 0, 0, 0, (int32_t)w, (int32_t)h, VK_FILTER_LINEAR);
+    vkr_readback_image(&s->rb, s->small, 0, 0, 0, 0, dw, dh);
+    s->w = dw; s->h = dh; s->src_w = w; s->src_h = h;
+    s->frame_id = frame_id;
+    s->ms = cap_ms();
+    s->hist = want_hist;
+    s->cap = want_cap;
+    s->pending = 1;
+    if (want_cap && ++s_cap_taken >= s_cap_max) __atomic_store_n(&s_cap_want, 0, __ATOMIC_RELEASE);
+}
+
+/* info.txt: the GPU, its driver and memory (the Windows build: d3d11_backend.c) */
+void h2cap_gpu_info(FILE *f)
+{
+    uint32_t i, dv = vkr.props.driverVersion;
+    VkDeviceSize dev = 0, host = 0;
+    if (!f) return;
+    fprintf(f, "gpu: %s (Vulkan %u.%u.%u, vendor 0x%04X device 0x%04X, driver 0x%08X", vkr.props.deviceName,
+            VK_VERSION_MAJOR(vkr.props.apiVersion), VK_VERSION_MINOR(vkr.props.apiVersion),
+            VK_VERSION_PATCH(vkr.props.apiVersion), vkr.props.vendorID, vkr.props.deviceID, dv);
+    if (vkr.props.vendorID == 0x10DE)               /* NVIDIA's own packing */
+        fprintf(f, " = %u.%u", (dv >> 22) & 0x3FF, (dv >> 14) & 0xFF);
+    else
+        fprintf(f, " = %u.%u.%u", VK_VERSION_MAJOR(dv), VK_VERSION_MINOR(dv), VK_VERSION_PATCH(dv));
+    fprintf(f, ")\r\n");
+    for (i = 0; i < vkr.mem.memoryHeapCount; i++) {
+        if (vkr.mem.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) dev += vkr.mem.memoryHeaps[i].size;
+        else host += vkr.mem.memoryHeaps[i].size;
+    }
+    fprintf(f, "video memory: %.2f GB device-local, %.2f GB host heaps, %u heaps; window %ux%u\r\n",
+            dev / 1073741824.0, host / 1073741824.0, vkr.mem.memoryHeapCount, s_sc_extent.width, s_sc_extent.height);
+}
+#endif
+
 int vkr_output_frame(VkrImage *img, uint32_t w, uint32_t h, uint64_t frame_id)
 {
-    (void)frame_id;
     if (!img || !w || !h) return 0;
     if (w > img->w) w = img->w;
     if (h > img->h) h = img->h;
     s_frames++;
     s_last_frame_ms = now_ms();
+#ifdef H2_BUGCAPTURE
+    cap_frame(img, w, h, frame_id);
+#else
+    (void)frame_id;
+#endif
     if (window_ready()) {
         if (present_window(img, w, h)) return 1;
     }
