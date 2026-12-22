@@ -656,6 +656,7 @@ struct Out {
 
 struct TagOut { std::string cls, name; uint32_t datum; NodeP node; const GNode *n; Fields fields; uint32_t size; };
 
+static const uint32_t MAP_VERSION = 2;      /* 2: simulation table in order */
 struct Builder {
     XboxGame &X;
     Map &V, &VS;
@@ -787,6 +788,16 @@ struct Builder {
                 if (v) { uint32_t i = v & 0xffffff; w32(p, i < S.size() ? string_id(S[i]) : 0); }
             }
         });
+    }
+
+    /* The object types a network game names by number (Simulation Definition Table). The host finds a type in it with a
+     * binary search on the tag's id, so it must be in id order, as in every shipped map; the ids are new here. Out of
+     * order, the types it misses are sent as "none" and no other machine can join the match. */
+    static void sort_simulation_table(const NodeP &scnr) {
+        auto it = scnr->blocks.find(0x3D8);
+        if (it != scnr->blocks.end())
+            std::stable_sort(it->second.begin(), it->second.end(),
+                             [](const NodeP &a, const NodeP &b) { return s32(a->data.data()) < s32(b->data.data()); });
     }
 
     /* ---- raw data */
@@ -1398,6 +1409,7 @@ struct Builder {
                 if (it != node->blocks.end()) for (size_t i = 0; i < it->second.size(); i++) vista_bitmap(n, it->second[i], (int)i);
             } else if (cls == "mode" || cls == "sbsp" || cls == "ltmp" || cls == "DECR" || cls == "scnr" || cls == "PRTM")
                 geom_convert(n, node, px);
+            if (cls == "scnr") sort_simulation_table(node);
         } else {
             node = read_tag(*n.map, *n.tag);
             remap(*n.map, node, px.fields);
@@ -1681,6 +1693,10 @@ struct Builder {
         uint32_t ld = out.add(lowdetail);
         Bytes b = write_map(tags, pairs, si, gi, name, scenario_name);
         w32(&b[0x154], lowdetail_n); w32(&b[0x158], ld); w32(&b[0x15c], (uint32_t)lowdetail.size());
+        /* the version of the built map, in the padding at the end: the checksum, which the players' games compare,
+         * then differs from the 1.2.4 maps, whose object numbers are not these */
+        if (r32(&b[b.size() - 4])) throw Fatal(4, "no room for the map version");
+        w32(&b[b.size() - 4], MAP_VERSION);
         w32(&b[0x2d0], 0); w32(&b[0x2d0], xor_checksum(b));
         return b;
     }
@@ -1815,7 +1831,7 @@ static const struct { const char *name, *sha1; } VISTA_FILES[] = {
     { "shared.map", "4b7d0918bf3eb597720c13502b4b1c722ff6df5b" },
     { "mainmenu.map", "8230517063a1fda858288155d523ce734481d285" },
 };
-static const char *const TESTED_SHA1[2] = { "f6e981e73a3e02a6e12864c3fda6dc763233d99c", "868ead7b33236718e068ffc41927eee3fd5a0553" };
+static const char *const TESTED_SHA1[2] = { "942edd3a8d0181fd5bf694d5d2245cc597feefb8", "def6ba79de03ce1d815816d6c34f46e73bc31801" };
 
 static bool write_file(const fs::path &p, const Bytes &b)
 {

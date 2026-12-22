@@ -1256,3 +1256,30 @@ patch(find("void sub_001898A0(void)\n{"),
       "      h2_keys_controls(esp + 0x18, ebp); }   /* MCC keys (hand hook, src/h2_keys.c) */\n"
       "    eax = MEM32(esi + 0x24);\n",
       "h2_keys_controls(esp + 0x18, ebp);")
+
+# 58. The game type sent to the other machines (sub_00080500): its switch on the mode (table 0x00080DA8) has two empty
+#     slots, 5 and 6, and the lifter stops at the first one (as in 2). Juggernaut and Territories (7, 8) were lifted as
+#     functions of their own and are reached; Assault's case, 0x00080A08, was not lifted at all: a host with a player on
+#     another machine froze in the lobby on every bomb game type.
+def _assault_word(at, nxt, call1, call2, off, first):
+    return (f"loc_{at:08X}: ;\n"
+            f"    edi = (uint32_t)(int32_t)SMEM16(esi + 0x{off:X});\n"
+            + ("    ebx = 0; /* xor self */\n" if first else "") +
+            "    _fa = (uint32_t)(edi) & 0xFFFFFFFFu; _fb = (uint32_t)(0x10000) & 0xFFFFFFFFu;\n"
+            "    _fas = (int32_t)(int32_t)(_fa); _fbs = (int32_t)(int32_t)(_fb); /* cmp edi, 0x10000 (32-bit) */\n"
+            f"    if (CMP_B(_fa, _fb)) goto loc_{nxt:08X}; /* jb: below (unsigned <) */\n"
+            "    PUSH32(esp, 0x10000);\n    PUSH32(esp, edi);\n    PUSH32(esp, 0x45FDAC);\n"
+            "    esi = esp + 0x1C;\n    MEM8(esp + 0x1C) = LO8(ebx);\n"
+            "    g_ebp = ebp; /* frame stays current across calls */\n    g_seh_ebp = ebp;\n"
+            f"    PUSH32(esp, 0x{call1:08X}u); RECOMP_ABI_CALL(0x000B86F0u, sub_000B86F0); /* call 0x000B86F0 */\n"
+            "    esi = MEM32(esp + 0x124);\n    esp = esp + 0xC;\n\n"
+            f"loc_{nxt:08X}: ;\n"
+            "    PUSH32(esp, 0x10);\n    edx = edi;\n    eax = ebp;\n"
+            "    g_ebp = ebp; /* frame stays current across calls */\n    g_seh_ebp = ebp;\n"
+            f"    PUSH32(esp, 0x{call2:08X}u); RECOMP_ABI_CALL(0x0019A110u, sub_0019A110); /* call 0x0019A110 */\n\n")
+p = find("MEM32(ecx * 4 + 0x80DA8)")
+patch(p, "    if (_jt == 0x00080C7Au) goto loc_00080C7A;\n    g_seh_ebp = ebp; RECOMP_ITAIL(_jt); return; }\n\nloc_00080A84: ;",
+      "    if (_jt == 0x00080C7Au) goto loc_00080C7A;\n    if (_jt == 0x00080A08u) goto loc_00080A08; /* slot 8, Assault (hand-extended) */\n"
+      "    g_seh_ebp = ebp; RECOMP_ITAIL(_jt); return; }\n\n"
+      + _assault_word(0x80A08, 0x80A3B, 0x80A31, 0x80A46, 0x108, True) + _assault_word(0x80A46, 0x80A77, 0x80A6D, 0x80A82, 0x10A, False)
+      + "    goto loc_00080A86; /* jmp 0x00080A86 */\n\nloc_00080A84: ;", "goto loc_00080A08;")
