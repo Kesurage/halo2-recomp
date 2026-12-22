@@ -695,6 +695,40 @@ static VkImageView get_texture(const Nv2aTexture *t, int cube, unsigned stage,
             s_st.tex_hires++;
         }
     }
+    if (!e->hires && !cube && ((t->width == 256 && t->height == 256 && layout.subresource[0][0].size == 65536u) ||
+                               (t->height == 71 && (t->width == 87 || t->width == 84) &&
+                                layout.subresource[0][0].size == 27264u))) {
+        /* a controller picture: drawn in the button prompts' style (btn_layout_build, part3.c) */
+        uint64_t bh = hash_bytes(snapshot + layout.subresource[0][0].offset, layout.subresource[0][0].size);
+        int profile = bh == BTN_PROFILE_HASH ? 1 : bh == BTN_LAYOUT_HASH ? 0 : bh == BTN_SIGNIN_S_HASH ? 2
+                    : bh == BTN_SIGNIN_DUKE_HASH ? 3 : -1;
+        static const char *const kind_name[4] = { "Button Layout", "Edit Profile", "join (Controller S)", "join (Duke)" };
+        if (profile >= 0) {
+            int st = btn_style_now();
+            VkrImage *btex;
+            VkImageView bsrv;
+            unsigned blevels;
+            e->btn_layout = (uint8_t)(st + 1);
+            e->btn_profile = (uint8_t)profile;
+            if (st && h2_btn_ready && !h2_btn_ready(st, profile)) {
+                e->btn_profile |= 0x80;     /* still being drawn: the game's picture till btn_layout_check swaps it */
+                s_btn_pending = 1;
+                if (h2_btn_prepare)
+                    h2_btn_prepare(st);
+            } else if (st && btn_layout_build(st, profile, &btex, &bsrv, &blevels)) {
+                e->orig_tex = e->tex;
+                e->orig_srv = e->srv;
+                e->orig_levels = e->uploaded_levels ? e->uploaded_levels : 1;
+                e->tex = btex;
+                e->srv = bsrv;
+                e->hires = 1;
+                e->lod_extra = 2;
+                e->view_levels = blevels;
+                s_st.tex_hires++;
+                fprintf(stderr, "[BUTTONS] %s picture drawn in style %d\n", kind_name[profile], st);
+            }
+        }
+    }
     /* G8B8 (water dudv maps) never takes a pack replacement: its bytes are signed offsets, which the upscaler
      * treated as colour, and the replacement would not be stored offset-binary (issue #13). */
     if (texpack_enabled() && layout.subresource[0][0].size && !e->hires && t->color != 0x28 && t->color != 0x17) {

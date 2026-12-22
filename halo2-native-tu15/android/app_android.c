@@ -62,6 +62,25 @@ static float s_wide_full = 1.0f, s_squeeze_full = 1.0f, s_cut_amount;
  * the bars fall outside the screen. The view follows the bars as they slide. Off: the settings menu (app_menu.c),
  * or RECOMP_HALO2_CUTSCENE_FILL=0. */
 extern int g_app_cutscene_fill;      /* app_menu.c: the menu's "Full-screen cutscenes" */
+/* The controller used last, for the button prompts' "Match device" (src/h2_buttons.c, issue #53; the PC's is in
+ * overrides/xinput_device.c): -1 none yet, 0 Xbox, 1 PlayStation 4, 2 Switch Pro, 4 PlayStation 5, 5 Joy-Con.
+ * Set from SDL2's controller type on each button press here. A handheld's built-in pad (Retroid, Odin) reports
+ * as an Xbox-style pad, so its prompts are Xbox unless the setting names a style. */
+volatile int32_t g_h2_input_kind = -1;
+static int32_t pad_kind_of(SDL_JoystickID id)
+{
+    SDL_GameController *gc = SDL_GameControllerFromInstanceID(id);
+    switch (gc ? SDL_GameControllerGetType(gc) : SDL_CONTROLLER_TYPE_UNKNOWN) {
+    case SDL_CONTROLLER_TYPE_PS3:
+    case SDL_CONTROLLER_TYPE_PS4: return 1;
+    case SDL_CONTROLLER_TYPE_PS5: return 4;
+    case SDL_CONTROLLER_TYPE_NINTENDO_SWITCH_PRO: return 2;
+    case SDL_CONTROLLER_TYPE_NINTENDO_SWITCH_JOYCON_LEFT:
+    case SDL_CONTROLLER_TYPE_NINTENDO_SWITCH_JOYCON_RIGHT:
+    case SDL_CONTROLLER_TYPE_NINTENDO_SWITCH_JOYCON_PAIR: return 5;
+    default: return 0;
+    }
+}
 void app_menu_frame(void);
 void app_menu_boot(void);
 void app_menu_request(void);
@@ -347,6 +366,8 @@ int SDL_main(int argc, char **argv)
             }
             if (e.type == SDL_KEYUP && e.key.keysym.scancode == SDL_SCANCODE_AC_BACK)
                 break;
+            if (e.type == SDL_CONTROLLERBUTTONDOWN)
+                g_h2_input_kind = pad_kind_of(e.cbutton.which);     /* button prompts: Match device */
             if (e.type == SDL_CONTROLLERBUTTONDOWN && e.cbutton.button == SDL_CONTROLLER_BUTTON_START) {
                 SDL_GameController *gc = SDL_GameControllerFromInstanceID(e.cbutton.which);
                 if (gc && SDL_GameControllerGetButton(gc, SDL_CONTROLLER_BUTTON_BACK)) {

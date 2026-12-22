@@ -193,6 +193,7 @@ static const unsigned long long TP_BYTES[TP_PARTS] = { ${_tp_bytes}};
     add_library(main SHARED ${H2_SERVER_SOURCES} ${CMAKE_CURRENT_SOURCE_DIR}/app_android.c ${CMAKE_CURRENT_SOURCE_DIR}/app_menu.c ${CMAKE_CURRENT_SOURCE_DIR}/app_touch.c
         ${CMAKE_CURRENT_SOURCE_DIR}/det_math.c
         ${CMAKE_CURRENT_SOURCE_DIR}/app_texpack.c
+        ${H2_ROOT}/src/h2_buttons.c ${H2_ROOT}/src/h2_button_layout.c   # button prompts (issue #53)
         ${LZMA_DIR}/7zArcIn.c ${LZMA_DIR}/7zBuf.c ${LZMA_DIR}/7zCrc.c ${LZMA_DIR}/7zCrcOpt.c ${LZMA_DIR}/7zDec.c
         ${LZMA_DIR}/7zStream.c ${LZMA_DIR}/7zAlloc.c ${LZMA_DIR}/7zFile.c ${LZMA_DIR}/LzmaDec.c ${LZMA_DIR}/Lzma2Dec.c
         ${LZMA_DIR}/CpuArch.c ${LZMA_DIR}/Bcj2.c ${LZMA_DIR}/Bra.c ${LZMA_DIR}/Bra86.c ${LZMA_DIR}/BraIA64.c ${LZMA_DIR}/Delta.c

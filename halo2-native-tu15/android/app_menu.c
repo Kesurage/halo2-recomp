@@ -127,8 +127,9 @@ static Setting s_set[S_ALL] = {
 static volatile int s_res_pending;              /* scale x100, 0 = none: made by app_menu_frame */
 static volatile int s_hires_pending;            /* 1 off, 2 on: made by app_menu_frame */
 static volatile int s_aniso_pending;            /* the anisotropic filter to set, 1 off .. 16 (app_menu_flip) */
+extern int g_h2_button_prompts;                 /* h2_buttons.c (Android too: issue #53) */
 #ifndef __ANDROID__
-extern int g_h2_draw_distance, g_h2_button_prompts;    /* h2_draw_distance.c, h2_buttons.c */
+extern int g_h2_draw_distance;                  /* h2_draw_distance.c */
 void h2_interp_set_enabled(int on);             /* h2_interp.c */
 void halo2_gpu_set_aniso(int level);            /* gpu/vk port part2.c: render thread */
 void linux_mouse_apply(int on, int sens, int invert);  /* linux-game/linux_mouse.c */
@@ -279,12 +280,12 @@ static void apply(int id, int boot)
         g_app_bot = v;
         if (!boot) fprintf(stderr, "[MENU] bot %s\n", v ? "on (drives this player)" : "off");
         break;
+    case S_PROMPTS: g_h2_button_prompts = v; break;     /* the next icon drawn is in the new style (h2_buttons.c) */
 #ifndef __ANDROID__
     case S_MOUSE: case S_MSENS: case S_MINV:
         linux_mouse_apply(s_set[S_MOUSE].value, s_set[S_MSENS].value, s_set[S_MINV].value);
         break;
     case S_DRAW: g_h2_draw_distance = v; break;
-    case S_PROMPTS: g_h2_button_prompts = v; break;
     case S_SMOOTH: h2_interp_set_enabled(v); break;
     case S_SPEAKERS: case S_REVERB: case S_VMASTER: case S_VMUSIC: case S_VDIALOGUE: case S_VEFFECTS: case S_VAMBIENT:
         if (!boot || id == S_VAMBIENT) {        /* at the start once, the last of them: every value read */
@@ -642,13 +643,18 @@ JNIEXPORT void JNICALL Java_org_halo2recomp_game_MainActivity_nativeShaderSkip(J
 /* "name=value,lo,hi,step;..." in menu order */
 JNIEXPORT jstring JNICALL Java_org_halo2recomp_game_MainActivity_nativeSettingsGet(JNIEnv *env, jclass c)
 {
-    char out[512];
+    char out[1024];
     size_t n = 0;
     int i;
     (void)c;
     out[0] = 0;
     for (i = 0; i < S_COUNT && n < sizeof out; i++) {
         if (i == S_BOT && !bot_row_shown()) continue;   /* a test row (bot_row_shown) */
+        if (i == S_TOUCH) {                             /* button prompts (issue #53): before the touch rows */
+            n += (size_t)snprintf(out + n, sizeof out - n, "%s=%d,%d,%d,%d;", s_set[S_PROMPTS].name,
+                                  s_set[S_PROMPTS].value, s_set[S_PROMPTS].lo, s_set[S_PROMPTS].hi, s_set[S_PROMPTS].step);
+            if (n >= sizeof out) break;
+        }
         n += (size_t)snprintf(out + n, sizeof out - n, "%s=%d,%d,%d,%d;", s_set[i].name, s_set[i].value,
                               s_set[i].lo, s_set[i].hi, s_set[i].step);
     }

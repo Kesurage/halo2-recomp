@@ -1793,6 +1793,7 @@ void texpack_set_etc(int on);  /* vk_tex_pack.c: VKR_AB_ETC test */
 
 static void d3d_flip(void)
 {
+    btn_layout_check();                     /* the controller pictures follow the prompt style (part3.c) */
     s_pipe.valid = 0;
     pump_live_settings();
     app_menu_flip();

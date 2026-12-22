@@ -101,9 +101,11 @@ void sub_0018A300_enter(void) {}
 
 /* h2_buttons.c (button prompts) and h2_draw_distance.c: the server draws no text and keeps the map's own model
  * distances, so the hooks in the generated code and h2_interp.c have nothing to do here (the games build the real files) */
-#if !defined(H2_APP) || defined(H2_ANDROID)   /* the Android builds don't build h2_buttons.c either */
+#if !defined(H2_APP)                           /* the Android app builds h2_buttons.c too (issue #53) */
 void h2_btn_char(uint32_t ch, uint32_t font) { (void)ch; (void)font; }
 void h2_btn_glyph(uint32_t buf, uint32_t hdr) { (void)buf; (void)hdr; }
+#endif
+#if !defined(H2_APP) || defined(H2_ANDROID)   /* the Android builds don't build h2_draw_distance.c */
 void h2_draw_distance_frame(void) {}
 #endif
 

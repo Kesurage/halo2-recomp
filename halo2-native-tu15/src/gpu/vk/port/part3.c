@@ -883,6 +883,7 @@ typedef struct {
     uint8_t cube, unsupported, indexed;
     uint8_t hires, lod_extra;       /* view is a texture-pack replacement (tex_pack.c) */
     uint8_t wide_kind;              /* widescreen handling, WIDE_* (wide_kind_of) */
+    uint8_t btn_layout, btn_profile;    /* a controller picture: the prompt style + 1 it was drawn in (btn_layout_check) */
     /* With a hi-res replacement: the game's own texture, kept for a stage
      * with alpha kill (upscaling and BC7 move alpha off exactly 0). */
     VkrImage *orig_tex;
@@ -1726,6 +1727,87 @@ static void discard_tex(Tex *e)
     }
     memset(&s_tex[last], 0, sizeof s_tex[last]);
     s_ntex = last;
+}
+
+/* The controller pictures in the button prompts' style (issue #29 on the PC's d3d11_backend.c; Android and Linux,
+ * issue #53): the Button Layout screen's Controller S (ui\\...\\player_profile\\button_config, DXT3 256x256) and the
+ * Edit Profile / player join screens' controller (edit_profile bitmap 0), known by the hash of their bytes, are
+ * drawn again by h2_button_layout.c (a DualShock 4, a DualSense, a Switch Pro Controller, Joy-Cons, key caps) at 4x.
+ * Weak: a build without h2_button_layout.c (the servers) keeps the game's pictures. */
+#define BTN_LAYOUT_HASH 0x31a557a50eb15e2dull
+#define BTN_PROFILE_HASH 0x97181fe1a9bfb937ull
+extern int h2_btn_style(void) __attribute__((weak));
+extern const uint8_t *h2_btn_layout_image(int style, int *size) __attribute__((weak));
+extern const uint8_t *h2_btn_profile_image(int style, int *size) __attribute__((weak));
+extern const uint8_t *h2_btn_signin_image(int style, int duke, int *w, int *h) __attribute__((weak));
+/* The player join screens' controllers (4way_multiplayer_signin\controller_signin bitmaps 1 and 2: a Controller S
+ * and a Duke, 87 x 71 and 84 x 71 linear A8R8G8B8), drawn by h2_btn_signin_image at 4x. */
+#define BTN_SIGNIN_S_HASH 0xc3770ca7a364c885ull
+#define BTN_SIGNIN_DUKE_HASH 0xb2685b7c33185710ull
+
+extern void h2_btn_prepare(int style) __attribute__((weak));     /* draws a style's pictures on a thread */
+extern int h2_btn_ready(int style, int kind) __attribute__((weak));
+static int s_btn_pending;       /* a cached picture waits for its drawing (Tex.btn_profile bit 7) */
+
+static int btn_style_now(void) { return h2_btn_style ? h2_btn_style() : 0; }
+
+/* kind: 0 Button Layout, 1 Edit Profile, 2 join screen Controller S, 3 join screen Duke */
+static int btn_layout_build(int style, int kind, VkrImage **otex, VkImageView *osrv, unsigned *olevels)
+{
+    int w = 0, h = 0;
+    unsigned levels = 0;
+    VkrImage *im;
+    const uint8_t *img = NULL;
+    if (kind >= 2)
+        img = h2_btn_signin_image ? h2_btn_signin_image(style, kind == 3, &w, &h) : NULL;
+    else if (h2_btn_layout_image && h2_btn_profile_image) {
+        img = kind ? h2_btn_profile_image(style, &w) : h2_btn_layout_image(style, &w);
+        h = w;
+    }
+    if (!img || w <= 0 || h <= 0)
+        return 0;
+    while (((w > h ? w : h) >> levels) > 0) levels++;
+    im = vkr_image_create((uint32_t)w, (uint32_t)h, levels, 1, VK_FORMAT_R8G8B8A8_UNORM,
+                          VKR_IMG_SAMPLED | VKR_IMG_COLOR, 1);
+    if (!im)
+        return 0;
+    vkr_image_upload(im, 0, 0, 0, 0, (uint32_t)w, (uint32_t)h, img, (uint32_t)w * 4);
+    vkr_image_gen_mips(im);
+    *otex = im;
+    *osrv = im->view;
+    *olevels = levels;
+    return 1;
+}
+
+/* At a flip: when the style changed, the pictures are made again on their next use. */
+static void btn_layout_check(void)
+{
+    static int seen = -1;
+    int st = btn_style_now(), i, n = 0;
+    if (st == seen) {
+        if (!s_btn_pending || !h2_btn_ready)
+            return;
+        s_btn_pending = 0;                  /* pictures whose drawing has finished: made again on their next use */
+        for (i = s_ntex - 1; i >= 0; --i)
+            if (s_tex[i].btn_layout && (s_tex[i].btn_profile & 0x80)) {
+                if (h2_btn_ready(st, s_tex[i].btn_profile & 3))
+                    discard_tex(&s_tex[i]);
+                else
+                    s_btn_pending = 1;
+            }
+        return;
+    }
+    seen = st;
+    s_btn_pending = 0;
+    if (st && h2_btn_prepare)
+        h2_btn_prepare(st);                 /* start drawing this style's pictures before a screen needs them */
+    for (i = s_ntex - 1; i >= 0; --i)
+        if (s_tex[i].btn_layout && s_tex[i].btn_layout != st + 1) {
+            discard_tex(&s_tex[i]);
+            n++;
+        }
+    if (n)
+        fprintf(stderr, "[BUTTONS] controller pictures: style %d, %d cached copy(ies) dropped\n", st, n);
 }
 
 static void tex_reload_for_pack(int on)

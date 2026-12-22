@@ -5864,22 +5864,38 @@ static void discard_tex(Tex *e)
 extern int h2_btn_style(void);
 extern const uint8_t *h2_btn_layout_image(int style, int *size);
 extern const uint8_t *h2_btn_profile_image(int style, int *size);
+/* The player join screens' controllers (ui\\...\\4way_multiplayer_signin\\controller_signin bitmaps 1 and 2: a
+ * Controller S and a Duke, 87 x 71 and 84 x 71 linear A8R8G8B8; issue #53): swapped the same way, at 4x. */
+#define BTN_SIGNIN_S_HASH 0xc3770ca7a364c885ull
+#define BTN_SIGNIN_DUKE_HASH 0xb2685b7c33185710ull
+extern const uint8_t *h2_btn_signin_image(int style, int duke, int *w, int *h);
+extern void h2_btn_prepare(int style);          /* draws a style's pictures on a thread */
+extern int h2_btn_ready(int style, int kind);
+static int s_btn_pending;       /* a cached picture waits for its drawing (Tex.btn_profile bit 7) */
 
-static int btn_layout_build(int style, int profile, ID3D11Texture2D **otex, ID3D11ShaderResourceView **osrv,
+/* kind: 0 Button Layout, 1 Edit Profile, 2 join screen Controller S, 3 join screen Duke */
+static int btn_layout_build(int style, int kind, ID3D11Texture2D **otex, ID3D11ShaderResourceView **osrv,
                             unsigned *olevels)
 {
     D3D11_TEXTURE2D_DESC td;
     D3D11_SHADER_RESOURCE_VIEW_DESC sd;
     ID3D11Texture2D *tex = NULL;
     ID3D11ShaderResourceView *srv = NULL;
-    int size;
-    const uint8_t *img = profile ? h2_btn_profile_image(style, &size) : h2_btn_layout_image(style, &size);
+    int w = 0, h = 0;
+    const uint8_t *img;
     unsigned levels = 0;
+    if (kind >= 2)
+        img = h2_btn_signin_image(style, kind == 3, &w, &h);
+    else {
+        img = kind ? h2_btn_profile_image(style, &w) : h2_btn_layout_image(style, &w);
+        h = w;
+    }
     if (!img || !s_dev)
         return 0;
-    while ((size >> levels) > 0) levels++;
+    while (((w > h ? w : h) >> levels) > 0) levels++;
     memset(&td, 0, sizeof td);
-    td.Width = td.Height = (UINT)size;
+    td.Width = (UINT)w;
+    td.Height = (UINT)h;
     td.MipLevels = 0;
     td.ArraySize = 1;
     td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -5897,7 +5913,7 @@ static int btn_layout_build(int style, int profile, ID3D11Texture2D **otex, ID3D
         ID3D11Texture2D_Release(tex);
         return 0;
     }
-    ID3D11DeviceContext_UpdateSubresource(s_ctx, (ID3D11Resource *)tex, 0, NULL, img, (UINT)size * 4, 0);
+    ID3D11DeviceContext_UpdateSubresource(s_ctx, (ID3D11Resource *)tex, 0, NULL, img, (UINT)w * 4, 0);
     ID3D11DeviceContext_GenerateMips(s_ctx, srv);
     *otex = tex;
     *osrv = srv;
@@ -5910,9 +5926,23 @@ static void btn_layout_check(void)
 {
     static int seen = -1;
     int st = h2_btn_style(), i, n = 0;
-    if (st == seen)
+    if (st == seen) {
+        if (!s_btn_pending)
+            return;
+        s_btn_pending = 0;                  /* pictures whose drawing has finished: made again on their next use */
+        for (i = s_ntex - 1; i >= 0; --i)
+            if (s_tex[i].btn_layout && (s_tex[i].btn_profile & 0x80)) {
+                if (h2_btn_ready(st, s_tex[i].btn_profile & 3))
+                    discard_tex(&s_tex[i]);
+                else
+                    s_btn_pending = 1;
+            }
         return;
+    }
     seen = st;
+    s_btn_pending = 0;
+    if (st)
+        h2_btn_prepare(st);                 /* start drawing this style's pictures before a screen needs them */
     for (i = s_ntex - 1; i >= 0; --i)
         if (s_tex[i].btn_layout && s_tex[i].btn_layout != st + 1) {
             discard_tex(&s_tex[i]);
@@ -7548,9 +7578,13 @@ static ID3D11ShaderResourceView *get_texture(const Nv2aTexture *t, int cube, uns
             s_st.tex_hires++;
         }
     }
-    if (!e->hires && t->width == 256 && t->height == 256 && !cube && layout.subresource[0][0].size == 65536u) {
-        uint64_t bh = hash_bytes(snapshot + layout.subresource[0][0].offset, 65536u);
-        int profile = bh == BTN_PROFILE_HASH ? 1 : bh == BTN_LAYOUT_HASH ? 0 : -1;
+    if (!e->hires && !cube && ((t->width == 256 && t->height == 256 && layout.subresource[0][0].size == 65536u) ||
+                               (t->height == 71 && (t->width == 87 || t->width == 84) &&
+                                layout.subresource[0][0].size == 27264u))) {
+        uint64_t bh = hash_bytes(snapshot + layout.subresource[0][0].offset, layout.subresource[0][0].size);
+        int profile = bh == BTN_PROFILE_HASH ? 1 : bh == BTN_LAYOUT_HASH ? 0 : bh == BTN_SIGNIN_S_HASH ? 2
+                    : bh == BTN_SIGNIN_DUKE_HASH ? 3 : -1;
+        static const char *const kind_name[4] = { "Button Layout", "Edit Profile", "join (Controller S)", "join (Duke)" };
         if (profile >= 0) {
         int st = h2_btn_style();
         ID3D11Texture2D *btex;
@@ -7558,7 +7592,11 @@ static ID3D11ShaderResourceView *get_texture(const Nv2aTexture *t, int cube, uns
         unsigned blevels;
         e->btn_layout = (uint8_t)(st + 1);
         e->btn_profile = (uint8_t)profile;
-        if (st && btn_layout_build(st, profile, &btex, &bsrv, &blevels)) {
+        if (st && !h2_btn_ready(st, profile)) {
+            e->btn_profile |= 0x80;         /* still being drawn: the game's picture till btn_layout_check swaps it */
+            s_btn_pending = 1;
+            h2_btn_prepare(st);
+        } else if (st && btn_layout_build(st, profile, &btex, &bsrv, &blevels)) {
             e->orig_tex = e->tex;
             e->orig_srv = e->srv;
             e->orig_levels = e->uploaded_levels ? e->uploaded_levels : 1;
@@ -7568,7 +7606,7 @@ static ID3D11ShaderResourceView *get_texture(const Nv2aTexture *t, int cube, uns
             e->lod_extra = 2;
             e->view_levels = blevels;
             s_st.tex_hires++;
-            fprintf(stderr, "[BUTTONS] %s picture drawn in style %d\n", profile ? "Edit Profile" : "Button Layout", st);
+            fprintf(stderr, "[BUTTONS] %s picture drawn in style %d\n", kind_name[profile], st);
         }
         }
     }

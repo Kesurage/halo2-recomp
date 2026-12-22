@@ -911,9 +911,73 @@ const uint8_t *h2_btn_layout_image(int st, int *size)
     return img;
 }
 
+/* The controller alone (no label lines or key caps) in s_cv for a style; its box of drawn pixels in bb (x0, y0,
+ * x1, y1). 0 when nothing was drawn. Called with the lock held. */
+static int draw_bare(int st, int bb[4])
+{
+    int x, y;
+    memset(s_cv, 0, (size_t)M * M * 4 * sizeof(float));
+    s_bare = 1;
+    if (st == ST_PS) draw_ps();
+    else if (st == ST_PS5) draw_ps5();
+    else if (st == ST_NIN) draw_nin();
+    else if (st == ST_JOY) draw_joy();
+    else draw_key();
+    s_bare = 0;
+    bb[0] = bb[1] = M; bb[2] = bb[3] = -1;
+    for (y = 0; y < M; y++)
+        for (x = 0; x < M; x++)
+            if (s_cv[((size_t)y * M + x) * 4 + 3] > 0.02f) {
+                if (x < bb[0]) bb[0] = x;
+                if (x > bb[2]) bb[2] = x;
+                if (y < bb[1]) bb[1] = y;
+                if (y > bb[3]) bb[3] = y;
+            }
+    return bb[2] >= bb[0];
+}
+
+/* s_cv's drawing (box bb) fitted into the box bx0, by0, bw, bh of a W x H RGBA8 image (straight alpha), centred,
+ * keeping its shape; 3x3 samples a pixel, a little brighter so it reads like the game's blueprint drawings. */
+static void fit_bare(const int bb[4], uint8_t *img, int W, int H, float bx0, float by0, float bw, float bh)
+{
+    int x, y;
+    float sw = (float)(bb[2] - bb[0] + 1), sh = (float)(bb[3] - bb[1] + 1);
+    float sc = bw / sw < bh / sh ? bw / sw : bh / sh;      /* output pixels per drawing pixel */
+    float ox = bx0 + (bw - sw * sc) * 0.5f, oy = by0 + (bh - sh * sc) * 0.5f;
+    for (y = 0; y < H; y++)
+        for (x = 0; x < W; x++) {
+            float acc[4] = { 0, 0, 0, 0 };
+            int i, j, c;
+            for (j = 0; j < 3; j++)
+                for (i = 0; i < 3; i++) {
+                    float sx = (x + (i + 0.5f) / 3 - ox) / sc + bb[0], sy = (y + (j + 0.5f) / 3 - oy) / sc + bb[1];
+                    int ix = (int)floorf(sx - 0.5f), iy = (int)floorf(sy - 0.5f), dx, dy;
+                    float fx = sx - 0.5f - ix, fy = sy - 0.5f - iy;
+                    for (dy = 0; dy < 2; dy++)
+                        for (dx = 0; dx < 2; dx++) {
+                            int px = ix + dx, py = iy + dy;
+                            float w = (dx ? fx : 1 - fx) * (dy ? fy : 1 - fy) / 9.0f;
+                            const float *q;
+                            if (px < 0 || py < 0 || px >= M || py >= M)
+                                continue;
+                            q = s_cv + ((size_t)py * M + px) * 4;
+                            for (c = 0; c < 3; c++)
+                                acc[c] += q[c] * q[3] * w;    /* premultiplied while filtering */
+                            acc[3] += q[3] * w;
+                        }
+                }
+            if (acc[3] > 0.0005f) {
+                uint8_t *o = img + ((size_t)y * W + x) * 4;
+                for (c = 0; c < 3; c++)
+                    o[c] = (uint8_t)(clampf(acc[c] / acc[3] * 1.25f + 0.03f, 0, 1) * 255 + 0.5f);
+                o[3] = (uint8_t)(clampf(acc[3], 0, 1) * 255 + 0.5f);
+            }
+        }
+}
+
 /* The Edit Profile screen's picture (edit_profile bitmap 0: a Controller S drawn in glowing lines, in the box
  * x 2-172, y 2-150 of 256 x 256): the same controller as the Button Layout picture without its lines, fitted into
- * that box and a little brighter, so it reads like the game's blueprint drawings. M x M RGBA8, straight alpha. */
+ * that box. M x M RGBA8, straight alpha. */
 static uint8_t *s_prof[ST_COUNT];
 
 const uint8_t *h2_btn_profile_image(int st, int *size)
@@ -926,58 +990,9 @@ const uint8_t *h2_btn_profile_image(int st, int *size)
     img = s_prof[st];
     if (!img && (s_cv || (s_cv = (float *)malloc((size_t)M * M * 4 * sizeof(float))))) {
         DWORD t0 = GetTickCount();
-        int x, y, x0 = M, y0 = M, x1 = -1, y1 = -1;
-        memset(s_cv, 0, (size_t)M * M * 4 * sizeof(float));
-        s_bare = 1;
-        if (st == ST_PS) draw_ps();
-        else if (st == ST_PS5) draw_ps5();
-        else if (st == ST_NIN) draw_nin();
-        else if (st == ST_JOY) draw_joy();
-        else draw_key();
-        s_bare = 0;
-        for (y = 0; y < M; y++)
-            for (x = 0; x < M; x++)
-                if (s_cv[((size_t)y * M + x) * 4 + 3] > 0.02f) {
-                    if (x < x0) x0 = x;
-                    if (x > x1) x1 = x;
-                    if (y < y0) y0 = y;
-                    if (y > y1) y1 = y;
-                }
-        if (x1 >= x0 && (img = (uint8_t *)calloc((size_t)M * M, 4)) != NULL) {
-            /* fit the drawing's box into the target box, centred, keeping its shape; 3x3 samples a pixel */
-            const float bx0 = 2.0f * K, by0 = 2.0f * K, bw = 170.0f * K, bh = 148.0f * K;
-            float sw = (float)(x1 - x0 + 1), sh = (float)(y1 - y0 + 1);
-            float sc = bw / sw < bh / sh ? bw / sw : bh / sh;      /* output pixels per drawing pixel */
-            float ox = bx0 + (bw - sw * sc) * 0.5f, oy = by0 + (bh - sh * sc) * 0.5f;
-            for (y = 0; y < M; y++)
-                for (x = 0; x < M; x++) {
-                    float acc[4] = { 0, 0, 0, 0 };
-                    int i, j, c;
-                    for (j = 0; j < 3; j++)
-                        for (i = 0; i < 3; i++) {
-                            float sx = (x + (i + 0.5f) / 3 - ox) / sc + x0, sy = (y + (j + 0.5f) / 3 - oy) / sc + y0;
-                            int ix = (int)floorf(sx - 0.5f), iy = (int)floorf(sy - 0.5f), dx, dy;
-                            float fx = sx - 0.5f - ix, fy = sy - 0.5f - iy;
-                            for (dy = 0; dy < 2; dy++)
-                                for (dx = 0; dx < 2; dx++) {
-                                    int px = ix + dx, py = iy + dy;
-                                    float w = (dx ? fx : 1 - fx) * (dy ? fy : 1 - fy) / 9.0f;
-                                    const float *q;
-                                    if (px < 0 || py < 0 || px >= M || py >= M)
-                                        continue;
-                                    q = s_cv + ((size_t)py * M + px) * 4;
-                                    for (c = 0; c < 3; c++)
-                                        acc[c] += q[c] * q[3] * w;    /* premultiplied while filtering */
-                                    acc[3] += q[3] * w;
-                                }
-                        }
-                    if (acc[3] > 0.0005f) {
-                        uint8_t *o = img + ((size_t)y * M + x) * 4;
-                        for (c = 0; c < 3; c++)
-                            o[c] = (uint8_t)(clampf(acc[c] / acc[3] * 1.25f + 0.03f, 0, 1) * 255 + 0.5f);
-                        o[3] = (uint8_t)(clampf(acc[3], 0, 1) * 255 + 0.5f);
-                    }
-                }
+        int bb[4];
+        if (draw_bare(st, bb) && (img = (uint8_t *)calloc((size_t)M * M, 4)) != NULL) {
+            fit_bare(bb, img, M, M, 2.0f * K, 2.0f * K, 170.0f * K, 148.0f * K);
             s_prof[st] = img;
         }
         fprintf(stderr, "[BUTTONS] profile picture for style %d drawn in %lu ms\n", st, GetTickCount() - t0);
@@ -986,11 +1001,122 @@ const uint8_t *h2_btn_profile_image(int st, int *size)
     return img;
 }
 
+/* The player join screens' controller (ui\...\4way_multiplayer_signin\controller_signin, issue #53; mainmenu only):
+ * bitmap 1, a Controller S (87 x 71 A8R8G8B8, the pad in x 4-83, y 4-67), and bitmap 2, a Duke (84 x 71, the pad
+ * in x 3-81, y 5-67), each a glowing blue outline over a dark body. Drawn at SIGN_K times their size: the style's
+ * controller fitted into the pad's box with a soft blue glow around it. Bitmap 0 (an outline with a question mark,
+ * no controller yet) keeps the game's picture. W x H RGBA8, straight alpha; NULL for the Xbox style. */
+#define SIGN_K 4
+static uint8_t *s_sign[2][ST_COUNT];
+
+const uint8_t *h2_btn_signin_image(int st, int duke, int *w, int *h)
+{
+    static const int box[2][6] = { { 87, 71, 4, 4, 79, 63 }, { 84, 71, 3, 5, 78, 62 } };   /* size, pad box */
+    const int *b = box[duke ? 1 : 0];
+    const int W = b[0] * SIGN_K, H = b[1] * SIGN_K;
+    uint8_t *img;
+    *w = W;
+    *h = H;
+    if (st <= ST_XBOX || st >= ST_COUNT)
+        return NULL;
+    lock();
+    img = s_sign[duke ? 1 : 0][st];
+    if (!img && (s_cv || (s_cv = (float *)malloc((size_t)M * M * 4 * sizeof(float))))) {
+        DWORD t0 = GetTickCount();
+        int bb[4];
+        float *glow = NULL, *tmp = NULL;
+        if (draw_bare(st, bb) && (img = (uint8_t *)calloc((size_t)W * H, 4)) != NULL &&
+            (glow = (float *)calloc((size_t)W * H, sizeof(float))) != NULL &&
+            (tmp = (float *)calloc((size_t)W * H, sizeof(float))) != NULL) {
+            int x, y, pass, r = SIGN_K;     /* glow: three box blurs of the drawing's alpha, about 2 game texels wide */
+            fit_bare(bb, img, W, H, (float)(b[2] * SIGN_K), (float)(b[3] * SIGN_K), (float)(b[4] * SIGN_K),
+                     (float)(b[5] * SIGN_K));
+            for (x = 0; x < W * H; x++)
+                glow[x] = img[x * 4 + 3] / 255.0f;
+            for (pass = 0; pass < 3; pass++) {
+                for (y = 0; y < H; y++) {                           /* across */
+                    float sum = 0;
+                    int n = 0;
+                    for (x = -r; x < W + r; x++) {
+                        if (x + r < W) { sum += glow[y * W + x + r]; n++; }
+                        if (x - r - 1 >= 0) { sum -= glow[y * W + x - r - 1]; n--; }
+                        if (x >= 0 && x < W) tmp[y * W + x] = sum / (2 * r + 1);
+                    }
+                }
+                for (x = 0; x < W; x++) {                           /* down */
+                    float sum = 0;
+                    for (y = -r; y < H + r; y++) {
+                        if (y + r < H) sum += tmp[(y + r) * W + x];
+                        if (y - r - 1 >= 0) sum -= tmp[(y - r - 1) * W + x];
+                        if (y >= 0 && y < H) glow[y * W + x] = sum / (2 * r + 1);
+                    }
+                }
+            }
+            for (x = 0; x < W * H; x++) {                           /* the drawing over the glow */
+                uint8_t *o = img + (size_t)x * 4;
+                float a = o[3] / 255.0f, g = clampf(glow[x] * 1.6f, 0, 1) * 0.85f;
+                float oa = a + g * (1 - a);
+                static const float gc[3] = { 0.30f, 0.62f, 1.0f };
+                int c;
+                if (oa <= 0.0005f)
+                    continue;
+                for (c = 0; c < 3; c++)
+                    o[c] = (uint8_t)(clampf((o[c] / 255.0f * a + gc[c] * g * (1 - a)) / oa, 0, 1) * 255 + 0.5f);
+                o[3] = (uint8_t)(clampf(oa, 0, 1) * 255 + 0.5f);
+            }
+            s_sign[duke ? 1 : 0][st] = img;
+        } else {
+            free(img);
+            img = NULL;
+        }
+        free(glow);
+        free(tmp);
+        fprintf(stderr, "[BUTTONS] join picture (%s) for style %d drawn in %lu ms\n", duke ? "Duke" : "Controller S", st,
+                GetTickCount() - t0);
+    }
+    LeaveCriticalSection(&s_lock);
+    return img;
+}
+
+/* The pictures take a few seconds to draw on a slow phone: drawn on a thread of their own as soon as the style is
+ * known (the renderers call h2_btn_prepare at a flip) and shown once h2_btn_ready says so; till then the game's own
+ * picture stays. kind: 0 Button Layout, 1 Edit Profile, 2 join Controller S, 3 join Duke. */
+static volatile LONG s_prep_style = -1;
+
+static DWORD WINAPI prep_thread(LPVOID arg)
+{
+    int st = (int)(intptr_t)arg, size, w, h;
+    h2_btn_layout_image(st, &size);
+    h2_btn_profile_image(st, &size);
+    h2_btn_signin_image(st, 0, &w, &h);
+    h2_btn_signin_image(st, 1, &w, &h);
+    return 0;
+}
+
+void h2_btn_prepare(int st)
+{
+    HANDLE t;
+    if (st <= ST_XBOX || st >= ST_COUNT || InterlockedExchange(&s_prep_style, st) == st)
+        return;
+    if ((t = CreateThread(NULL, 0, prep_thread, (LPVOID)(intptr_t)st, 0, NULL)) != NULL)
+        CloseHandle(t);
+}
+
+int h2_btn_ready(int st, int kind)
+{
+    if (st <= ST_XBOX || st >= ST_COUNT || kind < 0 || kind > 3)
+        return 1;
+    /* no lock: the drawing thread holds it for seconds; a pointer is stored once its picture is whole */
+    return *(void *volatile *)(kind == 0 ? (void **)&s_img[st] : kind == 1 ? (void **)&s_prof[st]
+                                         : (void **)&s_sign[kind - 2][st]) != NULL;
+}
+
 /* The keyboard picture shows the key map: drawn again when it changes (h2_buttons.c on a key map reload). */
 void h2_btn_layout_forget_keys(void)
 {
     lock();
     free(s_img[ST_KEY]);
     s_img[ST_KEY] = NULL;
+    InterlockedExchange(&s_prep_style, -1);     /* h2_btn_prepare draws it again */
     LeaveCriticalSection(&s_lock);
 }

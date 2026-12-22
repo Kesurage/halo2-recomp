@@ -368,6 +368,7 @@ public class MainActivity extends SDLActivity {
             case "bot": return "Bot";
             case "language": return "Language";
             case "public_server": return "Public server";
+            case "button_prompts": return "Button prompts";
             case "touch_controls": return "Touch controls";
             case "touch_opacity": return "Touch opacity";
             case "touch_size": return "Touch size";
@@ -398,6 +399,8 @@ public class MainActivity extends SDLActivity {
                     + "Double tap there to fire once; double tap and hold to keep firing.";
             case "language": return "The game's text and this menu. The menu changes at once, the game's text the next "
                     + "time the game starts. The voices are your disc's own.";
+            case "button_prompts": return "The buttons shown in the game's text. Match device follows the controller "
+                    + "you used last; Switch Pro and Joy-Con show Nintendo's letters by position (B bottom, A right).";
             case "public_server": return "Lists USA West Slayer, the public online server, in System Link's Available Games.";
             case "bot": return "Yes: the bot plays as you (moves, aims and fights by itself; your controls are ignored). "
                     + "No: you play. Changes right away.";
@@ -415,6 +418,11 @@ public class MainActivity extends SDLActivity {
                 return r.value >= 0 && r.value < names.length ? names[r.value] : "?";
             }
             case "fov": return r.value + "°" + (r.value == 70 ? tr(" (game's own)") : "");
+            case "button_prompts": {    /* h2_buttons.c's numbers; linux_menu.c's names */
+                final String[] names = { "Match device", "Xbox", "PlayStation 4", "Switch Pro", "Keyboard",
+                                         "PlayStation 5", "Joy-Con" };
+                return r.value >= 0 && r.value < names.length ? tr(names[r.value]) : "?";
+            }
             case "touch_opacity": case "touch_size": case "touch_look": return r.value + "%";
             default: return r.value != 0 ? tr("On") : tr("Off");
             }
@@ -525,7 +533,7 @@ public class MainActivity extends SDLActivity {
                 });
                 r.view = t;
                 rowsBox.addView(t);
-                if (!r.action && r.step > 0 && (r.hi - r.lo) / r.step >= 4) {
+                if (!r.action && r.step > 0 && (r.hi - r.lo) / r.step >= 4 && !r.key.equals("button_prompts")) {
                     /* a slider for the number settings (the user, 2026-12-15: stepping by taps was hard to set) */
                     android.widget.SeekBar bar = new android.widget.SeekBar(getContext());
                     bar.setMax((r.hi - r.lo) / r.step);
@@ -630,6 +638,12 @@ public class MainActivity extends SDLActivity {
             int v = r.value + dir * r.step;
             if (v > r.hi) v = r.lo;            /* wraps, so one button cycles a setting */
             if (v < r.lo) v = r.hi;
+            if (r.key.equals("button_prompts")) {  /* the menu's order (linux_menu.c PROMPT_ORDER), not the numbers' */
+                final int[] order = { 0, 1, 2, 5, 3, 6, 4 };
+                int at = 0;
+                for (int k = 0; k < order.length; k++) if (order[k] == r.value) at = k;
+                v = order[(at + dir + order.length) % order.length];
+            }
             if (v == r.value) return;
             r.value = v;
             nativeSettingSet(r.key, v);

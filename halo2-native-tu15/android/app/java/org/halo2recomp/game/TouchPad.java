@@ -21,6 +21,7 @@ final class TouchPad extends View {
     static native void nativeTouchPad(int buttons, int analog, int lx, int ly, boolean on);
     static native void nativeTouchLook(float dx, float dy);
     static native int nativeTouchInPlay();
+    static native int nativeBtnStyle();     /* app_touch.c: the game's button prompt style (h2_buttons.c) */
 
     /* the pad's wButtons */
     private static final int DPAD_UP = 0x1, DPAD_DOWN = 0x2, DPAD_LEFT = 0x4, DPAD_RIGHT = 0x8, START = 0x10,
@@ -50,6 +51,7 @@ final class TouchPad extends View {
     private final float mDensity;
     private boolean mEnabled = true, mAway, mInPlay, mLaidOut;
     private int mAlpha = 50, mSize = 100, mLook = 100;
+    private int mStyle;                 /* the prompts' style: the buttons show the same letters (face()) */
     private int mW, mH;
     private int mIl, mIt, mIr, mIb;     /* the safe area's insets (camera cut-out, system bars), px */
 
@@ -150,19 +152,21 @@ final class TouchPad extends View {
     private void tick() {
         postDelayed(new Runnable() {
             @Override public void run() {
-                int on, alpha, size, look, play;
+                int on, alpha, size, look, play, style;
                 try {
                     on = MainActivity.nativeSettingValue("touch_controls");
                     alpha = MainActivity.nativeSettingValue("touch_opacity");
                     size = MainActivity.nativeSettingValue("touch_size");
                     look = MainActivity.nativeSettingValue("touch_look");
                     play = nativeTouchInPlay();
-                } catch (Throwable t) { on = -1; alpha = 50; size = 100; look = 100; play = 0; }
+                    style = nativeBtnStyle();
+                } catch (Throwable t) { on = -1; alpha = 50; size = 100; look = 100; play = 0; style = 0; }
                 boolean redraw = false;
                 if (on >= 0 && (on != 0) != mEnabled) { mEnabled = on != 0; releaseAll(); redraw = true; }
                 if (alpha > 0 && alpha != mAlpha) { mAlpha = alpha; redraw = true; }
                 if (size > 0 && size != mSize) { mSize = size; layout(); redraw = true; }
                 if (look > 0) mLook = look;
+                if (style != mStyle) { mStyle = style; redraw = true; }
                 if ((play != 0) != mInPlay) {
                     mInPlay = play != 0;
                     releaseAll();               /* a held button or stick does not carry into the other layout */
@@ -340,18 +344,55 @@ final class TouchPad extends View {
             c.drawCircle(b.cx, b.cy, b.pr, mEdge);
             mText.setColor(0xFFFFFF); mText.setAlpha(Math.min(255, a * 3 / 2));
             mSmall.setColor(0xFFFFFF); mSmall.setAlpha(Math.min(255, a * 3 / 2));
-            if (!b.letter.isEmpty() && !b.label.isEmpty()) {
+            String letter = face(b.letter), label = face(b.label);
+            if (!letter.isEmpty() && !label.isEmpty()) {
                 mText.setTextSize(b.pr * 0.62f);
-                c.drawText(b.letter, b.cx, b.cy + b.pr * 0.12f, mText);
+                c.drawText(letter, b.cx, b.cy + b.pr * 0.12f, mText);
                 mSmall.setTextSize(Math.max(9 * mDensity, b.pr * 0.30f));
-                c.drawText(b.label, b.cx, b.cy + b.pr * 0.55f, mSmall);
+                c.drawText(label, b.cx, b.cy + b.pr * 0.55f, mSmall);
             } else {
-                String t = b.letter.isEmpty() ? b.label : b.letter;
+                String t = letter.isEmpty() ? label : letter;
                 Paint p = b.letter.isEmpty() ? mSmall : mText;
                 p.setTextSize(b.letter.isEmpty() ? Math.max(9 * mDensity, b.pr * 0.42f) : b.pr * 0.8f);
                 Paint.FontMetrics fm = p.getFontMetrics();
                 c.drawText(t, b.cx, b.cy - (fm.ascent + fm.descent) / 2, p);
             }
+        }
+    }
+
+    /* a button's Xbox name in the prompts' style (h2_buttons.c's icons, issue #53): PlayStation's shapes and L2/R2,
+     * L3/R3, Options, Share/Create; Nintendo by position (the bottom button is B, the right A, the left Y, the top X),
+     * ZL/ZR, +, -. Keyboard prompts keep the Xbox names. The action labels (JUMP, PAUSE...) stay. */
+    private String face(String s) {
+        switch (mStyle) {
+        case 1: case 4:
+            switch (s) {
+            case "A": return "\u2715";
+            case "B": return "\u25CB";
+            case "X": return "\u25A1";
+            case "Y": return "\u25B3";
+            case "LT": return "L2";
+            case "RT": return "R2";
+            case "LS": return "L3";
+            case "RS": return "R3";
+            case "START": return "OPTIONS";
+            case "BACK": return mStyle == 4 ? "CREATE" : "SHARE";
+            default: return s;
+            }
+        case 2: case 5:
+            switch (s) {
+            case "A": return "B";
+            case "B": return "A";
+            case "X": return "Y";
+            case "Y": return "X";
+            case "LT": return "ZL";
+            case "RT": return "ZR";
+            case "START": return "+";
+            case "BACK": return "\u2212";
+            default: return s;
+            }
+        default:
+            return s;
         }
     }
 }

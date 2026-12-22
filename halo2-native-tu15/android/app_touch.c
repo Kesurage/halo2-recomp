@@ -91,3 +91,12 @@ JNIEXPORT jint JNICALL Java_org_halo2recomp_game_TouchPad_nativeTouchInPlay(JNIE
     (void)env; (void)c;
     return halo2_in_play();
 }
+
+/* the style the game's button prompts are drawn in (h2_buttons.c: 0 Xbox, 1 PlayStation 4, 2 Nintendo, 3 keyboard,
+ * 4 PlayStation 5, 5 Joy-Con): the on-screen buttons take the same letters (TouchPad.java, issue #53) */
+int h2_btn_style(void);
+JNIEXPORT jint JNICALL Java_org_halo2recomp_game_TouchPad_nativeBtnStyle(JNIEnv *env, jclass c)
+{
+    (void)env; (void)c;
+    return h2_btn_style();
+}
