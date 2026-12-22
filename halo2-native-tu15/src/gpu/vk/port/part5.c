@@ -1013,7 +1013,7 @@ static const char s_vsh_gs_glsl[] =
     "    if (hi - lo < 1.9 * splitinfo.y) {\n"
     /* a marker: about the middle of the triangle's longest edge (in the 640x480 screen's pixels), the quad's diagonal,
      * which both its triangles share; the middle of each triangle's own width split a rotated quad (a glow) in two */
-    "      float2 ma = v[0].p.xy / w0, mb = v[1].p.xy / w0, md = v[2].p.xy / w0, mk = float2(1.3333333, 1.0);\n"
+    "      vec2 ma = p[0].xy / w0, mb = p[1].xy / w0, md = p[2].xy / w0, mk = vec2(1.3333333, 1.0);\n"
     "      float lab = dot((ma - mb) * mk, (ma - mb) * mk), lbd = dot((mb - md) * mk, (mb - md) * mk), lda = dot((md - ma) * mk, (md - ma) * mk);\n"
     "      float mx = (lab >= lbd && lab >= lda) ? ma.x + mb.x : (lbd >= lda ? mb.x + md.x : md.x + ma.x);\n"
     "      float c = wideinfo.z > 0.5 ? mx * 0.5 * w0 : splitinfo.x * w0;\n"
