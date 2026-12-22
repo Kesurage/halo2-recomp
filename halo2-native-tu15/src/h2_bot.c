@@ -502,6 +502,9 @@ static int find_units(uint32_t *mine, uint32_t *leader, uint32_t *mine_idx, uint
         uint32_t g = MEM32(0x4F54F0), pidx = g ? MEM32(g + 0xC + BOT_PAD * 4) : NONE_IDX;   /* local user BOT_PAD */
         if (pidx != NONE_IDX && (pidx & 0xFFFF) < hw) {
             uint32_t e = data + (pidx & 0xFFFF) * size, idx = MEM32(e + 0x2C), obj = MEM16(e) ? object_ptr(idx) : 0;
+            /* multiplayer, its own player is there with no body: dead. The camera then follows someone else, and the
+             * nearest body took their place as "mine" (2026-12-20 CTF: a dead bot "had the flag" another carried) */
+            if (s_mp && MEM16(e) && !obj) return 0;
             if (obj) {
                 for (k = 0; k < n; k++) if (objs[k] == obj) break;
                 if (k < n) { best = obj; best_idx = idx; best_d = 0; }
@@ -649,12 +652,29 @@ static int los_of(uint32_t unit, DWORD now)
 }
 
 /* team games (see "team play"): the variant has teams; this bot's team (player record +0xC0) */
+static struct { DWORD t; uint8_t a, d; } s_btn_ring[128];   /* the last presses, for the drop log */
+static unsigned s_btn_ri;
 static int s_ob_mode, s_ob_carry;   /* objectives: the game type (OB_*), what it carries (1 flag, 2 ball, 3 bomb) */
 static DWORD s_ob_x;              /* hold X (pick it up) until 0.4 s after this */
 static int s_ob_urgent;           /* the objective comes before fights: move on it and shoot on the way */
 static float ob_bonus(int sl);
 static int s_team, s_tm_my = -1;
 static float s_tm_pk, s_tm_pd, s_tm_ak, s_tm_ad;   /* learned on this map: kills / deaths paired and alone */
+/* objective choices learned per map (user 2026-12-20: "make sure your rules are the foundation with them being able
+ * to learn and improvise their own strategy"). Each rule written from a test is one option of a few; the written one
+ * starts ahead (a head start of 3 tries, 2 good), the others are tried now and then, and whichever has done best on
+ * this map is used. Saved with the map memory ("obl" lines). */
+enum { OBL_ROUTE, OBL_HOME, OBL_GUARD, OBL_N };
+#define OBL_ARMS 3
+static const struct { const char *key; int arms, def; const char *name[OBL_ARMS]; } s_obl_def[OBL_N] = {
+    { "carry_route", 3, 1, { "straight (deaths cost nothing)", "round the deadly places", "far round the deadly places" } },
+    { "home_flag_out", 2, 0, { "hide near home", "go after our flag myself" } },
+    { "bomb_guard", 3, 1, { "guard from 4 m", "guard from 7 m", "guard from 11 m" } },
+};
+static int s_obl_ok[OBL_N][OBL_ARMS], s_obl_fail[OBL_N][OBL_ARMS];
+static int s_obl_route = 1, s_obl_home = -1, s_obl_guard = -1, s_obl_carry_ok;   /* this carry's / plant's options */
+static int obl_pick(int c);
+static void obl_result(int c, int a, int ok, const char *why);
 static void tm_match_end(void);
 static int tm_claimed(V3 p, float my_d, DWORD now);
 
@@ -2614,9 +2634,11 @@ static void nav_edge_fail(int a, int b)
 /* A* from node a to node b over links failed under 3 times (cost: length + 6 per failure); the route goes to s_route */
 #define ROUTE_MAX NAV_MAX   /* was 256: far route-map goals (270 from the Outskirts start) had no path (auto101) */
 static int16_t s_route[ROUTE_MAX];
-static int s_route_n, s_route_pos, s_route_a = -1, s_route_b = -1, s_route_used;
+static int s_route_n, s_route_pos, s_route_a = -1, s_route_b = -1, s_route_used, s_route_was;   /* was: used last tick */
 static V3 s_route_goal;
 static DWORD s_route_t, s_follow_route_until;
+static int s_nav_carry;   /* carrying the flag or bomb: routes go round the places it keeps dying (s_nav_pen) */
+static float s_nav_pen[NAV_MAX];
 static int nav_path(int a, int b)
 {
     static float g[NAV_MAX];
@@ -2626,6 +2648,21 @@ static int nav_path(int a, int b)
     int hn = 0, i, n, cur, steps = 0;
     V3 goal = v3(s_nav[b].x, s_nav[b].y, s_nav[b].z);
     for (i = 0; i < s_nav_n; i++) { g[i] = 1e30f; from[i] = -1; closed[i] = 0; }
+    if (s_nav_carry) {
+        /* 2026-12-20 4v4 CTF on Midship: every carry died in the middle, where the map memory had 28 deaths on one
+         * spot: a carrier has no gun, so each death near a point costs 3 (up to 40 a point; 1.5 and 15 still took the
+         * middle) */
+        int q;
+        for (i = 0; i < s_nav_n; i++) {
+            float pen = 0;
+            for (q = 0; q < s_spot_n; q++)
+                if (s_spots[q].kind == SPOT_DEATH && fabsf(s_spots[q].z - s_nav[i].z) < 2.0f &&
+                    dist2d(v3(s_spots[q].x, s_spots[q].y, 0), v3(s_nav[i].x, s_nav[i].y, 0)) < 3.0f) pen += 3.0f * s_spots[q].count;
+            /* scaled by the route option this carry tries (learned per map: 0, 1 or 2 times) */
+            pen *= (float)s_obl_route;
+            s_nav_pen[i] = pen < 40.0f * s_obl_route ? pen : 40.0f * s_obl_route;
+        }
+    }
     g[a] = 0; heap[hn] = (int16_t)a; key[hn++] = dist3d(v3(s_nav[a].x, s_nav[a].y, s_nav[a].z), goal);
     while (hn > 0) {
         /* pop the smallest key */
@@ -2659,7 +2696,10 @@ static int nav_path(int a, int b)
                 }
             }
             cost = g[cur] + dist3d(v3(s_nav[cur].x, s_nav[cur].y, s_nav[cur].z), v3(s_nav[nb].x, s_nav[nb].y, s_nav[nb].z)) +
-                   6.0f * s_nav[cur].fail[k];
+                   6.0f * s_nav[cur].fail[k] + (s_nav_carry ? s_nav_pen[nb] : 0.0f);
+            /* carrying: a steep step up (over 0.5 up, steeper than 1 in 2) is a jump someone made; a ramp is surer
+             * (2026-12-20 Midship: carriers kept trying the jumps up to the blue flag and died at their foot) */
+            if (s_nav_carry && s_nav[nb].z - s_nav[cur].z > 0.5f && s_nav[nb].z - s_nav[cur].z > 0.5f * dist2d(v3(s_nav[cur].x, s_nav[cur].y, 0), v3(s_nav[nb].x, s_nav[nb].y, 0))) cost += 20.0f * s_obl_route;
             if (cost < g[nb] && hn < NAV_MAX * NAV_NB) {
                 int c2 = hn;
                 g[nb] = cost; from[nb] = (int16_t)cur;
@@ -3119,6 +3159,7 @@ static void chal_map_reset(void)
     memset(s_wrec_k, 0, sizeof s_wrec_k); memset(s_wrec_d, 0, sizeof s_wrec_d);
     s_wsp_n = 0;
     s_tm_pk = s_tm_pd = s_tm_ak = s_tm_ad = 0;
+    memset(s_obl_ok, 0, sizeof s_obl_ok); memset(s_obl_fail, 0, sizeof s_obl_fail);
 }
 static void chal_write(FILE *f)
 {
@@ -3128,6 +3169,12 @@ static void chal_write(FILE *f)
                                           s_wsp[i].at.z, s_wsp[i].count, s_wsp[i].resp);
     for (i = 0; i < s_botset_n; i++) fprintf(f, "bot %s\n", s_botset[i]);
     if (s_tm_pk + s_tm_pd + s_tm_ak + s_tm_ad > 0.05f) fprintf(f, "team %.2f %.2f %.2f %.2f\n", s_tm_pk, s_tm_pd, s_tm_ak, s_tm_ad);
+    for (i = 0; i < OBL_N; i++) {
+        int a, n = 0;
+        for (a = 0; a < OBL_ARMS; a++) n += s_obl_ok[i][a] + s_obl_fail[i][a];
+        if (n) fprintf(f, "obl %s %d %d %d %d %d %d\n", s_obl_def[i].key, s_obl_ok[i][0], s_obl_fail[i][0], s_obl_ok[i][1],
+                       s_obl_fail[i][1], s_obl_ok[i][2], s_obl_fail[i][2]);
+    }
 }
 static WSpot *wsp_find(int k, V3 at, int add)
 {
@@ -3155,6 +3202,18 @@ static int chal_line(const char *line, int merge)
             if (r > 0 && (w->resp <= 0 || !merge)) w->resp = r;
         }
         return 1;
+    }
+    {
+        int o[6], j, tot = 0, have = 0;
+        if (sscanf(line, "obl %31s %d %d %d %d %d %d", key, &o[0], &o[1], &o[2], &o[3], &o[4], &o[5]) == 7) {
+            for (k = 0; k < OBL_N && strcmp(key, s_obl_def[k].key); k++) {}
+            if (k < OBL_N) {
+                for (j = 0; j < OBL_ARMS; j++) { tot += o[j * 2] + o[j * 2 + 1]; have += s_obl_ok[k][j] + s_obl_fail[k][j]; }
+                if (!merge || tot > have)   /* another bot's file: the one with more tries */
+                    for (j = 0; j < OBL_ARMS; j++) { s_obl_ok[k][j] = o[j * 2]; s_obl_fail[k][j] = o[j * 2 + 1]; }
+            }
+            return 1;
+        }
     }
     if (sscanf(line, "team %f %f %f %f", &a, &b, &x, &y) == 4) {   /* team play: kills/deaths paired, alone */
         if (!merge || a + b + x + y > s_tm_pk + s_tm_pd + s_tm_ak + s_tm_ad) { s_tm_pk = a; s_tm_pd = b; s_tm_ak = x; s_tm_ad = y; }
@@ -3441,6 +3500,7 @@ TBoard g_h2_tboard;
 extern TBoard g_h2_tboard;
 #endif
 enum { TS_EVEN, TS_AHEAD, TS_BEHIND };
+static int s_tm_rank;   /* its place among this team's bots here (0 first) */
 static int s_tm_last, s_tm_state = TS_EVEN, s_tm_role = -1, s_tm_act = TA_NONE, s_tm_partner = -1, s_trade_slot = -1;
 static int s_tm_mates, s_tm_alive, s_tm_hold = -1;
 static DWORD s_trade_t, s_tm_goal_t;
@@ -3559,6 +3619,7 @@ static void tm_tick(V3 me, uint32_t mine_idx, int tgt_slot, float shield, DWORD 
         nbots++;
     }
     s_tm_role = rank == 0 ? TR_POWER : rank == 2 ? TR_SLAYER : TR_SUPPORT;
+    s_tm_rank = rank;
     if (s_tm_role != said_role) {
         said_role = s_tm_role;
         bot_log("[BOT] team: %d bot(s) on my team here; my role: %s\n", nbots, s_tr_names[s_tm_role]);
@@ -4165,11 +4226,14 @@ static int ob_slot_of(uint32_t u)
 static void ob_scan(uint32_t mine_idx, DWORD now)
 {
     static DWORD t;
+    DWORD gap;
     static uint32_t seen_idx[6];
     static int seen_team[6];
+    static DWORD seen_t[6];
     uint32_t size, hw, data, i;
     int n = 0, carry = 0, flags = 0, balls = 0, bombs = 0;
     if (now - t < 300) return;
+    gap = now - t;
     t = now;
     if (!pool(0x4ECBD0, &size, &hw, &data)) return;
     for (i = 0; i < hw && n < 6; i++) {
@@ -4192,21 +4256,60 @@ static void ob_scan(uint32_t mine_idx, DWORD now)
         if (kind == 1) flags++; else if (kind == 2) balls++; else bombs++;
         it->team = -1;
         if (kind != 2) {
-            for (k = 0; k < 6; k++) if (seen_idx[k] == it->idx) { it->team = seen_team[k]; break; }
+            for (k = 0; k < 6; k++) if (seen_idx[k] == it->idx) { it->team = seen_team[k]; seen_t[k] = now; break; }
             if (it->team < 0) {
                 int z = -1, j;
                 float bd = 4.0f;
+                if (kind == 1 && it->slot >= 0 && s_team && tm_slot_team(it->slot) >= 0) {
+                    /* first seen carried: nobody carries their own flag, so it is the other team's (2026-12-20: a
+                     * flag first seen in a carrier's hands by its owner's base was taken for the base's) */
+                    for (j = 0; j < s_ob_nz; j++) if (s_ob_z[j].type == 0 && s_ob_z[j].team != tm_slot_team(it->slot)) { z = j; break; }
+                } else
                 for (j = 0; j < s_ob_nz; j++)
                     if (s_ob_z[j].type == (kind == 1 ? 0 : 2) && dist3d(s_ob_z[j].c, it->at) < bd) { bd = dist3d(s_ob_z[j].c, it->at); z = j; }
                 if (z >= 0) {
                     it->team = s_ob_z[z].team;
-                    for (k = 0; k < 6; k++) if (!seen_idx[k] || k == 5) { seen_idx[k] = it->idx; seen_team[k] = it->team; break; }
+                    bot_log("[BOT] objectives: the %s at %.1f %.1f %.1f is team %d's (my team %d)\n", kind == 1 ? "flag" : "bomb", it->at.x, it->at.y, it->at.z, it->team, s_tm_my);
+                    /* the entry seen longest ago (2026-12-20: once 6 were used, each new one went to the last entry and
+                     * the two live flags took turns there, labelled again every 0.3 s) */
+                    int old = 0;
+                    for (k = 1; k < 6; k++) if (!seen_idx[k] || (seen_idx[old] && seen_t[k] < seen_t[old])) { old = k; if (!seen_idx[k]) break; }
+                    seen_idx[old] = it->idx; seen_team[old] = it->team; seen_t[old] = now;
                 }
             }
         }
     }
     s_ob_ni = n;
+    if (s_ob_carry == 1 && !carry && s_ob_mode == OB_CTF) {   /* lost it at our own flag: a capture (the CTF score can't be read) */
+        int home = ob_point(0, s_tm_my);
+        /* not after a gap: a death is only seen at the respawn, often near our flag (2026-12-20: 4 of 6 "captures"
+         * were deaths) */
+        if (home >= 0 && gap < 1500 && dist3d(s_tm_me, s_ob_z[home].c) < 4.0f) {
+            bot_log("[BOT] objectives: captured their flag (%.1f from our flag)\n", dist3d(s_tm_me, s_ob_z[home].c));
+            s_obl_carry_ok = 1;
+        }
+    }
+    if (gap > 1500 && s_obl_guard >= 0) { obl_result(OBL_GUARD, s_obl_guard, 0, "I died while it was planted"); s_obl_guard = -1; }
+    if (carry && !s_ob_carry && carry != 2) { s_obl_carry_ok = 0; s_obl_home = -1; s_obl_route = obl_pick(OBL_ROUTE); }
+    if (!carry && s_ob_carry && s_ob_carry != 2) {
+        const char *why = s_obl_carry_ok ? (s_ob_carry == 1 ? "captured" : "got it onto their plant spot") : gap > 1500 ? "died carrying it" : "lost it on the way";
+        obl_result(OBL_ROUTE, s_obl_route, s_obl_carry_ok, why);
+        if (s_obl_home >= 0) obl_result(OBL_HOME, s_obl_home, s_obl_carry_ok, why);
+        s_obl_home = -1; s_obl_route = 1;
+    }
     if (carry != s_ob_carry) bot_log("[BOT] objectives: %s the %s\n", carry ? "I have" : "I no longer have", carry == 1 || s_ob_carry == 1 ? "flag" : carry == 2 || s_ob_carry == 2 ? "ball" : "bomb");
+    if (!carry && s_ob_carry) {   /* 2026-12-20: why it was dropped */
+        char b[400]; int o = 0, j, alive = mine_idx != NONE_IDX && object_ptr(mine_idx);
+        for (j = 1; j <= 128 && o < 360; j++) {
+            unsigned r = (s_btn_ri - j) & 127;
+            if (!s_btn_ring[r].t || now - s_btn_ring[r].t > 2000) break;
+            if (j == 1 || s_btn_ring[r].a != s_btn_ring[(r + 1) & 127].a || s_btn_ring[r].d != s_btn_ring[(r + 1) & 127].d) o += snprintf(b + o, sizeof b - o, " -%lums:%02X/%02X", (unsigned long)(now - s_btn_ring[r].t), s_btn_ring[r].a, s_btn_ring[r].d);
+        }
+        b[o] = 0;
+        for (j = 0; j < n; j++) if (s_ob_it[j].kind == s_ob_carry)
+            bot_log("[BOT] objectives: drop check: it is now at %.1f %.1f %.1f, carrier slot %d; me %s; buttons (analog/digital) changes in the last 2 s, newest first:%s\n",
+                    s_ob_it[j].at.x, s_ob_it[j].at.y, s_ob_it[j].at.z, s_ob_it[j].slot, alive ? "alive" : "dead", o ? b : " none");
+    }
     s_ob_carry = carry;
     if (carry) s_ob_x = 0;   /* got it: X again would drop it */
     {
@@ -4215,6 +4318,7 @@ static void ob_scan(uint32_t mine_idx, DWORD now)
         if (mode != s_ob_mode) {
             bot_log("[BOT] objectives: the game is %s\n", s_ob_names[mode]);
             s_ob_mode = mode; s_ob_hill = s_ob_terr = -1;
+            s_obl_guard = s_obl_home = -1; s_obl_route = 1;   /* a new game: nothing to score from the last one */
         }
     }
 }
@@ -4374,6 +4478,51 @@ static void ob_terr_watch(V3 me, int z, DWORD now)
         in_t = now; sc0 = sc;
     }
 }
+/* carrying: 6 s without getting 1.5 nearer home or 4 away from where it was (a side route first goes round) is a route link it can't walk
+ * (2026-12-20 Midship: the learned way up to the blue flag went through points left by jumps; carriers paced at the
+ * ramp's foot 10-25 s, too busy to count as stuck, and died there): charge the link it is on and hop */
+/* the option to use: the best average so far (the written rule starts at 2 good of 3, the others 1 of 2) plus a
+ * bonus for options tried little, so a new idea gets its chance and a bad one is dropped */
+static int obl_pick(int c)
+{
+    int a, best = s_obl_def[c].def, n = 0;
+    float bs = -1;
+    for (a = 0; a < s_obl_def[c].arms; a++) n += s_obl_ok[c][a] + s_obl_fail[c][a];
+    for (a = 0; a < s_obl_def[c].arms; a++) {
+        int t = s_obl_ok[c][a] + s_obl_fail[c][a];
+        float po = a == s_obl_def[c].def ? 2.0f : 1.0f, pn = a == s_obl_def[c].def ? 3.0f : 2.0f;
+        float sc = (s_obl_ok[c][a] + po) / (t + pn) + 0.45f * sqrtf(logf((float)n + 2.0f) / (t + 1.0f)) + (rand() % 100) * 0.0005f;
+        if (sc > bs) { bs = sc; best = a; }
+    }
+    bot_log("[BOT] learn: %s: trying \"%s\" (%d good of %d on this map)\n", s_obl_def[c].key, s_obl_def[c].name[best],
+            s_obl_ok[c][best], s_obl_ok[c][best] + s_obl_fail[c][best]);
+    return best;
+}
+static void obl_result(int c, int a, int ok, const char *why)
+{
+    if (a < 0 || a >= s_obl_def[c].arms) return;
+    if (ok) s_obl_ok[c][a]++; else s_obl_fail[c][a]++;
+    s_mem_dirty = 1;
+    bot_log("[BOT] learn: %s: \"%s\" %s (%s): now %d good of %d\n", s_obl_def[c].key, s_obl_def[c].name[a], ok ? "worked" : "failed",
+            why, s_obl_ok[c][a], s_obl_ok[c][a] + s_obl_fail[c][a]);
+}
+static DWORD s_carry_best_t;
+static void ob_carry_watch(V3 me, V3 g, DWORD now)
+{
+    static float best;
+    static V3 last_g, at0;
+    float d = dist3d(me, g);
+    if (!s_carry_best_t || dist3d(g, last_g) > 3.0f || now - s_carry_best_t > 20000) { s_carry_best_t = now; best = d; last_g = g; at0 = me; return; }
+    if (d < best - 1.5f || dist2d(me, at0) > 4.0f) { best = d < best ? d : best; s_carry_best_t = now; at0 = me; return; }   /* nearer, or on the way round */
+    if (now - s_carry_best_t > 6000 && d > 3.0f) {
+        bot_log("[BOT] objectives: carrying, 6 s and no nearer (%.1f away)%s\n", d,
+                s_route_was && s_route_a >= 0 && s_route_b >= 0 ? ": the route link here doesn't work" : ": no route link to blame");
+        if (s_route_was && s_route_a >= 0 && s_route_b >= 0) nav_edge_fail(s_route_a, s_route_b);
+        s_route_n = 0;   /* plan again now */
+        s_jump_until = now + 250;
+        s_carry_best_t = now; best = d; at0 = me;
+    }
+}
 /* the objective's goal for this bot; 0: nothing to do for it now (slayer play) */
 static int ob_goal(V3 me, DWORD now, V3 *g)
 {
@@ -4388,11 +4537,29 @@ static int ob_goal(V3 me, DWORD now, V3 *g)
         ObItem *mine = s_team ? ob_item(1, s_tm_my) : NULL, *theirs = NULL;
         int i, home = ob_point(0, s_tm_my);
         for (i = 0; i < s_ob_ni; i++) if (s_ob_it[i].kind == 1 && s_ob_it[i].team != s_tm_my) theirs = &s_ob_it[i];
-        if (s_ob_carry == 1 && home >= 0) { *g = s_ob_z[home].c; k = 1; what = "bringing the flag home"; }
-        else if (mine && home >= 0 && dist3d(mine->at, s_ob_z[home].c) > 2.5f) {   /* our flag is out */
+        if (s_ob_carry == 1 && home >= 0 && mine && dist3d(mine->at, s_ob_z[home].c) > 2.5f && dist2d(me, s_ob_z[home].c) < 8.0f) {
+            /* home with theirs while ours is out: it can't score until ours is back (2026-12-20: a red carrier stood
+             * 12 s on its stand while blue carried red's flag, and died there): hide near by (dm_goal), teammates
+             * go for ours */
+            static DWORD said_hold;
+            if (s_obl_home < 0) s_obl_home = obl_pick(OBL_HOME);   /* the rule (hide) first; learned per map */
+            if (s_obl_home == 1) { *g = mine->at; k = 18; what = "home with their flag but ours is out: going after ours myself"; }
+            else {
+                if (now - said_hold > 10000) { said_hold = now; bot_log("[BOT] objectives: home with their flag but ours is out (at %.1f %.1f): hiding until it is back\n", mine->at.x, mine->at.y); }
+                s_nav_carry = 0; s_carry_best_t = 0;
+                return 0;
+            }
+        }
+        else if (s_ob_carry == 1 && home >= 0) { *g = s_ob_z[home].c; k = 1; what = "bringing the flag home"; }
+        else if (mine && home >= 0 && dist3d(mine->at, s_ob_z[home].c) > 2.5f &&
+                 /* our flag is out: the defender and one more go after it, or anyone close to it; the rest keep
+                  * attacking (2026-12-20 4v4: all four ran back for it and nobody ever pushed) */
+                 (s_tm_mates < 2 || s_tm_role == TR_SLAYER || s_tm_rank == 3 || dist2d(mine->at, me) < (mine->slot >= 0 ? 12.0f : 18.0f) ||
+                  /* a teammate has theirs: it can't score until ours is back, so everyone goes for ours */
+                  (theirs && theirs->slot >= 0 && !ob_enemy_slot(theirs->slot)))) {
             *g = mine->at; k = 2; what = mine->slot >= 0 ? "after the one with our flag" : "returning our flag";
         } else if (theirs && theirs->slot >= 0 && !ob_enemy_slot(theirs->slot)) {   /* a teammate has theirs: escort */
-            if (dist2d(theirs->at, me) > 6.0f) { *g = theirs->at; k = 3; what = "escorting our flag carrier"; }
+            if (dist2d(theirs->at, me) > 4.0f) { *g = theirs->at; k = 3; what = "escorting our flag carrier"; }   /* close: 6 left carriers alone in the middle */
         } else if (theirs && (s_tm_role != TR_SLAYER || s_tm_mates < 2)) {   /* attack */
             *g = theirs->at; k = 4; what = "going for their flag";
             if (dist2d(theirs->at, me) < 1.2f && fabsf(theirs->at.z - me.z) < 1.5f && theirs->slot < 0) s_ob_x = now;
@@ -4422,10 +4589,41 @@ static int ob_goal(V3 me, DWORD now, V3 *g)
         int i, plant = -1, ours = ob_point(3, s_tm_my);
         for (i = 0; i < s_ob_nz; i++) if (s_ob_z[i].type == 3 && s_ob_z[i].team != s_tm_my) plant = i;
         for (i = 0; i < s_ob_ni; i++) if (s_ob_it[i].kind == 3) { if (s_ob_it[i].team == s_tm_my || s_ob_it[i].slot == s_my_slot) mine = &s_ob_it[i]; else theirs = &s_ob_it[i]; }
-        if (s_ob_carry == 3 && plant >= 0) { *g = s_ob_z[plant].c; k = 10; what = "taking the bomb to their base"; }
+        {
+            int planted = mine && mine->slot < 0 && plant >= 0 && dist2d(mine->at, s_ob_z[plant].c) < 1.5f && fabsf(mine->at.z - s_ob_z[plant].c.z) < 1.5f;
+            if (!planted && s_obl_guard >= 0) { obl_result(OBL_GUARD, s_obl_guard, 1, "it went and I was alive"); s_obl_guard = -1; }
+        }
+        if (s_ob_carry == 3 && plant >= 0) {
+            ObZone *pz = &s_ob_z[plant];
+            /* on the plant spot: stand still while it arms (2026-12-20: the first carrier to get there was walked off it
+             * by the stuck-spot steering and "backing up" within seconds) */
+            /* the plant marker is a point (r 0): 0.9 off it for 30 s armed nothing (2026-12-20), so onto it first */
+            if (dist2d(me, pz->c) < (pz->r * 0.8f > 0.4f ? pz->r * 0.8f : 0.4f) && fabsf(me.z - pz->c.z) < 1.2f) {
+                static DWORD said_on;
+                *g = me; k = 10; what = "on their plant spot, arming the bomb";
+                s_obl_carry_ok = 1;
+                if (now - said_on > 8000) { said_on = now; bot_log("[BOT] objectives: on their plant spot at %.1f %.1f %.1f (marker %.1f %.1f %.1f): holding still\n", me.x, me.y, me.z, pz->c.x, pz->c.y, pz->c.z); }
+            } else if (dist2d(me, pz->c) < 3.0f && fabsf(me.z - pz->c.z) < 1.2f) {
+                *g = pz->c; k = 10; what = "stepping onto their plant spot";   /* close: straight on, no route points */
+                s_follow_route_until = 0;
+            } else { *g = pz->c; k = 10; what = "taking the bomb to their base"; }
+        }
         else if (theirs && theirs->slot >= 0 && ob_enemy_slot(theirs->slot)) { *g = theirs->at; k = 11; what = "after their bomb carrier"; }
         else if (mine && mine->slot >= 0 && !ob_enemy_slot(mine->slot)) {
             if (dist2d(mine->at, me) > 6.0f) { *g = mine->at; k = 12; what = "escorting our bomb carrier"; }
+        } else if (mine && mine->slot < 0 && plant >= 0 && dist2d(mine->at, s_ob_z[plant].c) < 1.5f && fabsf(mine->at.z - s_ob_z[plant].c.z) < 1.5f) {
+            /* planted on their spot: it goes off by itself (2026-12-20, the first plant: the team went back to pick it
+             * up and two died in the blast). Guard it from 7 away */
+            V3 pc = s_ob_z[plant].c;
+            float dx = me.x - pc.x, dy = me.y - pc.y, dd = sqrtf(dx * dx + dy * dy);
+            static const float gdist[3] = { 4.0f, 7.0f, 11.0f };   /* 7: the rule; learned per map */
+            float gd;
+            if (s_obl_guard < 0 && dd < 15.0f) s_obl_guard = obl_pick(OBL_GUARD);
+            gd = gdist[s_obl_guard >= 0 ? s_obl_guard : 1];
+            if (dd < gd - 1.0f) {
+                if (dd < 0.3f) { dx = 1; dy = 0; dd = 1; }
+                *g = v3(pc.x + dx / dd * gd, pc.y + dy / dd * gd, me.z); k = 17; what = "our bomb is planted: guarding it from outside the blast";
+            }
         } else if (mine && mine->slot < 0 && (s_tm_role != TR_SLAYER || s_tm_mates < 2)) {
             *g = mine->at; k = 13; what = "getting our bomb";
             if (dist2d(mine->at, me) < 1.2f && fabsf(mine->at.z - me.z) < 1.5f) s_ob_x = now;
@@ -4457,7 +4655,9 @@ static int ob_goal(V3 me, DWORD now, V3 *g)
     }
     /* 2026-12-19 first objective test: fights pulled every bot off the objective (it went to the goal only with no
      * enemy in view); carrying, taking it, or a hill: the objective first, shooting on the way */
-    s_ob_urgent = k == 1 || k == 2 || k == 4 || k == 6 || k == 7 || k == 10 || k == 13 || k == 15 || k == 16 || (s_ob_hide && s_ob_carry);
+    s_nav_carry = k == 1 || k == 10;
+    if (k == 1 || k == 10) ob_carry_watch(me, *g, now); else s_carry_best_t = 0;
+    s_ob_urgent = k == 17 || k == 18 || k == 1 || k == 2 || k == 4 || k == 6 || k == 7 || k == 10 || k == 13 || k == 15 || k == 16 || (s_ob_hide && s_ob_carry);
     if (k) {
         *g = ob_reach(me, *g, now);
         s_tm_goal = *g; s_tm_act = TA_OBJ;
@@ -5619,7 +5819,7 @@ static void bot_step(DWORD now)
     int mode;
 
     s_have_out = 0;
-    s_route_used = 0;
+    s_route_was = s_route_used; s_route_used = 0;
     if (s_mode <= BOT_OFF) return;
     s_mem_on = SET(S_MEMORY) != 0;
     mem_check_map(now);
@@ -5682,7 +5882,15 @@ static void bot_step(DWORD now)
     eye = in_vehicle ? v3_at(mine + 0x30) : cam;
     if (in_vehicle) eye.z += 0.3f;
     my_team = (int16_t)MEM16(mine + 0x138);
-    if (s_team) { int st = s_my_slot >= 0 ? tm_slot_team(s_my_slot) : -1; s_tm_my = st >= 0 ? st : my_team; }
+    if (s_team) {
+        int st = s_my_slot >= 0 ? tm_slot_team(s_my_slot) : -1, was = s_tm_my;
+        s_tm_my = st >= 0 ? st : my_team;
+        if (s_tm_my != was) {   /* 2026-12-20: CTF bots defended their own flag as "theirs" */
+            uint32_t g = MEM32(0x4F54F0);
+            bot_log("[BOT] team: I am on team %d (slot %d says %d, my body says %d, local player %08X)\n", s_tm_my, s_my_slot, st, my_team,
+                    g ? MEM32(g + 0xC + BOT_PAD * 4) : 0xFFFFFFFFu);
+        }
+    }
     /* where the weapon points: the unit's aim vector (+0x15C). The camera looks about 5 degrees higher (the
      * reticle sits below the screen's centre), so steering the camera onto a target shot under it. */
     {
@@ -6825,8 +7033,9 @@ static void bot_step(DWORD now)
                 if (nav_next(me, dest, now, &wp)) { dest = wp; s_route_used = 1; }
             }
             move.x = dest.x - me.x; move.y = dest.y - me.y;
-            moving = 1;
-            if (!target) { want_yaw = atan2f(move.y, move.x); facing_set = 1; }
+            /* there (an objective that says "stay here": a plant spot, a hill): standing still is not being stuck */
+            moving = move.x * move.x + move.y * move.y > 0.0625f;
+            if (!target && moving) { want_yaw = atan2f(move.y, move.x); facing_set = 1; }
         }
     } else if (s_leading && (mode == BOT_FOLLOW || mode == BOT_DEFEND) && !in_vehicle) {
         V3 dest;
@@ -7241,7 +7450,7 @@ static void bot_step(DWORD now)
                 s_retreat = 0;
                 if (now - said > 3000) { said = now; bot_log("[BOT] surrounded, no cover spot (%d near): fighting through\n", s_swarm_n); }
             }
-            if (!s_retreat && shield < cover_at && !finish) {
+            if (!s_retreat && shield < cover_at && !finish && !(s_ob_carry && s_ob_urgent)) {
                 s_retreat = 1;
                 bot_log("[BOT] shields %.2f body %.2f, enemy at %.1f (shield %.2f body %.2f): taking cover\n", shield, body,
                         threat->d, es, eb);
@@ -7256,6 +7465,7 @@ static void bot_step(DWORD now)
             if (shield > BACK_SHIELD && !s_alone) mem_spot(SPOT_COVER, me);   /* it hid here and came back: a good spot */
             bot_log("[BOT] shields %.2f: back in\n", shield);
         }
+        if (s_retreat && s_ob_carry && s_ob_urgent) s_retreat = 0;   /* carrying: no gun, and the way it came leads back to them */
         if (s_retreat) {
             /* the newest of its own past positions that is farther from the enemy than it is now */
             V3 to = me;
@@ -7568,6 +7778,25 @@ static void bot_step(DWORD now)
                             if (now - said > 4000) { said = now; bot_log("[BOT] a drop of under 5 at %.1f %.1f: stepping down\n", p.x, p.y); }
                         }
                     }
+                    if (!drop_ok && s_mp && !deep) {
+                        /* held up at the same opening for 12 s: try it (2026-12-20 CTF on Beaver Creek: all four bots
+                         * spent the match at a 2 m drop in front of the red base, the route's next point counted as
+                         * "up here", and never got the flag). A fall or death there goes in the map memory, which
+                         * keeps it off next time; a way down that works becomes route like any walk */
+                        static DWORD held_t, held_last;
+                        static V3 held_at;
+                        int k, bad = 0;
+                        if (!held_t || now - held_last > 3000 || dist2d(held_at, me) > 3.0f) { held_t = now; held_at = me; }
+                        held_last = now;
+                        for (k = 0; k < s_spot_n; k++)
+                            if (s_spots[k].kind == SPOT_FALL && dist2d(v3(s_spots[k].x, s_spots[k].y, 0), v3(p.x, p.y, 0)) < 3.0f &&
+                                s_spots[k].z < me.z + 1.0f) bad = 1;
+                        if (!bad && now - held_t > 12000) {
+                            static DWORD said;
+                            drop_ok = 1;
+                            if (now - said > 4000) { said = now; bot_log("[BOT] held up at this opening for %lu s: trying the drop at %.1f %.1f (a fall here is remembered)\n", (unsigned long)((now - held_t) / 1000), p.x, p.y); }
+                        }
+                    }
                     if (!drop_ok) {
                         s_lead_blocked_t = now; s_hole_stop_t = now;
                         s_out_stick[0] = s_out_stick[1] = 0;
@@ -7782,7 +8011,12 @@ static void bot_step(DWORD now)
     if (hold_x) s_out_analog |= 4;                          /* X held: get in / out of a vehicle */
     /* carrying the flag, ball or bomb: it reads as an empty weapon, and the reload (X) or switch (Y) taps dropped it
      * 0.3 s after each pick-up; a grenade (left trigger) drops it too (2026-12-19 assault tests) */
-    if (s_ob_carry) s_out_analog &= ~(4u | 8u | 0x40u);
+    if (s_ob_carry) s_out_analog &= ~(4u | 8u | 0x40u | 0x80u);   /* 2026-12-20: and the trigger (held before every drop) */
+    /* about to pick it up (the scan sees a pick-up up to 0.3 s late): no X, Y or grenade either */
+    if (s_ob_x && now - s_ob_x < 1500) s_out_analog &= ~(8u | 0x40u);
+    {   /* 2026-12-20: what was pressed before a drop */
+        s_btn_ring[s_btn_ri & 127].t = now; s_btn_ring[s_btn_ri & 127].a = s_out_analog; s_btn_ring[s_btn_ri & 127].d = s_out_buttons; s_btn_ri++;
+    }
     s_have_out = 1;
 
     if (now - s_last_status > 5000) {
