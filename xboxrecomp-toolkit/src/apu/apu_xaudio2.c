@@ -494,6 +494,24 @@ int xa2_submit_samples(const int16_t *samples, int num_samples)
             break;
 
         g_xa2_fill = 0;
+        {   /* the first 90 s of sound as a level strip, 0.5 s a digit (2026-12-20: the intro movie's sound drops out
+             * on some starts): 0 silent, 1 under -54 dBFS ... 9 over -6 dBFS; one line each 10 s */
+            static char strip[24];
+            static int sn, lines, spk, sb;
+            if (g_xa2_heard && lines < 9) {
+                if (g_xa2_buf_peak > spk) spk = g_xa2_buf_peak;
+                if (++sb * XA2_BUF_SAMPLES >= XA2_SAMPLE_RATE / 2) {
+                    double db = xa2_dbfs(spk);
+                    strip[sn++] = spk < 8 ? '0' : (char)('1' + (db < -54 ? 0 : db >= -6 ? 8 : (int)((db + 54) / 6)));
+                    sb = 0; spk = 0;
+                    if (sn == 20) {
+                        strip[sn] = 0;
+                        fprintf(stderr, "[XA2] level %2d-%2d s: %s\n", lines * 10, lines * 10 + 10, strip);
+                        sn = 0; lines++;
+                    }
+                }
+            }
+        }
         if (g_xa2_buf_peak > g_xa2_peak) g_xa2_peak = g_xa2_buf_peak;
         if (g_xa2_buf_peak < 8) g_xa2_silent_bufs++;
         else if (!g_xa2_heard) {
