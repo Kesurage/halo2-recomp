@@ -67,7 +67,7 @@ typedef struct { const char *name; int value, lo, hi, step; } Setting;
  * touchscreen shows a gear that opens the menu (its own row in the Linux menu when there is a touchscreen); the
  * "how to open the settings" hint was shown once. */
 enum { S_RES, S_FPS, S_SHOWFPS, S_HIRES, S_FOV, S_CROSS, S_BLUR, S_CUT, S_BOT, S_SHARE, S_LANG, S_PUBLIC,
-       S_TOUCH, S_TOUCH_ALPHA, S_TOUCH_SIZE, S_TOUCH_LOOK, S_TOUCH_TAP, S_COUNT, S_ASKED = S_COUNT, S_GEAR, S_HINT,
+       S_TOUCH, S_TOUCH_ALPHA, S_TOUCH_SIZE, S_TOUCH_LOOK, S_TOUCH_TAP, S_COUNT, S_ASKED = S_COUNT, S_RATELOW, S_RATEKNOWN, S_GEAR, S_HINT,
        S_MOUSE, S_MSENS, S_MINV, S_DRAW, S_PROMPTS, S_SMOOTH, S_ANISO,
        S_SPEAKERS, S_REVERB, S_VMASTER, S_VMUSIC, S_VDIALOGUE, S_VEFFECTS, S_VAMBIENT, S_VIBRATION, S_CROUCH, S_ZOOM,
        S_FULL, S_KAI, S_CONSOLES, S_VSYNC, S_WIDE, S_AA, S_ALL };
@@ -92,7 +92,11 @@ static Setting s_set[S_ALL] = {
 #else
     { "resolution", 1, 0, 9, 1 },       /* the desktop (Steam Deck 1280x800 -> 1.67x): match the display */
 #endif
+#ifdef __ANDROID__
+    { "frame_rate", 2, 0, 2, 1 },       /* 2 Auto: 60, or 30 where 60 cannot be held (auto_rate) */
+#else
     { "frame_rate", 0, 0, 1, 1 },
+#endif
     { "show_fps", 0, 0, 1, 1 },
     { "hires_textures", 1, 0, 1, 1 },
     { "fov", 70, 60, 120, 5 },
@@ -109,6 +113,8 @@ static Setting s_set[S_ALL] = {
     { "touch_look", 100, 25, 300, 25 },
     { "touch_double_tap", 0, 0, 1, 1 },
     { "share_asked", 0, 0, 1, 1 },
+    { "auto_rate_low", 0, 0, 1, 1 },    /* Auto found this device cannot hold 60 fps */
+    { "auto_rate_known", 0, 0, 1, 1 },  /* 0: settings from a build without Auto, where 0 was only the default */
     { "touch_gear", 1, 0, 1, 1 },
     { "settings_hint", 0, 0, 1, 1 },
     { "mouse_aim", 1, 0, 1, 1 },
@@ -254,8 +260,9 @@ static void apply(int id, int boot)
         else s_hires_pending = v ? 2 : 1;
         break;
     case S_FPS:
-        g_halo2_single_vblank = v ? 1 : 0;      /* takes effect at the next frame, as the PC's setting */
-        if (!boot) fprintf(stderr, "[MENU] frame rate %d fps\n", v ? 60 : 30);
+        if (!boot) s_set[S_RATELOW].value = 0;  /* chosen again: Auto judges afresh */
+        g_halo2_single_vblank = v == 1 || (v == 2 && !s_set[S_RATELOW].value);  /* at the next frame, as the PC's */
+        if (!boot) fprintf(stderr, "[MENU] frame rate %s\n", v == 2 ? "Auto" : v ? "60 fps" : "30 fps");
         break;
     case S_FOV: g_h2_fov = v; break;
     case S_CROSS: g_h2_center_crosshair = v; break;
@@ -385,6 +392,10 @@ void app_menu_boot(void)
         snprintf(v, sizeof v, "%.2f", res_x100(s_set[S_RES].value) / 100.0);
         setenv("RECOMP_GPU_SCALE", v, 1);
     }
+#ifdef __ANDROID__
+    if (!s_set[S_RATEKNOWN].value && s_set[S_FPS].value == 0) s_set[S_FPS].value = 2;
+#endif
+    s_set[S_RATEKNOWN].value = 1;
     if (getenv("RECOMP_HALO2_SINGLE_VBLANK"))     /* test: 1 = 60 fps, 0 = 30 */
         s_set[S_FPS].value = getenv("RECOMP_HALO2_SINGLE_VBLANK")[0] == '1';
     if (getenv("H2_BOT"))                       /* test: 1 = bot on */
@@ -415,7 +426,7 @@ void app_menu_boot(void)
     }
     fprintf(stderr, "[MENU] settings: resolution %s (%.2fx), %d fps, hi-res textures %d, field of view %d, centred crosshair %d, "
             "motion blur %d, full-screen cutscenes %d, show fps %d, bot %d, share shaders %d%s\n", s_set[S_RES].value == 1 ? "match display" : "fixed",
-            atof(getenv("RECOMP_GPU_SCALE")), s_set[S_FPS].value ? 60 : 30, s_set[S_HIRES].value,
+            atof(getenv("RECOMP_GPU_SCALE")), g_halo2_single_vblank ? 60 : 30, s_set[S_HIRES].value,
             s_set[S_FOV].value, s_set[S_CROSS].value,
             s_set[S_BLUR].value, s_set[S_CUT].value, s_set[S_SHOWFPS].value, s_set[S_BOT].value, s_set[S_SHARE].value,
             s_set[S_ASKED].value ? "" : " (not asked yet)");
@@ -424,8 +435,56 @@ void app_menu_boot(void)
 /* Between frames on the render thread (part6.c d3d_flip, where the PC applies its settings): hi-res textures on or
  * off. It drops cached textures, so never mid-frame: a draw still holding one crashed (a level, the switch turned
  * off, on and off). */
+#ifdef __ANDROID__
+/* Auto, as on the PC (src/main.c halo2_fps_policy): 60 fps, and 30 once four 5-second windows of play in a row stayed
+ * under 52 fps and 45 on average. A window with a pause in it (a load, the menu) is not judged. Kept for the next
+ * start: a device that cannot hold 60 would stutter through the first 20 seconds of every game. */
+int app_auto_rate_60(void) { return s_set[S_FPS].value == 2 && g_halo2_single_vblank; }
+void app_auto_rate_drop(const char *why)
+{
+    if (!app_auto_rate_60()) return;
+    fprintf(stderr, "[MENU] Auto: %s; 30 fps from here\n", why);
+    s_set[S_RATELOW].value = 1;
+    g_halo2_single_vblank = 0;
+    settings_save();
+}
+static void auto_rate(void)
+{
+    extern int h2_game_in_map(void) __attribute__((weak));
+    static struct timespec t0, tl;
+    static int frames, slow, paused;
+    static double sum;
+    struct timespec t;
+    double dt, gap;
+    if (s_set[S_FPS].value != 2 || !g_halo2_single_vblank) { frames = slow = 0; sum = 0; t0.tv_sec = 0; return; }
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    gap = (double)(t.tv_sec - tl.tv_sec) + (t.tv_nsec - tl.tv_nsec) / 1e9;
+    tl = t;
+    if (gap > 0.5 || !h2_game_in_map || !h2_game_in_map()) paused = 1;
+    if (!t0.tv_sec) { t0 = t; frames = 0; paused = 0; return; }
+    frames++;
+    dt = (double)(t.tv_sec - t0.tv_sec) + (t.tv_nsec - t0.tv_nsec) / 1e9;
+    if (dt < 5.0) return;
+    if (!paused) {
+        double fps = frames / dt;
+        if (fps < 52.0) { slow++; sum += fps; } else { slow = 0; sum = 0; }
+        if (slow >= 4 && sum / slow < 45.0) {
+            char why[80];
+            snprintf(why, sizeof why, "%.1f fps over the last %d s of play", sum / slow, slow * 5);
+            app_auto_rate_drop(why);
+        }
+    }
+    t0 = t;
+    frames = 0;
+    paused = 0;
+}
+#endif
+
 void app_menu_flip(void)
 {
+#ifdef __ANDROID__
+    auto_rate();
+#endif
     int hr = s_hires_pending, an = s_aniso_pending;
 #ifndef __ANDROID__
     if (an) {

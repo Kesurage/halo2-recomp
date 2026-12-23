@@ -289,10 +289,38 @@ static int cache_path(const uint8_t key[CACHE_HASH_SIZE], wchar_t path[CACHE_PAT
     return 1;
 }
 
+#ifdef _MSC_VER
+static __declspec(thread) uint8_t t_last_key[CACHE_HASH_SIZE];
+static __declspec(thread) int t_have_key;
+#else
+static __thread uint8_t t_last_key[CACHE_HASH_SIZE];
+static __thread int t_have_key;
+#endif
+
+int gpu_pscache_last_key(unsigned char key[32])
+{
+    if (t_have_key) memcpy(key, t_last_key, CACHE_HASH_SIZE);
+    return t_have_key;
+}
+
 int gpu_pscache_load(const char *source, size_t length, const char *name, const char *entry,
                      const char *target, unsigned flags, void **bytes, size_t *size)
 {
-    uint8_t key[CACHE_HASH_SIZE], checksum[CACHE_HASH_SIZE];
+    uint8_t key[CACHE_HASH_SIZE];
+
+    *bytes = NULL;
+    *size = 0;
+    t_have_key = 0;
+    if (!s_enabled || !shader_key(source, length, name, entry, target, flags, key))
+        return 0;
+    memcpy(t_last_key, key, sizeof key);
+    t_have_key = 1;
+    return gpu_pscache_load_key(key, bytes, size);
+}
+
+int gpu_pscache_load_key(const unsigned char key[32], void **bytes, size_t *size)
+{
+    uint8_t checksum[CACHE_HASH_SIZE];
     wchar_t path[CACHE_PATH_CAP];
     CacheHeader header;
     LARGE_INTEGER file_size;
@@ -303,8 +331,7 @@ int gpu_pscache_load(const char *source, size_t length, const char *name, const 
 
     *bytes = NULL;
     *size = 0;
-    if (!s_enabled || !shader_key(source, length, name, entry, target, flags, key) ||
-        !cache_path(key, path))
+    if (!s_enabled || !cache_path(key, path))
         return 0;
     file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                        NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
@@ -318,7 +345,7 @@ int gpu_pscache_load(const char *source, size_t length, const char *name, const 
     if (!GetFileSizeEx(file, &file_size) ||
         !ReadFile(file, &header, sizeof header, &read, NULL) || read != sizeof header ||
         memcmp(header.magic, s_magic, sizeof s_magic) ||
-        memcmp(header.key, key, sizeof key) || !header.size || header.size > CACHE_MAX_BLOB ||
+        memcmp(header.key, key, CACHE_HASH_SIZE) || !header.size || header.size > CACHE_MAX_BLOB ||
         file_size.QuadPart != (LONGLONG)sizeof header + header.size) {
         fprintf(stderr, "[GPU-PSCACHE] invalid or truncated cache entry; recompiling\n");
         goto done;

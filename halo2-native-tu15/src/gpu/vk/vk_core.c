@@ -5,10 +5,12 @@
 #include <string.h>
 #include <pthread.h>
 #include <time.h>
+#include <unistd.h>
 
 #include "vk_core.h"
 #include "vk_bc.h"
 #include "../render_scale.h"
+#include "../shader_cache.h"
 #include <math.h>
 
 /* Mali (the Android tablet, 2026-12-10): drawing into a small render target that has been drawn into before stalls
@@ -41,6 +43,7 @@ static void reset_qpool(VkDevice d, VkQueryPool p, uint32_t first, uint32_t n) {
 #define vkResetQueryPool reset_qpool
 
 static unsigned s_pipes_made;   /* graphics pipelines created this run */
+static int s_pcache_had;        /* the last run left a pipeline cache */
 /* <install>/data/shader-cache/vk_pipelines.bin (H2_DIR: the install folder; the shader cache's folder) */
 static int pcache_path(char *out, size_t n)
 {
@@ -137,7 +140,7 @@ static void dpool_reset_slot(int sl)
 }
 
 static struct {
-    uint64_t passes, draws, submits, waits, pipes, barriers, uploads, upload_bytes, readbacks, feedback;
+    uint64_t passes, draws, submits, waits, pipes, barriers, uploads, upload_bytes, readbacks, feedback, skipped;
     double wait_ms, gpu_ms;
 } st;
 
@@ -145,6 +148,7 @@ static struct {
  * while the automatic resolution step runs (s_auto_gpu, auto_scale_frame). */
 static int s_stats = -1;
 static double s_auto_gpu;
+static double s_gpu_recent;      /* the last batch timed (vkr_gpu_ms) */
 static int auto_scale_on(void);
 static VkQueryPool s_tpool;
 static int s_tpending[RING];
@@ -167,6 +171,7 @@ static void gpu_time_begin(void)
             && t[1] > t[0]) {
             double ms = (double)(t[1] - t[0]) * vkr.props.limits.timestampPeriod / 1e6;
             st.gpu_ms += ms;
+            s_gpu_recent = ms;
             s_auto_gpu += ms;
         }
         s_tpending[g.slot] = 0;
@@ -511,7 +516,11 @@ void vkr_submit_ex(VkSemaphore wait, VkPipelineStageFlags stage, VkSemaphore sig
     si.commandBufferCount = 1;
     si.pCommandBuffers = &g.cmd[g.slot];
     vkResetFences(vkr.dev, 1, &g.fence[g.slot]);
-    if (vkQueueSubmit(vkr.queue, 1, &si, g.fence[g.slot]) != VK_SUCCESS) VKR_LOG("queue submit failed\n");
+    {
+        double t = now_ms();
+        if (vkQueueSubmit(vkr.queue, 1, &si, g.fence[g.slot]) != VK_SUCCESS) VKR_LOG("queue submit failed\n");
+        vkr_t1(VKR_T_SUBMIT, t);
+    }
     g.slot_serial[g.slot] = g.serial;
     g.serial++;
     st.submits++;
@@ -574,6 +583,7 @@ void vkr_wait(uint64_t serial)
     update_completed();
     st.waits++;
     st.wait_ms += now_ms() - t0;
+    vkr_t1(VKR_T_GPUWAIT, t0);
     trace_arm(now_ms() - t0);
     wait_trace(now_ms() - t0);
 }
@@ -850,7 +860,7 @@ static RP *s_rps;
 static FB *s_fbs;
 static int has_stencil(VkFormat f);
 
-static VkRenderPass get_rp(const RPKey *k)
+static VkRenderPass find_rp(const RPKey *k)
 {
     RP *r;
     VkAttachmentDescription ad[5];
@@ -905,6 +915,16 @@ static VkRenderPass get_rp(const RPKey *k)
     r->next = s_rps;
     s_rps = r;
     return r->rp;
+}
+/* the render thread and the pipeline workers (warm_one) both ask */
+static VkRenderPass get_rp(const RPKey *k)
+{
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    VkRenderPass rp;
+    pthread_mutex_lock(&lock);
+    rp = find_rp(k);
+    pthread_mutex_unlock(&lock);
+    return rp;
 }
 
 static VkFramebuffer get_fb(VkRenderPass rp, const VkImageView *v, uint32_t n, uint32_t w, uint32_t h)
@@ -1386,7 +1406,7 @@ static int is_depth_format(VkFormat f)
 }
 static int has_stencil(VkFormat f) { return f == VK_FORMAT_D24_UNORM_S8_UINT || f == VK_FORMAT_D32_SFLOAT_S8_UINT; }
 
-VkrImage *vkr_image_create(uint32_t w, uint32_t h, uint32_t levels, uint32_t layers, VkFormat format, uint32_t flags,
+static VkrImage *image_create(uint32_t w, uint32_t h, uint32_t levels, uint32_t layers, VkFormat format, uint32_t flags,
                            uint32_t samples)
 {
     ImageX *x = (ImageX *)calloc(1, sizeof *x);
@@ -1495,6 +1515,14 @@ VkrImage *vkr_image_create(uint32_t w, uint32_t h, uint32_t levels, uint32_t lay
     vkCmdPipelineBarrier(vkr_cmd(), VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL,
                          0, NULL, 1, &ib);
     live_add(x);
+    return im;
+}
+VkrImage *vkr_image_create(uint32_t w, uint32_t h, uint32_t levels, uint32_t layers, VkFormat format, uint32_t flags,
+                           uint32_t samples)
+{
+    double t = now_ms();
+    VkrImage *im = image_create(w, h, levels, layers, format, flags, samples);
+    vkr_t1(VKR_T_IMAGE, t);
     return im;
 }
 
@@ -1994,10 +2022,16 @@ VkrShader *vkr_shader_spirv(const VkdShaderBlob *b)
     s->refs = 1;
     ci.codeSize = (size_t)b->nwords * 4;
     ci.pCode = b->words;
-    pthread_mutex_lock(&g.lock);
-    s->id = ++g.next_id;
-    if (vkCreateShaderModule(vkr.dev, &ci, NULL, &s->mod) != VK_SUCCESS) { pthread_mutex_unlock(&g.lock); free(s); return NULL; }
-    pthread_mutex_unlock(&g.lock);
+    {
+        double t = now_ms();
+        VkResult r;
+        pthread_mutex_lock(&g.lock);
+        s->id = ++g.next_id;
+        r = vkCreateShaderModule(vkr.dev, &ci, NULL, &s->mod);
+        pthread_mutex_unlock(&g.lock);
+        vkr_t1(VKR_T_MODULE, t);
+        if (r != VK_SUCCESS) { free(s); return NULL; }
+    }
     if (getenv("VKR_SHADER_DUMP")) {    /* debug: which source (vk_hlsl.cpp names it by this hash) has this id */
         uint64_t h = 1469598103934665603ull;
         uint32_t i;
@@ -2051,16 +2085,14 @@ typedef struct Layout {
 } Layout;
 static Layout *s_layouts[256];
 
-static Layout *get_layout(VkrShader *const sh[3], VkShaderStageFlags stages)
+static Layout *make_layout(VkrShader *const sh[3], VkShaderStageFlags stages)
 {
     uint64_t ids[3] = { sh[0] ? sh[0]->id : 0, sh[1] ? sh[1]->id : 0, sh[2] ? sh[2]->id : 0 };
-    uint32_t h = (uint32_t)((ids[0] * 31 + ids[1] * 7 + ids[2]) & 255), i, k, s;
+    uint32_t i, k, s;
     Layout *l;
     VkDescriptorSetLayoutBinding b[VKD_MAX_BINDINGS * 3];
     VkDescriptorSetLayoutCreateInfo dci = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
     VkPipelineLayoutCreateInfo pci = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
-    for (l = s_layouts[h]; l; l = l->next)
-        if (!memcmp(l->ids, ids, sizeof ids)) return l;
     l = (Layout *)calloc(1, sizeof *l);
     if (!l) return NULL;
     memcpy(l->ids, ids, sizeof ids);
@@ -2085,13 +2117,23 @@ static Layout *get_layout(VkrShader *const sh[3], VkShaderStageFlags stages)
     pci.setLayoutCount = 1;
     pci.pSetLayouts = &l->dsl;
     if (vkCreatePipelineLayout(vkr.dev, &pci, NULL, &l->layout) != VK_SUCCESS) { free(l); return NULL; }
+    return l;
+}
+static Layout *get_layout(VkrShader *const sh[3], VkShaderStageFlags stages)
+{
+    uint64_t ids[3] = { sh[0] ? sh[0]->id : 0, sh[1] ? sh[1]->id : 0, sh[2] ? sh[2]->id : 0 };
+    uint32_t h = (uint32_t)((ids[0] * 31 + ids[1] * 7 + ids[2]) & 255);
+    Layout *l;
+    for (l = s_layouts[h]; l; l = l->next)
+        if (!memcmp(l->ids, ids, sizeof ids)) return l;
+    if (!(l = make_layout(sh, stages))) return NULL;
     l->next = s_layouts[h];
     s_layouts[h] = l;
     return l;
 }
 
 #define PIPE_HASH 8192
-typedef struct Pipe { struct Pipe *next; VkrPipeKey key; VkPipeline pipe; } Pipe;
+typedef struct Pipe { struct Pipe *next; VkrPipeKey key; VkPipeline pipe; struct PipeJob *job; } Pipe;
 static Pipe *s_pipes[PIPE_HASH];
 
 /* Bucket hash of a key (in memory only). Eight bytes a step: byte-at-a-time FNV over the pipeline key, once a
@@ -2112,85 +2154,463 @@ static uint32_t key_hash(const void *k, size_t n)
     return (uint32_t)h;
 }
 
-static VkPipeline get_pipeline(const VkrPipeKey *k, VkrShader *const sh[3], Layout *l)
-{
-    uint32_t h = key_hash(k, sizeof *k) & (PIPE_HASH - 1), i, nst = 0;
-    Pipe *p;
+/* Building a pipeline takes the driver 10-40 ms, and a new place in a map asks for a dozen at once: on a Galaxy S23+
+ * walking through Ivory Tower for the first time froze the picture 17 times a minute, 0.1-0.5 s each (2026-12-22; a
+ * player's report of 1.2.4: "the FPS swings a lot"). So worker threads build them, side by side. A draw whose
+ * pipeline is not ready waits a little (pipe_wait_ms a frame, more just after a map loads, when the picture still
+ * fades in) and is then left out of this frame: the thing appears a few frames late, once per device, since the
+ * driver's cache is kept (pcache_save). Only draws into the scene (a depth buffer, a target as large as the screen's)
+ * are left out; anything drawn once into a texture is always waited for.
+ * VKR_ASYNC_PIPES=0: every draw waits, as before. VKR_PIPE_WAIT_MS sets the wait. */
+typedef struct PipeJob {
+    struct PipeJob *next;
+    int save;                           /* not a pipeline: write the pipeline cache to its file */
     VkPipelineShaderStageCreateInfo stg[3];
     VkVertexInputBindingDescription vb[16];
     VkVertexInputAttributeDescription va[16];
-    VkPipelineVertexInputStateCreateInfo vi = { VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO };
-    VkPipelineInputAssemblyStateCreateInfo ia = { VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO };
-    VkPipelineViewportStateCreateInfo vps = { VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO };
-    VkPipelineRasterizationStateCreateInfo rs = { VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO };
-    VkPipelineMultisampleStateCreateInfo ms = { VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO };
-    VkPipelineDepthStencilStateCreateInfo ds = { VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO };
-    VkPipelineColorBlendStateCreateInfo cb = { VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO };
-    VkDynamicState dyn[] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_BLEND_CONSTANTS,
-                             VK_DYNAMIC_STATE_STENCIL_REFERENCE };
-    VkPipelineDynamicStateCreateInfo dy = { VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO };
-    VkPipelineRenderingCreateInfoKHR rci = { VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO_KHR };
+    VkPipelineVertexInputStateCreateInfo vi;
+    VkPipelineInputAssemblyStateCreateInfo ia;
+    VkPipelineViewportStateCreateInfo vps;
+    VkPipelineRasterizationStateCreateInfo rs;
+    VkPipelineMultisampleStateCreateInfo ms;
+    VkPipelineDepthStencilStateCreateInfo ds;
+    VkPipelineColorBlendAttachmentState blend[4];
+    VkPipelineColorBlendStateCreateInfo cb;
+    VkDynamicState dyn[4];
+    VkPipelineDynamicStateCreateInfo dy;
+    VkPipelineRenderingCreateInfoKHR rci;
     VkFormat cf[4];
-    VkGraphicsPipelineCreateInfo pci = { VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO };
-    static const VkShaderStageFlagBits bits[3] = { VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_GEOMETRY_BIT,
-                                                    VK_SHADER_STAGE_FRAGMENT_BIT };
-    for (p = s_pipes[h]; p; p = p->next)
-        if (!memcmp(&p->key, k, sizeof *k)) return p->pipe;
-    p = (Pipe *)calloc(1, sizeof *p);
-    if (!p) return VK_NULL_HANDLE;
-    p->key = *k;
+    VkGraphicsPipelineCreateInfo pci;
+    VkrShader *sh[3];                   /* held until the pipeline is made */
+    VkPipeline pipe;
+    VkResult result;
+    int done;                           /* under s_pj_lock */
+} PipeJob;
+static pthread_mutex_t s_pj_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t s_pj_work = PTHREAD_COND_INITIALIZER, s_pj_ready;
+static PipeJob *s_pj_head, *s_pj_tail;
+static int s_pj_threads = -1;           /* workers running; 0: build on the render thread */
+static double s_pj_left = 0.0;          /* what is left of this frame's wait */
+static int s_pj_settle;                 /* frames left of the longer waits after a map load */
+static void pcache_write(void);
+
+/* The list of pipelines a player has met, kept across starts and shipped with the game (vk_pipes.bin beside the
+ * shader lists): a new device builds them behind the menus, so the driver's cache has them before play. A pipeline is
+ * named by its state and its shaders' entries in the shader cache, so the list fits any device whose renderer makes
+ * the same shaders; a recipe with an unknown shader is passed over. */
+#define RECIPE_MAGIC "H2VKPIP1"
+typedef struct { unsigned char ckey[3][32]; uint8_t has[3], pad[5]; VkrPipeKey key; } Recipe;
+typedef struct { char magic[8]; uint32_t size, count; } RecipeHeader;
+static pthread_mutex_t s_rcp_lock = PTHREAD_MUTEX_INITIALIZER;
+static Recipe *s_rcp;
+static uint32_t s_rcp_n, s_rcp_cap, s_rcp_saved;
+static uint32_t *s_rcp_ix, s_rcp_ixn;   /* hash index: entry + 1 */
+static uint32_t s_warm_next, s_warm_n, s_warm_done, s_warm_made; /* under s_pj_lock */
+static double s_warm_t0;
+static int s_warm_ready;
+static char s_warm_list[1024];
+
+static uint32_t recipe_add(const Recipe *c)     /* under s_rcp_lock; 1 when new */
+{
+    uint32_t h, i;
+    if (s_rcp_n >= 60000) return 0;
+    if ((s_rcp_n + 1) * 2 > s_rcp_ixn) {
+        uint32_t n = s_rcp_ixn ? s_rcp_ixn * 2 : 4096, *ix = (uint32_t *)calloc(n, sizeof *ix);
+        if (!ix) return 0;
+        for (i = 0; i < s_rcp_n; i++) {
+            for (h = key_hash(&s_rcp[i], sizeof *s_rcp) & (n - 1); ix[h]; h = (h + 1) & (n - 1)) {}
+            ix[h] = i + 1;
+        }
+        free(s_rcp_ix);
+        s_rcp_ix = ix;
+        s_rcp_ixn = n;
+    }
+    for (h = key_hash(c, sizeof *c) & (s_rcp_ixn - 1); s_rcp_ix[h]; h = (h + 1) & (s_rcp_ixn - 1))
+        if (!memcmp(&s_rcp[s_rcp_ix[h] - 1], c, sizeof *c)) return 0;
+    if (s_rcp_n == s_rcp_cap) {
+        uint32_t cap = s_rcp_cap ? s_rcp_cap * 2 : 1024;
+        Recipe *p = (Recipe *)realloc(s_rcp, cap * sizeof *p);
+        if (!p) return 0;
+        s_rcp = p;
+        s_rcp_cap = cap;
+    }
+    s_rcp[s_rcp_n] = *c;
+    s_rcp_ix[h] = ++s_rcp_n;
+    return 1;
+}
+
+static uint32_t recipe_read(const char *path)
+{
+    RecipeHeader h;
+    Recipe c;
+    uint32_t i, n = 0;
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    if (fread(&h, sizeof h, 1, f) == 1 && !memcmp(h.magic, RECIPE_MAGIC, 8) && h.size == sizeof c)
+        for (i = 0; i < h.count && fread(&c, sizeof c, 1, f) == 1; i++)
+            if (c.key.nattr <= 16 && c.key.nbind <= 16 && c.key.ncolor <= 4) n += recipe_add(&c);
+    fclose(f);
+    return n;
+}
+
+static int recipe_path(char *out, size_t n)
+{
+    const char *d = getenv("H2_DIR");
+    int w = d && *d ? snprintf(out, n, "%s/data/shader-cache/vk_pipes.bin", d) : -1;
+    return w > 0 && (size_t)w < n;
+}
+
+static void recipe_save(void)
+{
+    char p[1024], tmp[1100];
+    RecipeHeader h;
+    FILE *f;
+    int ok;
+    if (!recipe_path(p, sizeof p)) return;
+    pthread_mutex_lock(&s_rcp_lock);
+    if (s_rcp_n != s_rcp_saved) {
+        memset(&h, 0, sizeof h);
+        memcpy(h.magic, RECIPE_MAGIC, 8);
+        h.size = sizeof(Recipe);
+        h.count = s_rcp_n;
+        snprintf(tmp, sizeof tmp, "%s.tmp", p);
+        if ((f = fopen(tmp, "wb")) != NULL) {
+            ok = fwrite(&h, sizeof h, 1, f) == 1 && fwrite(s_rcp, sizeof *s_rcp, s_rcp_n, f) == s_rcp_n;
+            ok = !fclose(f) && ok;
+            if (ok && !rename(tmp, p)) s_rcp_saved = s_rcp_n;
+            else remove(tmp);
+        }
+    }
+    pthread_mutex_unlock(&s_rcp_lock);
+}
+
+static void recipe_note(const VkrPipeKey *k, VkrShader *const sh[3])
+{
+    Recipe c;
+    int i;
+    memset(&c, 0, sizeof c);
     for (i = 0; i < 3; i++) {
         if (!sh[i]) continue;
-        memset(&stg[nst], 0, sizeof stg[nst]);
-        stg[nst].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-        stg[nst].stage = bits[i];
-        stg[nst].module = sh[i]->mod;
-        stg[nst].pName = "main";
+        if (!sh[i]->has_ckey) return;           /* the renderer's own shaders: few, built at the start */
+        c.has[i] = 1;
+        memcpy(c.ckey[i], sh[i]->ckey, 32);
+    }
+    c.key = *k;
+    memset(c.key.shader, 0, sizeof c.key.shader);
+    pthread_mutex_lock(&s_rcp_lock);
+    recipe_add(&c);
+    pthread_mutex_unlock(&s_rcp_lock);
+}
+
+static Layout *make_layout(VkrShader *const sh[3], VkShaderStageFlags stages);
+static void pipe_fill(PipeJob *j, const VkrPipeKey *k, VkrShader *const sh[3], VkPipelineLayout layout, VkRenderPass rp);
+
+/* builds one listed pipeline into the driver's cache and lets it go; 1 when made */
+static int warm_one(uint32_t ix)
+{
+    Recipe c;
+    VkrShader *sh[3] = { NULL, NULL, NULL };
+    Layout *l = NULL;
+    PipeJob *j = NULL;
+    int i, ok = 1;
+    pthread_mutex_lock(&s_rcp_lock);
+    c = s_rcp[ix];
+    pthread_mutex_unlock(&s_rcp_lock);
+    for (i = 0; i < 3 && ok; i++) {
+        void *bytes = NULL;
+        size_t size = 0;
+        const VkdShaderBlob *b;
+        if (!c.has[i]) continue;
+        ok = gpu_pscache_load_key(c.ckey[i], &bytes, &size);
+        b = (const VkdShaderBlob *)bytes;
+        ok = ok && size >= sizeof *b && b->magic == VKD_SHADER_MAGIC && sizeof *b + (size_t)b->nwords * 4 <= size &&
+             (sh[i] = vkr_shader_spirv(b)) != NULL;
+        free(bytes);
+    }
+    if (ok && sh[0] && (l = make_layout(sh, VK_SHADER_STAGE_ALL_GRAPHICS)) && (j = (PipeJob *)calloc(1, sizeof *j))) {
+        pipe_fill(j, &c.key, sh, l->layout, VK_NULL_HANDLE);
+        ok = vkCreateGraphicsPipelines(vkr.dev, g.pcache, 1, &j->pci, NULL, &j->pipe) == VK_SUCCESS;
+        if (j->pipe) vkDestroyPipeline(vkr.dev, j->pipe, NULL);
+    } else ok = 0;
+    free(j);
+    if (l) { vkDestroyPipelineLayout(vkr.dev, l->layout, NULL); vkDestroyDescriptorSetLayout(vkr.dev, l->dsl, NULL); free(l); }
+    for (i = 0; i < 3; i++) if (sh[i]) { vkDestroyShaderModule(vkr.dev, sh[i]->mod, NULL); free(sh[i]); }
+    return ok;
+}
+
+/* which list, on which driver, the cache was warmed for: once is enough */
+static int warm_stamp(char *path, size_t pn, char *text, size_t tn, uint32_t n)
+{
+    const char *d = getenv("H2_DIR");
+    int i, w;
+    if (!d || !*d) return 0;
+    snprintf(path, pn, "%s/data/shader-cache/vk_warm.txt", d);
+    w = snprintf(text, tn, "%u ", n);
+    for (i = 0; i < VK_UUID_SIZE && w > 0 && w + 3 < (int)tn; i++)
+        w += snprintf(text + w, tn - (size_t)w, "%02x", vkr.props.pipelineCacheUUID[i]);
+    return 1;
+}
+
+static void *pipe_worker(void *arg)
+{
+    int first = arg == NULL;            /* one worker never warms the cache: it is there for the game */
+    for (;;) {
+        PipeJob *j;
+        pthread_mutex_lock(&s_pj_lock);
+        while (!s_pj_head && (first || s_warm_next >= s_warm_n)) pthread_cond_wait(&s_pj_work, &s_pj_lock);
+        if (!s_pj_head) {
+            uint32_t ix = s_warm_next++;
+            int made, last;
+            pthread_mutex_unlock(&s_pj_lock);
+            made = warm_one(ix);
+            pthread_mutex_lock(&s_pj_lock);
+            s_warm_made += (uint32_t)made;
+            last = ++s_warm_done == s_warm_n;
+            pthread_mutex_unlock(&s_pj_lock);
+            if (last) {
+                char p[1024], t[80];
+                FILE *f;
+                VKR_LOG("pipelines: %u of the %u known ones built ahead in %.1f s\n", s_warm_made, s_warm_n,
+                        (now_ms() - s_warm_t0) / 1000.0);
+                pcache_write();
+                /* done for good only when most were made: with their shaders missing it costs nothing to try again */
+                if (s_warm_made * 2 > s_warm_n && warm_stamp(p, sizeof p, t, sizeof t, s_warm_n) &&
+                    (f = fopen(p, "wb")) != NULL) { fputs(t, f); fclose(f); }
+            }
+            continue;
+        }
+        j = s_pj_head;
+        s_pj_head = j->next;
+        if (!s_pj_head) s_pj_tail = NULL;
+        pthread_mutex_unlock(&s_pj_lock);
+        if (j->save) { pcache_write(); recipe_save(); free(j); continue; }
+        j->result = vkCreateGraphicsPipelines(vkr.dev, g.pcache, 1, &j->pci, NULL, &j->pipe);
+        pthread_mutex_lock(&s_pj_lock);
+        j->done = 1;
+        pthread_cond_broadcast(&s_pj_ready);
+        pthread_mutex_unlock(&s_pj_lock);
+    }
+    return NULL;
+}
+
+static int pipe_workers(void)
+{
+    if (s_pj_threads < 0) {
+        const char *e = getenv("VKR_ASYNC_PIPES");
+        long cores = sysconf(_SC_NPROCESSORS_ONLN);
+        int want = cores >= 8 ? 4 : cores >= 4 ? 3 : 1, i;
+        pthread_condattr_t ca;
+        pthread_attr_t at;
+        pthread_t t;
+        s_pj_threads = 0;
+        if (e && e[0] == '0') return 0;
+        pthread_condattr_init(&ca);
+        pthread_condattr_setclock(&ca, CLOCK_MONOTONIC);
+        pthread_cond_init(&s_pj_ready, &ca);
+        pthread_attr_init(&at);
+        pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+        pthread_attr_setstacksize(&at, 8u << 20);       /* a driver's shader compiler runs on it */
+        for (i = 0; i < want; i++)
+            if (!pthread_create(&t, &at, pipe_worker, i ? (void *)&s_pj_work : NULL)) s_pj_threads++;
+        pthread_attr_destroy(&at);
+        VKR_LOG("pipelines: built by %d threads\n", s_pj_threads);
+    }
+    return s_pj_threads;
+}
+
+/* first: before everything that waits (the render thread stands still for it) */
+static void pipe_queue(PipeJob *j, int first)
+{
+    pthread_mutex_lock(&s_pj_lock);
+    if (first) {
+        j->next = s_pj_head;
+        s_pj_head = j;
+        if (!s_pj_tail) s_pj_tail = j;
+    } else {
+        j->next = NULL;
+        if (s_pj_tail) s_pj_tail->next = j; else s_pj_head = j;
+        s_pj_tail = j;
+    }
+    pthread_cond_signal(&s_pj_work);
+    pthread_mutex_unlock(&s_pj_lock);
+}
+
+/* 1 when the job is done; waits up to ms for it (ms < 0: until it is) */
+static int pipe_wait(PipeJob *j, double ms)
+{
+    int done;
+    pthread_mutex_lock(&s_pj_lock);
+    if (!j->done && ms != 0.0) {
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        if (ms > 0) {
+            ts.tv_sec += (time_t)(ms / 1000.0);
+            ts.tv_nsec += (long)((ms - 1000.0 * (double)(time_t)(ms / 1000.0)) * 1e6);
+            if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+        }
+        while (!j->done)
+            if (ms < 0) pthread_cond_wait(&s_pj_ready, &s_pj_lock);
+            else if (pthread_cond_timedwait(&s_pj_ready, &s_pj_lock, &ts)) break;
+    }
+    done = j->done;
+    pthread_mutex_unlock(&s_pj_lock);
+    return done;
+}
+
+static void pipe_finish(Pipe *p)
+{
+    PipeJob *j = p->job;
+    int i;
+    p->job = NULL;
+    p->pipe = j->pipe;
+    if (j->result != VK_SUCCESS) {
+        static int reported;
+        if (reported++ < 8)
+            VKR_LOG("pipeline creation failed (VkResult %d; %u stages, %u inputs, %u colour)\n", (int)j->result,
+                    j->pci.stageCount, p->key.nattr, p->key.ncolor);
+        p->pipe = VK_NULL_HANDLE;
+    }
+    else recipe_note(&p->key, j->sh);
+    for (i = 0; i < 3; i++) vkr_shader_release(j->sh[i]);
+    free(j);
+    st.pipes++;
+    s_pipes_made++;
+}
+
+double vkr_t0(void) { return now_ms(); }
+int vkr_has_ext(const char *name)
+{
+    static VkExtensionProperties *e;
+    static uint32_t n;
+    uint32_t i;
+    if (!e) {
+        vkEnumerateDeviceExtensionProperties(vkr.phys, NULL, &n, NULL);
+        if (!n || !(e = (VkExtensionProperties *)calloc(n, sizeof *e))) return 0;
+        vkEnumerateDeviceExtensionProperties(vkr.phys, NULL, &n, e);
+    }
+    for (i = 0; i < n; i++) if (!strcmp(e[i].extensionName, name)) return 1;
+    return 0;
+}
+double vkr_gpu_ms(void) { return s_gpu_recent; }
+static double s_t_ms[VKR_T_COUNT];
+static unsigned s_t_n[VKR_T_COUNT];
+static pthread_t s_t_thread;
+void vkr_t1(int what, double t0)
+{
+    if (!pthread_equal(pthread_self(), s_t_thread)) return;     /* the render thread's own time only */
+    s_t_ms[what] += now_ms() - t0;
+    s_t_n[what]++;
+}
+static void slow_frame(void)
+{
+    static const char *const name[VKR_T_COUNT] = { "pipelines waited for", "pipelines skipped after", "shader modules",
+        "shader cache reads", "shader compiles", "images", "vertex shader waits", "GPU waits", "submits", "presents" };
+    static double last;
+    static int on = -1;
+    double t = now_ms(), rest;
+    int i;
+    if (on < 0) on = getenv("VKR_STATS") && !strcmp(getenv("VKR_STATS"), "1");
+    s_t_thread = pthread_self();
+    if (on && last && t - last > 45.0) {
+        char b[600];
+        int w = snprintf(b, sizeof b, "[VKR-SLOW] at %.1f s frame %.0f ms:", t / 1000.0, t - last);
+        rest = t - last;
+        for (i = 0; i < VKR_T_COUNT; i++) {
+            rest -= s_t_ms[i];
+            if (s_t_ms[i] >= 1.0 && w > 0 && w < (int)sizeof b)
+                w += snprintf(b + w, sizeof b - (size_t)w, " %s %.0f (%u),", name[i], s_t_ms[i], s_t_n[i]);
+        }
+        fprintf(stderr, "%s other %.0f | uploads so far %llu\n", b, rest, (unsigned long long)st.uploads);
+    }
+    memset(s_t_ms, 0, sizeof s_t_ms);
+    memset(s_t_n, 0, sizeof s_t_n);
+    last = t;
+}
+
+/* once a frame: the wait allowed in it */
+static void pipe_frame(void)
+{
+    extern int h2_game_in_map(void) __attribute__((weak));
+    static double ms = -1;
+    static int was = -1;
+    int now = h2_game_in_map ? h2_game_in_map() != 0 : 0;
+    if (ms < 0) { const char *e = getenv("VKR_PIPE_WAIT_MS"); ms = e ? atof(e) : 4.0; }
+    if (now != was) { was = now; s_pj_settle = 90; }
+    if (s_pj_settle > 0) s_pj_settle--;
+    s_pj_left = s_pj_settle > 0 && ms > 0 ? 40.0 : ms;
+}
+
+/* the create info for a key; rp: its render pass where those are used, when already known */
+static void pipe_fill(PipeJob *j, const VkrPipeKey *k, VkrShader *const sh[3], VkPipelineLayout layout, VkRenderPass rp)
+{
+    static const VkShaderStageFlagBits bits[3] = { VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_GEOMETRY_BIT,
+                                                    VK_SHADER_STAGE_FRAGMENT_BIT };
+    uint32_t i, nst = 0;
+    for (i = 0; i < 3; i++) {
+        if (!sh[i]) continue;
+        j->stg[nst].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        j->stg[nst].stage = bits[i];
+        j->stg[nst].module = sh[i]->mod;
+        j->stg[nst].pName = "main";
         nst++;
     }
     for (i = 0; i < k->nattr; i++) {
-        va[i].location = k->attr[i].location;
-        va[i].binding = k->attr[i].binding;
-        va[i].format = (VkFormat)k->attr[i].format;
-        va[i].offset = k->attr[i].offset;
+        j->va[i].location = k->attr[i].location;
+        j->va[i].binding = k->attr[i].binding;
+        j->va[i].format = (VkFormat)k->attr[i].format;
+        j->va[i].offset = k->attr[i].offset;
     }
     for (i = 0; i < k->nbind; i++) {
-        vb[i].binding = k->binding[i];
-        vb[i].stride = k->stride[i];
-        vb[i].inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
+        j->vb[i].binding = k->binding[i];
+        j->vb[i].stride = k->stride[i];
+        j->vb[i].inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
     }
-    vi.vertexBindingDescriptionCount = k->nbind;
-    vi.pVertexBindingDescriptions = vb;
-    vi.vertexAttributeDescriptionCount = k->nattr;
-    vi.pVertexAttributeDescriptions = va;
-    ia.topology = (VkPrimitiveTopology)k->topology;
-    vps.viewportCount = vps.scissorCount = 1;
-    rs.polygonMode = VK_POLYGON_MODE_FILL;
-    rs.cullMode = k->cull;
-    rs.frontFace = k->front_ccw ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE;
-    rs.depthClampEnable = k->depth_clamp && vkr.has_depth_clamp;
-    rs.depthBiasEnable = k->bias && !vkr_rz();     /* reversed depth: the shaders bias (vsh_hlsl.c) */
-    rs.depthBiasConstantFactor = k->bias_const;
-    rs.depthBiasSlopeFactor = k->bias_slope;
-    rs.depthBiasClamp = k->bias_clamp;
-    rs.lineWidth = 1.0f;
-    ms.rasterizationSamples = (VkSampleCountFlagBits)(k->samples ? k->samples : 1);
-    ds.depthTestEnable = k->depth_format && k->depth_test;
-    ds.depthWriteEnable = k->depth_format && k->depth_write;
-    ds.depthCompareOp = rz_op((VkCompareOp)k->depth_op);
-    ds.stencilTestEnable = k->depth_format && k->stencil_test;
-    ds.front = k->front;
-    ds.back = k->back;
-    for (i = 0; i < k->ncolor; i++) cf[i] = (VkFormat)k->color_format[i];
-    cb.attachmentCount = k->ncolor;
-    cb.pAttachments = k->blend;
-    dy.dynamicStateCount = 4;
-    dy.pDynamicStates = dyn;
-    rci.colorAttachmentCount = k->ncolor;
-    rci.pColorAttachmentFormats = cf;
-    rci.depthAttachmentFormat = (VkFormat)k->depth_format;
-    rci.stencilAttachmentFormat = has_stencil((VkFormat)k->depth_format) ? (VkFormat)k->depth_format : VK_FORMAT_UNDEFINED;
-    pci.pNext = &rci;
+    j->vi.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+    j->vi.vertexBindingDescriptionCount = k->nbind;
+    j->vi.pVertexBindingDescriptions = j->vb;
+    j->vi.vertexAttributeDescriptionCount = k->nattr;
+    j->vi.pVertexAttributeDescriptions = j->va;
+    j->ia.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+    j->ia.topology = (VkPrimitiveTopology)k->topology;
+    j->vps.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+    j->vps.viewportCount = j->vps.scissorCount = 1;
+    j->rs.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+    j->rs.polygonMode = VK_POLYGON_MODE_FILL;
+    j->rs.cullMode = k->cull;
+    j->rs.frontFace = k->front_ccw ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE;
+    j->rs.depthClampEnable = k->depth_clamp && vkr.has_depth_clamp;
+    j->rs.depthBiasEnable = k->bias && !vkr_rz();       /* reversed depth: the shaders bias (vsh_hlsl.c) */
+    j->rs.depthBiasConstantFactor = k->bias_const;
+    j->rs.depthBiasSlopeFactor = k->bias_slope;
+    j->rs.depthBiasClamp = k->bias_clamp;
+    j->rs.lineWidth = 1.0f;
+    j->ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+    j->ms.rasterizationSamples = (VkSampleCountFlagBits)(k->samples ? k->samples : 1);
+    j->ds.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
+    j->ds.depthTestEnable = k->depth_format && k->depth_test;
+    j->ds.depthWriteEnable = k->depth_format && k->depth_write;
+    j->ds.depthCompareOp = rz_op((VkCompareOp)k->depth_op);
+    j->ds.stencilTestEnable = k->depth_format && k->stencil_test;
+    j->ds.front = k->front;
+    j->ds.back = k->back;
+    for (i = 0; i < k->ncolor && i < 4; i++) { j->cf[i] = (VkFormat)k->color_format[i]; j->blend[i] = k->blend[i]; }
+    j->cb.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+    j->cb.attachmentCount = k->ncolor;
+    j->cb.pAttachments = j->blend;
+    j->dyn[0] = VK_DYNAMIC_STATE_VIEWPORT;
+    j->dyn[1] = VK_DYNAMIC_STATE_SCISSOR;
+    j->dyn[2] = VK_DYNAMIC_STATE_BLEND_CONSTANTS;
+    j->dyn[3] = VK_DYNAMIC_STATE_STENCIL_REFERENCE;
+    j->dy.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
+    j->dy.dynamicStateCount = 4;
+    j->dy.pDynamicStates = j->dyn;
+    j->rci.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO_KHR;
+    j->rci.colorAttachmentCount = k->ncolor;
+    j->rci.pColorAttachmentFormats = j->cf;
+    j->rci.depthAttachmentFormat = (VkFormat)k->depth_format;
+    j->rci.stencilAttachmentFormat = has_stencil((VkFormat)k->depth_format) ? (VkFormat)k->depth_format : VK_FORMAT_UNDEFINED;
+    j->pci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+    j->pci.pNext = &j->rci;
     if (s_rp) {     /* built for a render pass of the same formats (load and store choices do not matter) */
         RPKey rk;
         memset(&rk, 0, sizeof rk);
@@ -2198,35 +2618,65 @@ static VkPipeline get_pipeline(const VkrPipeKey *k, VkrShader *const sh[3], Layo
         for (i = 0; i < k->ncolor && i < 4; i++) rk.cfmt[i] = k->color_format[i];
         rk.dfmt = k->depth_format;
         rk.samples = k->samples ? k->samples : 1;
-        pci.pNext = NULL;
-        pci.renderPass = get_rp(&rk);
-        pci.subpass = 0;
+        j->pci.pNext = NULL;
+        j->pci.renderPass = rp ? rp : get_rp(&rk);
+        j->pci.subpass = 0;
     }
-    pci.stageCount = nst;
-    pci.pStages = stg;
-    pci.pVertexInputState = &vi;
-    pci.pInputAssemblyState = &ia;
-    pci.pViewportState = &vps;
-    pci.pRasterizationState = &rs;
-    pci.pMultisampleState = &ms;
-    pci.pDepthStencilState = &ds;
-    pci.pColorBlendState = &cb;
-    pci.pDynamicState = &dy;
-    pci.layout = l->layout;
-    {
-    VkResult pr = vkCreateGraphicsPipelines(vkr.dev, g.pcache, 1, &pci, NULL, &p->pipe);
-    if (pr != VK_SUCCESS) {
-        static int reported;
-        if (reported++ < 8)
-            VKR_LOG("pipeline creation failed (VkResult %d; %u stages, %u inputs, %u colour)\n", (int)pr, nst, k->nattr,
-                    k->ncolor);
-        p->pipe = VK_NULL_HANDLE;
-    }
-    }
-    st.pipes++;
-    s_pipes_made++;
+    j->pci.stageCount = nst;
+    j->pci.pStages = j->stg;
+    j->pci.pVertexInputState = &j->vi;
+    j->pci.pInputAssemblyState = &j->ia;
+    j->pci.pViewportState = &j->vps;
+    j->pci.pRasterizationState = &j->rs;
+    j->pci.pMultisampleState = &j->ms;
+    j->pci.pDepthStencilState = &j->ds;
+    j->pci.pColorBlendState = &j->cb;
+    j->pci.pDynamicState = &j->dy;
+    j->pci.layout = layout;
+}
+
+/* may_skip: the draw can be left out while its pipeline is built. NULL: not ready (or it cannot be made). */
+static VkPipeline get_pipeline(const VkrPipeKey *k, VkrShader *const sh[3], Layout *l, int may_skip)
+{
+    uint32_t h = key_hash(k, sizeof *k) & (PIPE_HASH - 1), i;
+    Pipe *p;
+    PipeJob *j;
+    for (p = s_pipes[h]; p; p = p->next)
+        if (!memcmp(&p->key, k, sizeof *k)) {
+            if (p->job) goto pending;
+            return p->pipe;
+        }
+    p = (Pipe *)calloc(1, sizeof *p);
+    j = (PipeJob *)calloc(1, sizeof *j);
+    if (!p || !j) { free(p); free(j); return VK_NULL_HANDLE; }
+    p->key = *k;
+    p->job = j;
+    for (i = 0; i < 3; i++)
+        if (sh[i]) { j->sh[i] = sh[i]; sh[i]->refs++; }
+    pipe_fill(j, k, sh, l->layout, VK_NULL_HANDLE);
     p->next = s_pipes[h];
     s_pipes[h] = p;
+    if (!pipe_workers()) {
+        j->result = vkCreateGraphicsPipelines(vkr.dev, g.pcache, 1, &j->pci, NULL, &j->pipe);
+        pipe_finish(p);
+        return p->pipe;
+    }
+    pipe_queue(j, !may_skip);
+pending:
+    if (!may_skip) {
+        double t = now_ms();
+        if (p->job && getenv("VKR_STATS")) VKR_LOG("waited-for pipeline: %ux%u colours %u format %u depth %u, attrs %u\n", pass.color[0] ? pass.color[0]->w : pass.depth ? pass.depth->w : 0,
+            pass.color[0] ? pass.color[0]->h : pass.depth ? pass.depth->h : 0, pass.ncolor, k->color_format[0], k->depth_format, k->nattr);
+        pipe_wait(p->job, -1.0);
+        vkr_t1(VKR_T_PIPE_SYNC, t);
+    } else {
+        double t0 = now_ms(), left = s_pj_left > 0.0 ? s_pj_left : 0.0;
+        int done = pipe_wait(p->job, left);
+        s_pj_left -= now_ms() - t0;
+        vkr_t1(VKR_T_PIPE_WAIT, t0);
+        if (!done) { st.skipped++; return VK_NULL_HANDLE; }
+    }
+    pipe_finish(p);
     return p->pipe;
 }
 
@@ -2393,6 +2843,17 @@ static int hang_test(VkrDraw *d)
     return 1;
 }
 
+/* 1 when this pass's target is drawn anew each frame: the scene, and in play its glow and blur steps (wide pictures;
+ * a square one may be a texture made once) */
+static int redrawn(void)
+{
+    extern int h2_game_in_map(void) __attribute__((weak));
+    const VkrImage *c = pass.ncolor ? pass.color[0] : NULL;
+    if (!c) return 0;
+    if (pass.depth && c->w >= 600 && c->h >= 400) return 1;
+    return c->w != c->h && c->w >= 100 && h2_game_in_map && h2_game_in_map();
+}
+
 static int prepare(VkrDraw *d)
 {
     VkrShader *sh[3] = { d->vs, d->gs, d->ps };
@@ -2428,9 +2889,9 @@ static int prepare(VkrDraw *d)
     if (pass.depth_off) {               /* the depth is attached for the pass's sake only */
         VkrPipeKey k = d->key;
         k.depth_test = k.depth_write = k.stencil_test = 0;
-        p = get_pipeline(&k, sh, l);
-    } else
-        p = get_pipeline(&d->key, sh, l);
+        p = get_pipeline(&k, sh, l, 0);
+    } else      /* only what is drawn again next frame may be left out of this one */
+        p = get_pipeline(&d->key, sh, l, redrawn());
     if (!p || !begin_pass()) return 0;
     c = vkr_cmd();
     vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
@@ -3057,6 +3518,10 @@ int vkr_init(void)
         s_rp = !has_dyn || (getenv("VKR_RENDERPASS") && getenv("VKR_RENDERPASS")[0] == '1');
         if (!s_no_push) exts[next++] = VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME;
         if (s_want_window) exts[next++] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
+#if defined(__ANDROID__) && defined(VK_GOOGLE_display_timing)
+        if (s_want_window && vkr_has_ext(VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME))
+            exts[next++] = VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME;     /* even frame times (vk_output.c pace) */
+#endif
         vkr.has_window = s_want_window;
         if (!s_rp && !core13) {
             exts[next++] = VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME;
@@ -3165,8 +3630,10 @@ int vkr_init(void)
             n = 0;
         }
         VKR_LOG("pipeline cache: %zu KB from the last run\n", n / 1024);
+        s_pcache_had = n != 0;
         free(data);
     }
+    pipe_workers();
     g.serial = 1;
     g.completed = 0;
     begin_cmd();
@@ -3175,6 +3642,7 @@ int vkr_init(void)
             VK_VERSION_MAJOR(vkr.props.apiVersion), VK_VERSION_MINOR(vkr.props.apiVersion),
             VK_VERSION_PATCH(vkr.props.apiVersion), vkr.has_bc ? "native" : "decoded on upload",
             vkr.has_d24s8 ? "yes" : "no (D32S8)", vkr.has_geom ? "yes" : "no");
+    vkr_pipes_prewarm(NULL);
     return 1;
 }
 
@@ -3212,34 +3680,82 @@ void vkr_buffer_copy(VkrBuffer *dst, VkDeviceSize doff, VkrBuffer *src, VkDevice
 /* ======================================================================== */
 /* Saves the pipeline cache when new pipelines were made, at most every 15 s (a temporary file, then renamed:
  * an app killed mid-write keeps the old one). */
+static void pcache_write(void)
+{
+    static pthread_mutex_t one = PTHREAD_MUTEX_INITIALIZER;
+    char p[1024], tmp[1100];
+    size_t n = 0;
+    void *data;
+    FILE *f;
+    pthread_mutex_lock(&one);
+    if (pcache_path(p, sizeof p) && vkGetPipelineCacheData(vkr.dev, g.pcache, &n, NULL) == VK_SUCCESS && n &&
+        (data = malloc(n)) != NULL) {
+        if (vkGetPipelineCacheData(vkr.dev, g.pcache, &n, data) == VK_SUCCESS) {
+            snprintf(tmp, sizeof tmp, "%s.tmp", p);
+            if ((f = fopen(tmp, "wb")) != NULL) {
+                int ok = fwrite(data, 1, n, f) == n;
+                ok = !fclose(f) && ok;
+                if (ok && !rename(tmp, p))
+                    VKR_LOG("pipeline cache saved: %zu KB, %u pipelines made\n", n / 1024, s_pipes_made);
+                else remove(tmp);
+            }
+        }
+        free(data);
+    }
+    pthread_mutex_unlock(&one);
+}
+
+/* now: at quit, on this thread; else a worker writes it, so the picture does not wait for the storage */
 static void pcache_save(int now)
 {
     static unsigned saved_at;
     static double last;
     double t = now_ms();
-    char p[1024], tmp[1100];
-    size_t n = 0;
-    void *data;
-    FILE *f;
+    PipeJob *j;
     if (s_pipes_made == saved_at || (!now && t - last < 15000.0) || !g.pcache) return;
     last = t;
     saved_at = s_pipes_made;
-    if (!pcache_path(p, sizeof p) || vkGetPipelineCacheData(vkr.dev, g.pcache, &n, NULL) != VK_SUCCESS || !n) return;
-    if (!(data = malloc(n))) return;
-    if (vkGetPipelineCacheData(vkr.dev, g.pcache, &n, data) == VK_SUCCESS) {
-        snprintf(tmp, sizeof tmp, "%s.tmp", p);
-        if ((f = fopen(tmp, "wb")) != NULL) {
-            int ok = fwrite(data, 1, n, f) == n;
-            ok = !fclose(f) && ok;
-            if (ok && !rename(tmp, p)) VKR_LOG("pipeline cache saved: %zu KB, %u pipelines made\n", n / 1024, s_pipes_made);
-            else remove(tmp);
-        }
-    }
-    free(data);
+    if (!now && s_pj_threads > 0 && (j = (PipeJob *)calloc(1, sizeof *j)) != NULL) {
+        j->save = 1;
+        pipe_queue(j, 0);
+    } else
+        pcache_write();
 }
 
 /* at quit (the app): what the last 15 s made, too */
-void vkr_pcache_save_now(void) { pcache_save(1); }
+void vkr_pcache_save_now(void) { pcache_save(1); recipe_save(); }
+
+/* After the shaders are built (part1.c): the known pipelines, on the worker threads. */
+void vkr_pipes_prewarm(const char *shipped)
+{
+    char p[1024], t[80], had[80] = "";
+    uint32_t n, mine = 0, more = 0;
+    FILE *f;
+    const char *e = getenv("VKR_PREWARM");
+    if (shipped) snprintf(s_warm_list, sizeof s_warm_list, "%s", shipped);
+    /* the shaders and the device are ready in either order: the second one starts it */
+    if (__sync_add_and_fetch(&s_warm_ready, 1) != 2 || !pipe_workers()) return;
+    shipped = s_warm_list[0] ? s_warm_list : NULL;
+    pthread_mutex_lock(&s_rcp_lock);
+    if (recipe_path(p, sizeof p)) mine = recipe_read(p);
+    s_rcp_saved = s_rcp_n;
+    if (shipped) more = recipe_read(shipped);
+    n = s_rcp_n;
+    pthread_mutex_unlock(&s_rcp_lock);
+    VKR_LOG("pipelines: %u known (%u from the shipped list)\n", mine + more, more);
+    if (!n || (e && e[0] == '0')) return;
+    if (warm_stamp(p, sizeof p, t, sizeof t, n) && s_pcache_had && (f = fopen(p, "rb")) != NULL) {
+        size_t k = fread(had, 1, sizeof had - 1, f);
+        had[k] = 0;
+        fclose(f);
+        if (!strcmp(had, t)) return;            /* done on an earlier start */
+    }
+    pthread_mutex_lock(&s_pj_lock);
+    s_warm_t0 = now_ms();
+    s_warm_n = n;
+    pthread_cond_broadcast(&s_pj_work);
+    pthread_mutex_unlock(&s_pj_lock);
+}
 
 /* VKR_AUTO_SCALE (default on, 0 = off): a GPU that cannot draw the game's 30 fps frame in time (over 30 ms of
  * GPU work per frame, ~2 windows of 60 frames) renders the 3D a step smaller: 7/8, 3/4, 2/3 of the scale it
@@ -3306,6 +3822,8 @@ static void as_save(float top, int menu, int map)
 }
 /* h2_diag.c: 1 while a map other than the main menu is loaded (weak: tools without the game have none) */
 extern int h2_game_in_map(void) __attribute__((weak));
+extern int app_auto_rate_60(void) __attribute__((weak));        /* android/app_menu.c */
+extern void app_auto_rate_drop(const char *why) __attribute__((weak));
 static void auto_scale_frame(void)
 {
     const float *lv = as_lv;
@@ -3382,6 +3900,27 @@ static void auto_scale_frame(void)
                c->peak * (lv[c->level - 1] / lv[c->level]) * (lv[c->level - 1] / lv[c->level]) < budget - 4.0
                ? c->hold : 0;
     if (c->nwin >= c->hold && !c->under) { c->nwin = 0; c->peak = 0; }   /* did not fit: judge the next block afresh */
+    if (app_auto_rate_60 && app_auto_rate_60() && cur) {
+        /* Frame rate Auto at 60, in play: never less sharp than the Xbox for it (the onn tablet held 60 only at
+         * 0.67x, 2026-12-22). When 1x does not fit, over the last ten seconds or so, 30 fps at 1x is the better
+         * picture. A player who picks 60 fps gets the smaller sizes. */
+        static int hard;
+        if (c->level > 0 && top * lv[c->level] < 0.999f && top > 0.999f) {      /* a size kept from 60 fps by choice */
+            while (c->level > 0 && top * lv[c->level] < 0.999f) c->level--;
+            c->over = c->under = c->nwin = 0;
+            c->peak = 0;
+            mine = top * lv[c->level];
+            VKR_LOG("auto scale: map back to %.3fx (frame rate Auto)\n", mine);
+            gpu_scale_set_value(mine);
+            as_save(top, cx[0].level, cx[1].level);
+            return;
+        }
+        if (top * lv[c->level + 1 < AS_NLV ? c->level + 1 : c->level] < 0.999f) {
+            hard += avg > budget ? 1 : hard > 0 ? -1 : 0;
+            if (hard >= 10) { hard = 0; app_auto_rate_drop("the GPU needs longer than a 60th of a second at 1x"); }
+            c->over = 0;
+        } else hard = 0;
+    }
     if (c->over >= 2 && c->level < AS_NLV - 1 && top * lv[c->level + 1] >= AS_FLOOR) {
         c->level++;
         /* it went back up and over again soon after: wait twice as long before the next step up (up to ~4 min) */
@@ -3409,16 +3948,18 @@ void vkr_stats_frame(void)
     static int on = -1, s_ab = -1;
     static unsigned frames;
     static double t0;
+    slow_frame();
     pcache_save(0);
+    pipe_frame();
     auto_scale_frame();
     if (on < 0) { on = getenv("VKR_STATS") && !strcmp(getenv("VKR_STATS"), "1"); t0 = now_ms(); }
     if (!on || ++frames < 120) return;
     {
         double f = frames, dt = now_ms() - t0;
         fprintf(stderr, "[VKR-STATS] %.1f ms/frame | per frame: draws %.0f passes %.1f submits %.1f waits %.1f (%.1f ms) "
-                        "barriers %.1f uploads %.1f (%.0f KB) readbacks %.1f new pipelines %.1f feedback %.1f | GPU %.1f ms%s\n",
+                        "barriers %.1f uploads %.1f (%.0f KB) readbacks %.1f new pipelines %.1f feedback %.1f skipped %.1f | GPU %.1f ms%s\n",
                 dt / f, st.draws / f, st.passes / f, st.submits / f, st.waits / f, st.wait_ms / f, st.barriers / f,
-                st.uploads / f, st.upload_bytes / f / 1024.0, st.readbacks / f, st.pipes / f, st.feedback / f, st.gpu_ms / f,
+                st.uploads / f, st.upload_bytes / f / 1024.0, st.readbacks / f, st.pipes / f, st.feedback / f, st.skipped / f, st.gpu_ms / f,
                 s_ab < 1 ? "" : s_ab_off ? " | ab off" : " | ab on");
         if (s_ab < 0) s_ab = getenv("VKR_AB") && getenv("VKR_AB")[0] == '1';
         if (s_ab == 1) {

@@ -249,8 +249,8 @@ int SDL_main(int argc, char **argv)
      * (rc_prebuild_start), copied when missing or changed. The APK names differ ("apk_" first): SDL_RWFromFile
      * opens a file of that name in the app's own folder before the APK's asset, so with one name the first copy
      * would be found again and a newer list in the APK never copied. */
-    for (int asset = 0; asset < 2; asset++) {
-        static const char *const names[2] = { "shader_keys.bin", "shader_vs_pack.bin" };
+    for (int asset = 0; asset < 3; asset++) {
+        static const char *const names[3] = { "shader_keys.bin", "shader_vs_pack.bin", "vk_pipes_pack.bin" };
         char path[1024], from[64];
         SDL_RWops *in;
         snprintf(from, sizeof from, "apk_%s", names[asset]);

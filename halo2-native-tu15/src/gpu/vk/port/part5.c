@@ -67,6 +67,10 @@ static void vsh_finish(Vsh *v)
 
     v->vs = shader_from_blob(v->blob, BLOB_SIZE(v->blob));
     ok = v->vs != NULL;
+    if (ok) {
+        v->vs->has_ckey = v->has_ckey;
+        memcpy(v->vs->ckey, v->ckey, sizeof v->ckey);
+    }
     if (!ok)
         fprintf(stderr, "[GPU-VK] creating vertex-program shader failed\n");
     if (ok && v->nin && !memcmp(v->conv, no_conv, sizeof no_conv)) {
@@ -943,8 +947,9 @@ static Vsh *get_vsh(const Nv2aXVsBatch *b)
             void *bytes = NULL;
             size_t size = 0;
             VkdShaderBlob *cached = NULL;
-            if (gpu_pscache_load(v->src, v->len, "vsh", "vs_main", "vs_5_0", VSH_COMPILE_FLAGS,
-                                 &bytes, &size)) {
+            int hit = gpu_pscache_load(v->src, v->len, "vsh", "vs_main", "vs_5_0", VSH_COMPILE_FLAGS, &bytes, &size);
+            v->has_ckey = gpu_pscache_last_key(v->ckey);
+            if (hit) {
                 const VkdShaderBlob *cb = (const VkdShaderBlob *)bytes;
                 /* a SPIR-V blob whole (an entry of another kind or cut short is compiled again) */
                 if (size >= sizeof *cb && cb->magic == VKD_SHADER_MAGIC && BLOB_SIZE(cb) <= size &&

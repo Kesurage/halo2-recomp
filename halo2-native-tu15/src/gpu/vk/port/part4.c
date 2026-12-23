@@ -2343,6 +2343,8 @@ typedef struct {
     uint8_t hud_ky;                     /* and clip y = c[hud_ky] . input 0 (0: not found; split-screen HUD rows) */
     uint8_t hud_kx, hud_kw;             /* 2D through a matrix: clip x = c[hud_kx] . input 0, clip w = c[hud_kw] . input 0,
                                          * then the c[10]/c[11] epilogue (HUD numbers and text; 0: not this shape) */
+    int has_ckey;               /* its shader cache entry (vk_core.c's pipeline list) */
+    unsigned char ckey[32];
 } Vsh;
 
 static Vsh *s_vsh;

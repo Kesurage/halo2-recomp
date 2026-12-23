@@ -357,8 +357,63 @@ void vkr_output_set_vzoom(float z) { s_vzoom = z >= 1.0f && z <= 2.0f ? z : 1.0f
 static volatile float s_hcrop = 1.0f;
 void vkr_output_set_hcrop(float z) { s_hcrop = z >= 1.0f && z <= 2.0f ? z : 1.0f; }
 
+#if defined(__ANDROID__) && defined(VK_GOOGLE_display_timing)
+/* Even frame times. The game makes a frame every 16.7 or 33.3 ms, but each was shown at the first refresh after its
+ * GPU work ended: on a 120 Hz screen one in four came a refresh early or late (Galaxy S23+, 2026-12-22), which looks
+ * like stutter at a steady rate. So each frame names the refresh it is meant for: the last one's plus the game's
+ * step, moved by a refresh only when the frame would miss it, or has long been waiting for it.
+ * VKR_PACE=0 turns it off. Returns 0 when the frame is to be shown as soon as it can be. */
+static uint64_t pace(void)
+{
+    static int on = -1, early;
+    static PFN_vkGetRefreshCycleDurationGOOGLE get;
+    static uint64_t refresh, last;
+    static unsigned frames;
+    extern int g_halo2_single_vblank;
+    struct timespec ts;
+    uint64_t now, want, need;
+    unsigned k;
+    if (on < 0) {
+        const char *e = getenv("VKR_PACE");
+        get = (PFN_vkGetRefreshCycleDurationGOOGLE)vkGetDeviceProcAddr(vkr.dev, "vkGetRefreshCycleDurationGOOGLE");
+        on = !(e && e[0] == '0') && get && vkr_has_ext(VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME);
+        OUT_LOG("even frame times %s\n", on ? "on" : "off");
+    }
+    if (!on) return 0;
+    if (!(frames++ % 60)) {     /* the refresh rate can change in play */
+        VkRefreshCycleDurationGOOGLE d = { 0 };
+        if (get(vkr.dev, s_sc, &d) == VK_SUCCESS && d.refreshDuration > 2000000u && d.refreshDuration < 40000000u) {
+            if (!refresh || (d.refreshDuration > refresh ? d.refreshDuration - refresh : refresh - d.refreshDuration) > 200000u)
+                OUT_LOG("screen refresh %.2f ms\n", d.refreshDuration / 1e6);
+            refresh = d.refreshDuration;
+        }
+    }
+    if (!refresh) return 0;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    now = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+    k = (unsigned)((g_halo2_single_vblank ? 16683333ull : 33366667ull) + refresh / 2) / (unsigned)refresh;
+    if (k < 1) k = 1;
+    {   /* the GPU has this long before its refresh, at least */
+        double g = vkr_gpu_ms();
+        need = (uint64_t)((g > 0.0 && g < 40.0 ? g : 8.0) * 1e6) + 3000000ull;
+    }
+    want = last + k * refresh;
+    if (want + 200000000ull < now || want > now + 200000000ull) want = now + need;  /* the first, or after a pause */
+    while (want < now + need) { want += refresh; early = 0; }
+    if (want > now + need + refresh + refresh / 2) {
+        if (++early > 30) { want -= refresh; early = 0; }
+    } else early = 0;
+    last = want;
+    return want - refresh / 4;  /* shown at the first refresh not before this */
+}
+#endif
+
 static int present_window(VkrImage *img, uint32_t w, uint32_t h)
 {
+#if defined(__ANDROID__) && defined(VK_GOOGLE_display_timing)
+    VkPresentTimesInfoGOOGLE pt = { VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE };
+    VkPresentTimeGOOGLE when;
+#endif
     uint32_t idx, i = s_sem_i;
     VkResult r;
     VkCommandBuffer c;
@@ -368,8 +423,11 @@ static int present_window(VkrImage *img, uint32_t w, uint32_t h)
     VkPresentInfoKHR pi = { VK_STRUCTURE_TYPE_PRESENT_INFO_KHR };
     float sx, sy, s;
     int32_t ow, oh, ox, oy;
+    double t0;
 
+    t0 = vkr_t0();
     r = vkAcquireNextImageKHR(vkr.dev, s_sc, UINT64_MAX, s_acquired[i], VK_NULL_HANDLE, &idx);
+    vkr_t1(VKR_T_PRESENT, t0);
     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_ERROR_SURFACE_LOST_KHR) { s_sc_broken = 1; return 0; }
     if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) return 0;
     vkr_end_pass();
@@ -428,7 +486,17 @@ overlays:
     pi.swapchainCount = 1;
     pi.pSwapchains = &s_sc;
     pi.pImageIndices = &idx;
+#if defined(__ANDROID__) && defined(VK_GOOGLE_display_timing)
+    when.presentID = 0;
+    if ((when.desiredPresentTime = pace()) != 0) {
+        pt.swapchainCount = 1;
+        pt.pTimes = &when;
+        pi.pNext = &pt;
+    }
+#endif
+    t0 = vkr_t0();
     r = vkQueuePresentKHR(vkr.queue, &pi);
+    vkr_t1(VKR_T_PRESENT, t0);
     /* SUBOPTIMAL: on Android an unrotated swapchain on a rotated display; the compositor rotates it, so keep it */
     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_ERROR_SURFACE_LOST_KHR) s_sc_broken = 1;
     s_sem_i = (s_sem_i + 1) % MAX_SC;

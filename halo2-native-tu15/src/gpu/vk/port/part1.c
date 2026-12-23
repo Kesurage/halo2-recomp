@@ -866,6 +866,15 @@ static int read_key_list(const wchar_t *path, GpuRcKey **keys, int *n, int *cap)
     return added;
 }
 
+/* The shaders are there: now the pipelines made of them (vk_core.c), from the list beside the game files. */
+static void prewarm_pipes(void)
+{
+    char root[MAX_PATH], path[MAX_PATH + 32];
+    halo2_install_root(root, sizeof root);
+    snprintf(path, sizeof path, "%s/vk_pipes_pack.bin", root);
+    vkr_pipes_prewarm(path);
+}
+
 static DWORD WINAPI rc_prebuild_worker(LPVOID arg)
 {
     static const char name[] = "rc", entry[] = "ps_main", target[] = "ps_5_0";
@@ -902,6 +911,7 @@ static DWORD WINAPI rc_prebuild_worker(LPVOID arg)
         InterlockedExchange(&s_pre_running, 0);
         fprintf(stderr, "[GPU-PSCACHE] prebuild done: %ld of %ld shaders compiled in %.1f s\n",
                 (long)s_pre_built, (long)s_pre_n, (qpc_ms() - s_pre_started) / 1000.0);
+        prewarm_pipes();
     }
     return 0;
 }
@@ -1025,6 +1035,7 @@ static DWORD WINAPI rc_prebuild_scan(LPVOID arg)
     InterlockedExchange(&s_pre_n, keep);
     if (!keep) {
         InterlockedExchange(&s_pre_running, 0);
+        prewarm_pipes();
         return 0;
     }
     s_pre_threads = threads;
@@ -1136,6 +1147,9 @@ static void rc_key_record(const GpuRcKey *k)
 
 static VkrShader *get_rc_shader(const GpuRcKey *k)
 {
+    double t0;
+    int hit, have_ckey = 0;
+    unsigned char ckey[32] = { 0 };
     static char src[64 * 1024];
     static const char name[] = "rc", entry[] = "ps_main", target[] = "ps_5_0";
     size_t len, cached_size = 0;
@@ -1172,8 +1186,11 @@ static VkrShader *get_rc_shader(const GpuRcKey *k)
         }
     }
     started = qpc_ms();
-    if (gpu_pscache_load(src, len, name, entry, target, SHADER_COMPILE_FLAGS,
-                         &cached, &cached_size)) {
+    t0 = vkr_t0();
+    hit = gpu_pscache_load(src, len, name, entry, target, SHADER_COMPILE_FLAGS, &cached, &cached_size);
+    have_ckey = gpu_pscache_last_key(ckey);
+    vkr_t1(VKR_T_CACHE, t0);
+    if (hit) {
         ps = shader_from_blob(cached, cached_size);
         free(cached);
         if (!ps)
@@ -1183,7 +1200,10 @@ static VkrShader *get_rc_shader(const GpuRcKey *k)
         started = qpc_ms();
         perf_started = perf ? bruteforce_perf_clock() : 0;
         if (g_rpz_on > 0) rpz_count(RPZ_SHADER_COMPILE, 1);
-        if (!compile(src, len, name, entry, target, &blob)) {
+        t0 = vkr_t0();
+        hit = compile(src, len, name, entry, target, &blob);
+        vkr_t1(VKR_T_COMPILE, t0);
+        if (!hit) {
             if (perf)
                 bruteforce_perf_record_pixel_shader_compile(
                     0, bruteforce_perf_clock() - perf_started);
@@ -1210,6 +1230,8 @@ static VkrShader *get_rc_shader(const GpuRcKey *k)
         }
         free(blob);
     }
+    ps->has_ckey = have_ckey;
+    memcpy(ps->ckey, ckey, sizeof ps->ckey);
     s_ps[s_nps].key = *k;
     s_ps[s_nps].ps = ps;
     {

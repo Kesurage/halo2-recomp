@@ -142,12 +142,23 @@ typedef struct VkrShader {
     VkdShaderInfo info;
     uint64_t id;
     int refs;
+    int has_ckey;               /* made from the shader cache's entry ckey (shader_cache.c) */
+    unsigned char ckey[32];
 } VkrShader;
 /* stage: VKD_STAGE_*; HLSL compiled by glslang (vk_hlsl.cpp) */
 VkrShader *vkr_shader_hlsl(const char *src, size_t len, const char *name, const char *entry, uint32_t stage,
                            char **log);
 VkrShader *vkr_shader_spirv(const VkdShaderBlob *blob);
 void vkr_shader_release(VkrShader *s);
+void vkr_pipes_prewarm(const char *shipped);    /* once the shaders are built: the known pipelines (vk_core.c) */
+
+/* Slow frames (VKR_STATS=1): what the render thread spent time on, printed for a frame over 45 ms. */
+enum { VKR_T_PIPE_SYNC, VKR_T_PIPE_WAIT, VKR_T_MODULE, VKR_T_CACHE, VKR_T_COMPILE, VKR_T_IMAGE, VKR_T_VSWAIT,
+       VKR_T_GPUWAIT, VKR_T_SUBMIT, VKR_T_PRESENT, VKR_T_COUNT };
+double vkr_t0(void);
+int vkr_has_ext(const char *name);          /* a device extension the driver offers */
+double vkr_gpu_ms(void);                    /* the GPU time of a recent frame, ms (0: not measured) */
+void vkr_t1(int what, double t0);
 
 /* ---- pipeline state ---- */
 typedef struct {
