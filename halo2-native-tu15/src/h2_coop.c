@@ -38,6 +38,10 @@
 #ifdef H2_LINUX_SERVER
 #include <sys/statvfs.h>
 #endif
+#ifndef _WIN32
+#include <strings.h>
+#include <unistd.h>
+#endif
 
 /* Co-op log: every [COOP] line goes to the game log (stderr) and, while co-op is on, also to its own file,
  * data\logs\coop-YYYYMMDD-HHMMSS.log, each line stamped with the wall clock and flushed at once, so a crash or a
@@ -47,6 +51,10 @@
  * gets its own file; a solo, split-screen or multiplayer game ends it. */
 #define COOP_PRE_LINES 300
 static FILE *s_coop_file;
+/* The object, step and call traces of the desync hunt (h2_coop_phase, h2_coop_ostep, h2_ctrace_ret): 60% of the game
+ * thread on an Android tablet (2026-12-22, 12 fps). Off for players; on in the Windows development build, or anywhere
+ * with data\coop_deep.flag. The seed check, the state hashes, the fingerprints and the auto resync do not need them. */
+static int s_deep;
 static int s_coop_active;
 static CRITICAL_SECTION s_coop_cs;
 static int s_coop_cs_ready;
@@ -222,7 +230,9 @@ static void coop_dump_prune(void)
 {
     enum { DUMP_MAX = 8192 };
     static DumpFile *list;
-    const ULONGLONG cap = 20ull << 30, want_free = 20ull << 30;
+    /* players: none are written any more (s_deep), and what 1.1.3 to 1.2.5 left behind goes, unless this is a
+     * development PC (data\coop_sync.flag or coop_dump.flag) */
+    ULONGLONG cap = 20ull << 30, want_free = 20ull << 30;
     char dir[MAX_PATH], pat[MAX_PATH], p[MAX_PATH];
     WIN32_FIND_DATAA fd;
     HANDLE h;
@@ -230,6 +240,14 @@ static void coop_dump_prune(void)
     ULARGE_INTEGER fa, ft, ff;
     int n = 0, i, removed = 0;
     if (!list && !(list = (DumpFile *)malloc(sizeof(DumpFile) * DUMP_MAX))) return;
+    if (!s_deep) {
+        coop_data_path(p, sizeof p, "coop_sync.flag");
+        if (GetFileAttributesA(p) == INVALID_FILE_ATTRIBUTES) {
+            coop_data_path(p, sizeof p, "coop_dump.flag");
+            if (GetFileAttributesA(p) == INVALID_FILE_ATTRIBUTES) cap = 0;
+        }
+        if (!cap) { coop_data_path(p, sizeof p, "logs\\coop-imp.txt"); DeleteFileA(p); }
+    }
     coop_data_path(dir, sizeof dir, "logs");
     snprintf(pat, sizeof pat, "%s\\coop-*.bin", dir);
     h = FindFirstFileA(pat, &fd);
@@ -255,7 +273,7 @@ static void coop_dump_prune(void)
         snprintf(p, sizeof p, "%s\\%s", dir, list[i].name);
         if (DeleteFileA(p)) { total -= list[i].size; freeb += list[i].size; gone += list[i].size; removed++; }
     }
-    coop_log("[COOP] dumps: removed the %d oldest (%.1f GB) to stay under 20 GB of dumps with 20 GB free (now %.1f GB of dumps, %.1f GB free)\n",
+    coop_log("[COOP] dumps: removed the %d oldest (%.1f GB); now %.1f GB of dumps, %.1f GB free\n",
              removed, gone / 1073741824.0, total / 1073741824.0, freeb / 1073741824.0);
 }
 
@@ -280,7 +298,15 @@ static void coop_init(void)
         (void)e;
     }
 #else
-    e = getenv("RECOMP_COOP_SYNC");  s_on = e && e[0] == '1';
+#ifndef _WIN32
+    {   /* the Linux game and the Android app: on, as in the Windows player builds, unless settings.txt has
+         * systemlink_coop=0 (-1: not there). The dedicated server has no app_menu.c and stays off: it hosts
+         * multiplayer only. */
+        extern int app_menu_value(const char *name) __attribute__((weak));
+        s_on = app_menu_value && app_menu_value("systemlink_coop") != 0;
+    }
+#endif
+    e = getenv("RECOMP_COOP_SYNC");  if (e) s_on = e[0] == '1';
     e = getenv("RECOMP_COOP_DUMP");  s_dump = e && e[0] == '1';
     {
         char w[16] = "";
@@ -321,6 +347,17 @@ static void coop_init(void)
 #if defined(_M_X64)
     /* The CRT picks FMA3 versions of sin/cos/atan2/log2/exp... by CPU; lockstep needs the same bits on every PC */
     if (s_on) { _set_FMA3_enable(0); coop_log("[COOP] CRT math: FMA3 paths off (the same results on every CPU)\n"); }
+#endif
+#if defined(_WIN32) && !defined(H2_RELEASE)
+    s_deep = 1;
+#endif
+    data_path(p, sizeof p, "coop_deep.flag");
+    if (GetFileAttributesA(p) != INVALID_FILE_ATTRIBUTES) s_deep = 1;
+    if (s_on && s_deep) coop_log("[COOP] deep trace on: every object hashed 30 times an update (slow)\n");
+#ifdef H2_COREMATH
+    if (s_on) coop_log("[COOP] game math: CORE-MATH (the same results on Windows, Linux and Android)\n");
+#else
+    if (s_on) coop_log("[COOP] game math: this system's own library (co-op with another system may split)\n");
 #endif
     data_path(p, sizeof p, "coop_template.bin");
     f = fopen(p, "rb");
@@ -1388,6 +1425,7 @@ static void hkp_ring_add(int32_t tick)
 }
 static void hkp_ring_dump(const char *stamp)
 {
+    if (!s_deep) return;
     char name[96], p[MAX_PATH];
     FILE *f;
     uint32_t k, start = HKP_START, n = 0;
@@ -1412,6 +1450,7 @@ static FILE *s_imp_f;
 static int s_imp_n;
 void h2_imp_trace(int kind, uint32_t h, uint32_t caller, uint32_t a, uint32_t b)
 {
+    if (!s_deep) return;
     uint32_t arr = MEM32(0x52D68C), e;
     int32_t tick = s_cur ? (int32_t)s_cur->tick : -1;
     if (!s_imp_f) {
@@ -1435,6 +1474,7 @@ void h2_imp_trace(int kind, uint32_t h, uint32_t caller, uint32_t a, uint32_t b)
  * Every call inside a tick goes to coop-imp.txt with all of the impact's fields it reads (and a hash of the record). */
 void h2_impfx_trace(uint32_t imp, uint32_t ret, float x5)
 {
+    if (!s_deep) return;
     uint32_t arr = MEM32(0x52D68C), base, h = 2166136261u, w;
     if (!s_init || !s_on || !s_in_tick || !s_cur || !imp) return;
     if (!s_imp_f) {
@@ -1455,6 +1495,7 @@ void h2_impfx_trace(uint32_t imp, uint32_t ret, float x5)
  * handles impacts keep at +0x30: kind 3 new (from 0x18BD80), 4 delete (datum_delete on that table) */
 void h2_ls_trace(int kind, uint32_t h, uint32_t caller, uint32_t a, uint32_t b)
 {
+    if (!s_deep) return;
     uint32_t arr = MEM32(0x4F9B5C), e;
     int32_t tick = s_cur ? (int32_t)s_cur->tick : -1;
     if (!s_imp_f) {
@@ -1517,6 +1558,7 @@ static void hkmem_begin(void)
 }
 static void hsum_dump(const char *stamp)
 {
+    if (!s_deep) return;
     char name[96], p[MAX_PATH];
     FILE *f;
     LONG n = s_hsum_n, start, cnt;
@@ -1533,6 +1575,7 @@ static void hsum_dump(const char *stamp)
 }
 static void hkring_dump(const char *stamp)
 {
+    if (!s_deep) return;
     char name[96], p[MAX_PATH];
     FILE *f;
     LONG n = s_hkrec_n, start, cnt;
@@ -1978,6 +2021,7 @@ static void state_hash(TickRec *r)
 }
 static void state_dump(void)
 {
+    if (!s_deep) return;
     char name[96], p[MAX_PATH];
     SYSTEMTIME st;
     FILE *f;
@@ -2020,6 +2064,7 @@ void h2_coop_hs_call(uint32_t fn, uint32_t thread, uint32_t sleep_after)
 }
 static void hs_dump(void)
 {
+    if (!s_deep) return;
     char name[96], p[MAX_PATH];
     SYSTEMTIME st;
     FILE *f;
@@ -2107,6 +2152,7 @@ void h2_coop_phase(int k)
 {
     uint32_t hp, data, size, hw, i, n = 0;
     PhRec *r;
+    if (!s_deep) return;
     if (!s_init || !s_on || !s_in_tick || !s_cur || k < 0 || k >= PH_N || !lockstep_world()) return;
     if (!s_ph && !(s_ph = (PhRec *)VirtualAlloc(NULL, sizeof(PhRec) * PH_TICKS, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)))
         return;
@@ -2331,6 +2377,7 @@ void h2_coop_ostep(uint32_t handle, int k)
 {
     uint32_t hp, data, size, i = handle & 0xFFFFu, e, body, blk, noff, nlen, w, h = 2166136261u;
     OsRec *r;
+    if (!s_deep) return;
     if (!s_init || !s_on || !s_in_tick || !s_cur || !lockstep_world()) return;
     hp = MEM32(0x4ECBD0);
     if (!hp || !(data = MEM32(hp + 0x44)) || !(size = MEM32(hp + 0x24)) || i >= MEM32(hp + 0x38)) return;
@@ -2380,6 +2427,7 @@ static void ostep_dump(const char *stamp)
 }
 static void phase_dump(void)
 {
+    if (!s_deep) return;
     char name[96], p[MAX_PATH];
     SYSTEMTIME st;
     FILE *f;
@@ -2415,6 +2463,7 @@ static void phase_dump(void)
 }
 static void act_dump(void)
 {
+    if (!s_deep) return;
     char name[96], p[MAX_PATH];
     SYSTEMTIME st;
     FILE *f;
@@ -2635,6 +2684,7 @@ static void leak_snap(void)
 }
 static void objring_dump(void)
 {
+    if (!s_deep) return;
     char name[96], p[MAX_PATH];
     SYSTEMTIME st;
     FILE *f;
@@ -3009,11 +3059,13 @@ void h2_coop_tick_end(void)
             coop_log("[COOP] state check: update %d, objects %08X, actors %08X, players %08X, seed %08X, script %08X, deep %08X\n",
                      (int)s_cur->tick, s_cur->objh, s_cur->acth, s_cur->plyh, MEM32(MEM32(0x4F3CD8)), s_cur->scrh,
                      s_cur->deeph);
-        state_snapshot(s_cur);
-        state_trace(s_cur);
-        objraw_dump(s_cur);
-        act_record(s_cur);
-        memdump_tick(s_cur->tick);
+        if (s_deep) {   /* the files and rings of the desync hunt: they write to the disk all through a game */
+            state_snapshot(s_cur);
+            state_trace(s_cur);
+            objraw_dump(s_cur);
+            act_record(s_cur);
+            memdump_tick(s_cur->tick);
+        }
         s_hk_last_tick = s_cur->tick;
         hkrec_tick(s_cur->tick);
         hkmem_end(s_cur->tick);
@@ -3709,6 +3761,20 @@ void h2_rs_client_dump_at(int32_t tick)
 /* 0, 1: the checkpoint file this handle is; -1 any other (looked up once per handle, forgotten at its close) */
 static int file_slot(HANDLE h)
 {
+#ifndef _WIN32
+    /* Linux, Android: the open file's name comes from /proc */
+    extern int w32_handle_fd(HANDLE h);
+    char lnk[40], path[512];
+    const char *b;
+    ssize_t k;
+    int fd = w32_handle_fd(h);
+    if (fd < 0) return -1;
+    snprintf(lnk, sizeof lnk, "/proc/self/fd/%d", fd);
+    if ((k = readlink(lnk, path, sizeof path - 1)) <= 0) return -1;
+    path[k] = 0;
+    b = strrchr(path, '/');
+    return b && (!strcasecmp(b, "/savegame0.bin") || !strcasecmp(b, "/savegame1.bin")) ? b[9] - '0' : -1;
+#else
     int i, slot = -1;
     WCHAR p[MAX_PATH + 8];
     DWORD n;
@@ -3719,6 +3785,7 @@ static int file_slot(HANDLE h)
         if (f && (!_wcsicmp(f, L"\\savegame0.bin") || !_wcsicmp(f, L"\\savegame1.bin"))) slot = f[9] - L'0';
     }
     return slot;
+#endif
 }
 
 static int rs_layout_ok(const uint8_t *ck)
@@ -3746,6 +3813,7 @@ static void rs_drop(void)
 
 static void rs_save_pair(void)
 {
+    if (!s_deep) return;
     char p[MAX_PATH], nm[96];
     SYSTEMTIME st;
     FILE *f;

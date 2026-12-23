@@ -86,8 +86,10 @@ endif()
 add_library(h2_gen OBJECT ${H2_GEN_SOURCES})
 target_include_directories(h2_gen PRIVATE ${H2_ROOT}/src ${H2_RECOMP_DIR} ${H2_RECOMP_DIR}/gen ${XBOXRECOMP_DIR}/include ${XBOXRECOMP_DIR}/src)
 target_compile_options(h2_gen PRIVATE -w -include stdint.h)
-# bionic's atan2 rounds differently from glibc's and the Windows CRT's: System Link splits (det_math.c)
-target_compile_definitions(h2_gen PRIVATE atan2=h2_det_atan2)
+# the same sin, cos, atan2... bits on every system (src/coremath/README.md)
+include(${H2_ROOT}/src/coremath/coremath.cmake)
+target_compile_options(h2_gen PRIVATE "SHELL:-include ${H2_COREMATH_HEADER}")
+set_property(SOURCE ${H2_ROOT}/src/h2_coop.c APPEND PROPERTY COMPILE_DEFINITIONS H2_COREMATH=1)
 
 set(H2_SERVER_SOURCES
     ${H2_ROOT}/src/recomp_manual.c
@@ -119,7 +121,7 @@ find_package(OpenSSL REQUIRED)
 if(NOT EXISTS ${H2_ROOT}/src/h2_buttons.c)
   list(APPEND H2_SERVER_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/hooks_stub.c)
 endif()
-add_executable(h2server ${H2_SERVER_SOURCES} $<TARGET_OBJECTS:h2_gen>)
+add_executable(h2server ${H2_SERVER_SOURCES} ${H2_COREMATH_OBJECTS} $<TARGET_OBJECTS:h2_gen>)
 include(${H2_ROOT}/cmake/h2_embed.cmake)
 h2_embed(h2server ${H2_ROOT})
 target_include_directories(h2server BEFORE PRIVATE ${H2_SERVER}/compat)
@@ -193,7 +195,7 @@ static const unsigned long long TP_BYTES[TP_PARTS] = { ${_tp_bytes}};
 ")
     set(LZMA_DIR ${H2_ROOT}/third_party/lzma)
     add_library(main SHARED ${H2_SERVER_SOURCES} ${CMAKE_CURRENT_SOURCE_DIR}/app_android.c ${CMAKE_CURRENT_SOURCE_DIR}/app_menu.c ${CMAKE_CURRENT_SOURCE_DIR}/app_touch.c
-        ${CMAKE_CURRENT_SOURCE_DIR}/det_math.c
+        ${H2_COREMATH_OBJECTS}
         ${CMAKE_CURRENT_SOURCE_DIR}/app_texpack.c
         ${H2_ROOT}/src/h2_buttons.c ${H2_ROOT}/src/h2_button_layout.c   # button prompts (issue #53)
         ${LZMA_DIR}/7zArcIn.c ${LZMA_DIR}/7zBuf.c ${LZMA_DIR}/7zCrc.c ${LZMA_DIR}/7zCrcOpt.c ${LZMA_DIR}/7zDec.c

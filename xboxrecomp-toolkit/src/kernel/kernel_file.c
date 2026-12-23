@@ -1751,6 +1751,9 @@ NTSTATUS __stdcall xbox_NtCreateFile(
     return STATUS_SUCCESS;
 }
 
+/* As in the Windows half: a title that watches some of its own files (Halo 2 co-op resync: its checkpoints) */
+void (*xbox_file_io_hook)(HANDLE h, int op, void *buffer, uint32_t bytes, const LARGE_INTEGER *offset);
+
 NTSTATUS __stdcall xbox_NtReadFile(
     HANDLE FileHandle, HANDLE Event, PIO_APC_ROUTINE ApcRoutine, PVOID ApcContext,
     PXBOX_IO_STATUS_BLOCK IoStatusBlock, PVOID Buffer, ULONG Length,
@@ -1765,6 +1768,8 @@ NTSTATUS __stdcall xbox_NtReadFile(
         NTSTATUS st = xbox_vdisk_io(FileHandle, 0, Buffer, Length, ByteOffset, &done);
         IoStatusBlock->Status = st;
         IoStatusBlock->Information = done;
+        if (st == STATUS_SUCCESS && xbox_file_io_hook)
+            xbox_file_io_hook(FileHandle, 0, Buffer, done, ByteOffset);
         if (st == STATUS_SUCCESS && Event) SetEvent(Event);
         return st;
     }
@@ -1812,6 +1817,8 @@ NTSTATUS __stdcall xbox_NtReadFile(
         return STATUS_END_OF_FILE;
     }
     IoStatusBlock->Status = STATUS_SUCCESS;
+    if (xbox_file_io_hook)
+        xbox_file_io_hook(FileHandle, 0, Buffer, (uint32_t)n, ByteOffset);
     if (Event) SetEvent(Event);
     return STATUS_SUCCESS;
 }
@@ -1830,6 +1837,8 @@ NTSTATUS __stdcall xbox_NtWriteFile(
         NTSTATUS st = xbox_vdisk_io(FileHandle, 1, Buffer, Length, ByteOffset, &done);
         IoStatusBlock->Status = st;
         IoStatusBlock->Information = done;
+        if (st == STATUS_SUCCESS && xbox_file_io_hook)
+            xbox_file_io_hook(FileHandle, 1, Buffer, done, ByteOffset);
         if (st == STATUS_SUCCESS && Event) SetEvent(Event);
         return st;
     }
@@ -1871,6 +1880,8 @@ NTSTATUS __stdcall xbox_NtWriteFile(
 
     IoStatusBlock->Status = STATUS_SUCCESS;
     IoStatusBlock->Information = (ULONG_PTR)n;
+    if (xbox_file_io_hook)
+        xbox_file_io_hook(FileHandle, 1, Buffer, (uint32_t)n, ByteOffset);
     if (Event) SetEvent(Event);
     return STATUS_SUCCESS;
 }
@@ -1879,6 +1890,8 @@ NTSTATUS __stdcall xbox_NtClose(HANDLE Handle)
 {
     XBOX_TRACE(XBOX_LOG_FILE, "NtClose(handle=%p)", Handle);
     if (Handle && Handle != INVALID_HANDLE_VALUE) {
+        if (xbox_file_io_hook)
+            xbox_file_io_hook(Handle, 2, NULL, 0, NULL);
         if (xbox_vdisk_close(Handle))
             return STATUS_SUCCESS;
         overwrite_settle(w32_handle_fd(Handle));

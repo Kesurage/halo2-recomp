@@ -70,7 +70,8 @@ enum { S_RES, S_FPS, S_SHOWFPS, S_HIRES, S_FOV, S_CROSS, S_BLUR, S_CUT, S_BOT, S
        S_TOUCH, S_TOUCH_ALPHA, S_TOUCH_SIZE, S_TOUCH_LOOK, S_TOUCH_TAP, S_COUNT, S_ASKED = S_COUNT, S_RATELOW, S_RATEKNOWN, S_GEAR, S_HINT,
        S_MOUSE, S_MSENS, S_MINV, S_DRAW, S_PROMPTS, S_SMOOTH, S_ANISO,
        S_SPEAKERS, S_REVERB, S_VMASTER, S_VMUSIC, S_VDIALOGUE, S_VEFFECTS, S_VAMBIENT, S_VIBRATION, S_CROUCH, S_ZOOM,
-       S_FULL, S_KAI, S_CONSOLES, S_VSYNC, S_WIDE, S_AA, S_ALL };
+       S_FULL, S_KAI, S_CONSOLES, S_VSYNC, S_WIDE, S_AA, S_COOP, S_ALL };
+/* systemlink_coop: System Link campaign co-op, on as in the Windows build (h2_coop.c); not a row anywhere */
 /* fullscreen, xlinkkai, syslink_consoles (the user, 2026-12-22: the Halo 2 Settings app, settings_app.py; the Linux
  * game only, not rows here): read once at the start (app_menu_saved, app_linux.c). */
 /* vibration (the user, 2026-12-17; the PC's Controller vibration, #36): 0 keeps every pad still
@@ -140,6 +141,7 @@ static Setting s_set[S_ALL] = {
     { "vsync", 1, 0, 1, 1 },            /* vk_output.c */
     { "widescreen", 1, 0, 4, 1 },       /* the next start: 0 4:3, 1 the monitor's shape, 2 16:9, 3 16:10, 4 21:9 */
     { "aa", 0, 0, 1, 1 },               /* 1 SMAA (vk_smaa.c) */
+    { "systemlink_coop", 1, 0, 1, 1 },
 };
 #ifndef __ANDROID__
 int app_menu_value(const char *name);
@@ -535,6 +537,15 @@ static int game_may_pause(void)
 
 int halo2_overlay_active(void) { return s_open || s_hold; }
 
+/* any kept setting by its settings.txt name, rows or not (share_asked); -1 for a name not kept */
+int app_menu_value(const char *name)
+{
+    int i;
+    for (i = 0; i < S_ALL; i++)
+        if (!strcmp(name, s_set[i].name)) return s_set[i].value;
+    return -1;
+}
+
 #ifndef __ANDROID__
 /* The Linux desktop game: the menu is drawn over the game by linux-game/linux_menu.c (app_menu_request there); these
  * give it the settings. While it is open (and until the press that closed it is let go) halo2_overlay_active()
@@ -564,15 +575,6 @@ void app_menu_setting_set(int i, int value)
     apply(i, 0);
     settings_save();
     fprintf(stderr, "[MENU] %s = %d\n", s_set[i].name, s_set[i].value);
-}
-
-/* any kept setting by its settings.txt name, rows or not (share_asked); -1 for a name not kept */
-int app_menu_value(const char *name)
-{
-    int i;
-    for (i = 0; i < S_ALL; i++)
-        if (!strcmp(name, s_set[i].name)) return s_set[i].value;
-    return -1;
 }
 
 void app_menu_set_value(const char *name, int value)

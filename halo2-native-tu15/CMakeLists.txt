@@ -141,6 +141,13 @@ add_executable(${PROJECT_NAME}
     ${RECOMP_GEN_SOURCES}
     res/halo2.rc
 )
+# the same sin, cos, atan2... bits as on Linux and Android (src/coremath/README.md)
+include(${CMAKE_SOURCE_DIR}/src/coremath/coremath.cmake)
+target_sources(${PROJECT_NAME} PRIVATE ${H2_COREMATH_OBJECTS})
+if(H2_COREMATH_HEADER)
+    set_property(SOURCE ${RECOMP_GEN_SOURCES} APPEND PROPERTY COMPILE_OPTIONS "/FI${H2_COREMATH_HEADER}")
+    set_property(SOURCE src/h2_coop.c APPEND PROPERTY COMPILE_DEFINITIONS H2_COREMATH=1)
+endif()
 
 # Link against the xboxrecomp umbrella target (all 6 runtime libraries)
 target_link_libraries(${PROJECT_NAME} PRIVATE xboxrecomp winhttp)

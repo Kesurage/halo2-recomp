@@ -9,7 +9,7 @@ set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 # System Link runs one simulation on every machine: a multiply-add fused into one FMA rounds differently from the
 # PC builds and splits the game. GCC and clang fuse by default on ARM64 (Raspberry Pi); x86 builds have no FMA
-# without -march, so this changes nothing there. (glibc's atan2 already matches; only Android needs det_math.c.)
+# without -march, so this changes nothing there.
 string(APPEND CMAKE_C_FLAGS " -ffp-contract=off")
 string(APPEND CMAKE_CXX_FLAGS " -ffp-contract=off")
 # frame pointers kept everywhere: H2_PROF_STACKS (prof_linux.c) walks them for call stacks; a few percent at most
@@ -50,6 +50,10 @@ endif()
 add_library(h2_gen OBJECT ${H2_GEN_SOURCES})
 target_include_directories(h2_gen PRIVATE ${H2_ROOT}/src ${H2_ROOT}/src/recomp ${H2_ROOT}/src/recomp/gen ${XBOXRECOMP_DIR}/include ${XBOXRECOMP_DIR}/src)
 target_compile_options(h2_gen PRIVATE -w -include stdint.h)
+# the same sin, cos, atan2... bits on every system (src/coremath/README.md)
+include(${H2_ROOT}/src/coremath/coremath.cmake)
+target_compile_options(h2_gen PRIVATE "SHELL:-include ${H2_COREMATH_HEADER}")
+set_property(SOURCE ${H2_ROOT}/src/h2_coop.c APPEND PROPERTY COMPILE_DEFINITIONS H2_COREMATH=1)
 
 set(H2_SERVER_SOURCES
     ${H2_ROOT}/src/recomp_manual.c
@@ -83,7 +87,7 @@ set(H2_SERVER_SOURCES
 # the same program, for a build without it).
 include(${CMAKE_CURRENT_SOURCE_DIR}/lcdserverhub/lcdserverhub.cmake)
 list(APPEND H2_SERVER_SOURCES ${LCDSERVERHUB_SOURCES})
-add_executable(h2server ${H2_SERVER_SOURCES} $<TARGET_OBJECTS:h2_gen>)
+add_executable(h2server ${H2_SERVER_SOURCES} ${H2_COREMATH_OBJECTS} $<TARGET_OBJECTS:h2_gen>)
 target_include_directories(h2server BEFORE PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/compat)
 target_include_directories(h2server PRIVATE ${H2_ROOT}/src ${H2_ROOT}/src/recomp ${XBOXRECOMP_DIR}/include ${XBOXRECOMP_DIR}/src ${XBOXRECOMP_DIR}/src/kernel
     ${CMAKE_CURRENT_SOURCE_DIR} ${LCDSERVERHUB_DIR})

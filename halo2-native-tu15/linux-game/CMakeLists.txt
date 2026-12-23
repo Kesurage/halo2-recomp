@@ -13,6 +13,8 @@ project(halo2_linux C CXX)
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_STANDARD 17)
+string(APPEND CMAKE_C_FLAGS " -ffp-contract=off")   # as linux-server: no fused multiply-add
+string(APPEND CMAKE_CXX_FLAGS " -ffp-contract=off")
 if(WIN32 OR ANDROID)
     message(FATAL_ERROR "linux-game is the Linux desktop build")
 endif()
@@ -49,6 +51,10 @@ file(GLOB H2_GEN_SOURCES CONFIGURE_DEPENDS "${H2_RECOMP_DIR}/gen/*.c")
 add_library(h2_gen OBJECT ${H2_GEN_SOURCES})
 target_include_directories(h2_gen PRIVATE ${H2_ROOT}/src ${H2_RECOMP_DIR} ${H2_RECOMP_DIR}/gen ${XBOXRECOMP_DIR}/include ${XBOXRECOMP_DIR}/src)
 target_compile_options(h2_gen PRIVATE -w -include stdint.h)
+# the same sin, cos, atan2... bits on every system (src/coremath/README.md)
+include(${H2_ROOT}/src/coremath/coremath.cmake)
+target_compile_options(h2_gen PRIVATE "SHELL:-include ${H2_COREMATH_HEADER}")
+set_property(SOURCE ${H2_ROOT}/src/h2_coop.c APPEND PROPERTY COMPILE_DEFINITIONS H2_COREMATH=1)
 
 # the Vulkan renderer (as linux-server's H2_VULKAN and android/)
 set(VK_DIR ${H2_ROOT}/src/gpu/vk)
@@ -121,7 +127,7 @@ set(H2_GAME_SOURCES
     ${H2_ROOT}/src/h2_keys.c
     ${CMAKE_CURRENT_SOURCE_DIR}/game_stubs.c
 )
-add_executable(halo2 ${H2_GAME_SOURCES} $<TARGET_OBJECTS:h2_gen> $<TARGET_OBJECTS:h2_vk> $<TARGET_OBJECTS:h2_vk_hlsl>)
+add_executable(halo2 ${H2_GAME_SOURCES} ${H2_COREMATH_OBJECTS} $<TARGET_OBJECTS:h2_gen> $<TARGET_OBJECTS:h2_vk> $<TARGET_OBJECTS:h2_vk_hlsl>)
 include(${H2_ROOT}/cmake/h2_embed.cmake)
 h2_embed(halo2 ${H2_ROOT})
 target_include_directories(halo2 BEFORE PRIVATE ${H2_SERVER}/compat)

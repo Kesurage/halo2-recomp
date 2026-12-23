@@ -63,7 +63,6 @@ extern int xbox_input_off;      /* toolkit input/xinput_device.c */
 int g_halo2_single_vblank;      /* 0: a frame per two vblanks (30 fps) */
 int g_halo2_unlock_levels;      /* campaign test switch: never on a server */
 int xbox_cache_share_read;      /* toolkit kernel_file.c (Windows build only) */
-void (*xbox_file_io_hook)(HANDLE h, int op, void *buffer, uint32_t bytes, const LARGE_INTEGER *offset);
 
 /* The frame's vblank wait (gen patch 17; main.c h2_vblank_wait): an event the vblank callback signals */
 void xbox_IrqSafePoint(void);

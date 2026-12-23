@@ -220,7 +220,8 @@ Your Windows user name is blanked out. The `.pdb` files stay with the developer:
 
 ## Building (Windows)
 
-Requirements: Visual Studio 2022 with the C++ x64 tools, CMake, Ninja and Python 3.
+Requirements: Visual Studio 2022 with the C++ x64 tools and "C++ Clang tools for Windows"
+(for the six math functions in `halo2-native-tu15/src/coremath/`), CMake, Ninja and Python 3.
 
 1. **Game files.** Point the installer at your retail Halo 2 disc (an .iso/.xiso image, a
    drive, or an extracted folder). It checks the retail executable, copies the disc's game
@@ -385,25 +386,27 @@ copies off.
 
 ## System Link co-op (experimental)
 
-Two PCs can play the campaign together over System Link, each with its own Master Chief.
+Two players can play the campaign together over System Link, each with their own Master Chief,
+on Windows PCs. After 1.2.5 also on Linux and Android, in any mix.
 Bungie cut network co-op from Halo 2 before release. The game still has the mode it would
 have used, a lockstep mode in which both machines run the whole game from shared button
-presses, and this release switches it on. (It was in 1.1.3 to 1.1.7, out of 1.1.8 and
+presses, and this project switches it on. (It was in 1.1.3 to 1.1.7, out of 1.1.8 and
 1.1.9, and is back from 1.2.0.)
 
-1. Both PCs: **System Link** in the main menu, on the same network (or Tailscale or XLink Kai).
+1. Both players: **System Link** in the main menu, on the same network (or Tailscale or XLink Kai).
 2. The host creates the game. In **GAME SETUP** they pick co-op (the lobby then says
    **Cooperative**) with a level and difficulty.
-3. The other PC joins that game, and the host chooses **START GAME**.
+3. The other player joins that game, and the host chooses **START GAME**.
 
 It is experimental. If the two games drift apart, the joined PC takes the host's checkpoint
 and carries on instead of leaving. Bots play multiplayer only: remove them with **X** on the
 Choose Profile screen before a co-op game. To turn co-op off: `data\settings.ini`,
-`[network]` `systemlink_coop=0`.
+`[network]` `systemlink_coop=0` (Linux and Android: `systemlink_coop=0` in `settings.txt`).
 
 Each co-op session writes its own log, `data\logs\coop-<date>-<time>.log`, on both PCs.
 If co-op fails, open an issue with **Report a problem** in `config.exe` and attach the
-`coop-*.log` and the game log (`halo2-*.log`) from both PCs.
+`coop-*.log` and the game log (`halo2-*.log`) from both players. The repair of two games that
+drifted apart uses UDP port 2311 and TCP port 2312.
 
 ## Bots in multiplayer
 
@@ -686,5 +689,7 @@ The xboxrecomp toolkit keeps its own MIT license (`xboxrecomp-toolkit/LICENSE`, 
 for bundled components). SDL3 is zlib (`halo2-native-tu15/third_party/SDL3-3.4.20/LICENSE.txt`).
 The GPU backend's register-combiner shader generator is adapted from MIT-licensed code
 (`src/gpu/NOTICE.txt`). SMAA is MIT (`halo2-native-tu15/src/gpu/smaa/LICENSE.txt`).
+The sine, cosine and similar functions that must give the same bits on every system are from
+CORE-MATH (MIT, `halo2-native-tu15/src/coremath/LICENSE`).
 The EXTRAS player decodes MPEG-1 with pl_mpeg by Dominic Szablewski (MIT,
 `halo2-native-tu15/native/config/pl_mpeg.h`, with marked changes for CRI Sofdec video).
