@@ -9,18 +9,18 @@ Linux (including the Steam Deck) and Android, built on the xboxrecomp toolkit. T
 code is lifted to C, and a reimplemented Xbox kernel, NV2A GPU (Direct3D 11 on Windows, Vulkan
 on Linux and Android), APU and USB stack run it.
 
-**Version 1.2.2** is out, from
+**Version 1.2.5** is out, from
 [Releases](https://github.com/dalves408/halo2-recomp/releases/latest):
 
 | Platform | Download |
 | --- | --- |
-| Windows | `Halo2-Recomp-Setup-1.2.2.exe` (installer) or `Halo2-Recomp-v1.2.2-Windows-x64.zip` (unpack and play), or RecompLauncher / Decomp Buddy (badges above) |
-| Linux, Steam Deck | `Halo2-Recomp-1.2.2-x86_64.AppImage` ([below](#linux-and-steam-deck)) |
-| Android | `Halo2-Recomp-1.2.2-Android-arm64.apk` ([below](#android)) |
+| Windows | `Halo2-Recomp-Setup-1.2.5.exe` (installer) or `Halo2-Recomp-v1.2.5-Windows-x64.zip` (unpack and play), or RecompLauncher / Decomp Buddy (badges above) |
+| Linux, Steam Deck | `Halo2-Recomp-1.2.5-x86_64.AppImage` ([below](#linux-and-steam-deck)) |
+| Android | `Halo2-Recomp-1.2.5-Android-arm64.apk` ([below](#android)) |
 | Dedicated server | Windows: `h2server.exe` in the game; Linux and Raspberry Pi AppImages, Docker and Unraid ([below](#dedicated-server)) |
 
 The optional
-[hi-res texture pack v3](https://github.com/dalves408/halo2-recomp/releases/tag/textures-3) is a
+[hi-res texture pack 4.1](https://github.com/dalves408/halo2-recomp/releases/tag/textures-4.1) is a
 separate download (below).
 
 **No game content is in this repository.** You need your own retail Halo 2 disc. The
@@ -65,7 +65,7 @@ difference between the disc's executables and the update's.
   desktop shortcut. (Insignia Setup, a separate program up to 1.1.7, is the settings
   program's XBOX LIVE tab from 1.1.8; Setup removes the old one.)
 - **Hi-res texture pack:** an optional task in Setup (unticked), or its own installer (below).
-  With an older official pack (v1 or v2) installed, Setup offers the update to v3, ticked;
+  With an older official pack installed, Setup offers the update to 4.1, ticked;
   unticked, the old pack is removed and the game uses its original textures.
 - **RecompLauncher:** the release ZIP carries `recomplauncher.json` for
   [RecompLauncher](https://recomplauncher.com/sdk) (level 3). It asks only for the
@@ -77,7 +77,7 @@ difference between the disc's executables and the update's.
 
 ## Linux and Steam Deck
 
-`Halo2-Recomp-1.2.2-x86_64.AppImage` is Setup and the game in one file (64-bit Linux with
+`Halo2-Recomp-1.2.5-x86_64.AppImage` is Setup and the game in one file (64-bit Linux with
 Vulkan; from 1.2.2). Make it executable (`chmod +x`, or Properties > Permissions) and start it.
 
 - **Setup window:** it sets the game up from your Halo 2 disc image (and the Map Pack disc image,
@@ -109,7 +109,7 @@ Vulkan; from 1.2.2). Make it executable (`chmod +x`, or Properties > Permissions
 
 ## Android
 
-`Halo2-Recomp-1.2.2-Android-arm64.apk`, for 64-bit Android with Vulkan (from 1.2.2). A controller
+`Halo2-Recomp-1.2.5-Android-arm64.apk`, for 64-bit Android with Vulkan (from 1.2.2). A controller
 is recommended; on-screen touch controls are there too (a Fire button, or double tap as a setting).
 
 - **First start:** choose your Halo 2 disc image, and the Map Pack disc image if you have it (put
@@ -422,6 +422,7 @@ every map including the Map Pack), local or over System Link.
   out-score it (faster reactions and turns, more strafing and grenades, better aim with
   precision weapons) and eases back when it is far ahead.
 - They drive, fly and man turrets, and choose weapons by how they have done with them.
+- From 1.2.5 they play as a team and go for the objective: flags, bombs, hills, the ball and territories.
 - Names come from `data\bot_names.txt` (one per line) or a built-in list.
 
 Bots are for multiplayer only; remove them before a campaign or co-op game.
@@ -484,7 +485,7 @@ lobby data.
 
 ## Public online server
 
-From the next release (after 1.2.2), the game lists **USA West Slayer**, a public dedicated server
+From 1.2.3, the game lists **USA West Slayer**, a public dedicated server
 on Oracle Cloud (San Jose, California), in **System Link** > Available Games, on Windows, Linux,
 Steam Deck and Android. No VPN, no port forwarding and no address to type: choose it and join.
 
@@ -564,17 +565,14 @@ verified console identity) and Halo 2 at title update 1.5, like this recomp.
 
 ## Hi-res textures
 
-**For players:** the [Hi-Res Texture Pack v3](https://github.com/dalves408/halo2-recomp/releases/tag/textures-3)
-has 4,644 of the game's textures upscaled 4x, with mipmaps. Most are BC7; menu, HUD and
-small textures (575) are uncompressed. v3 was rebuilt to fix transparency (v2 had wrong
-alpha in 2,780 textures, such as a glow around Cortana in the Cairo Station intro): scaled
-back down, every texture's transparency matches the original.
+**For players:** the [Hi-Res Texture Pack 4.1](https://github.com/dalves408/halo2-recomp/releases/tag/textures-4.1)
+has the game's textures upscaled 4x, with mipmaps.
 
-- **Install or update:** run `Halo2-Recomp-HiRes-Textures-3-Setup.exe` from that release, or
-  tick the texture pack task in the game's Setup (1.0.9 and newer offer v3).
-  - Setup downloads the four `texture-0N.bin` parts (3.85 GB), checks each one's size and
-    SHA-256 and extracts them into `<game folder>\textures` (6.5 GB). An older official pack
-    (v1 or v2) is removed once v3 is in place; there is no small update from v2.
+- **Install or update:** tick the texture pack task in the game's Setup, or run
+  `Halo2-Recomp-HiRes-Textures-4.1-Setup.exe` from that release.
+  - Setup downloads the five `texture-0N.bin` parts (4.57 GB), checks each one's size and
+    SHA-256 and extracts them into `<game folder>\textures` (7.5 GB). With v4 installed it
+    downloads only a 12 MB update.
   - An interrupted download resumes. `.bin` files placed beside the Setup are used instead of
     downloading.
 - **From the menus** (from 1.1.8): `config.exe` (GRAPHICS, **DOWNLOAD AND INSTALL**) or the F1
