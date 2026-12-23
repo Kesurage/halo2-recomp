@@ -67,6 +67,8 @@ endif()
 # a call from one source file to another went through a PLT stub and the GOT (3-5% of each busy thread on the X55,
 # 2026-12-14). Nothing outside libmain.so replaces its functions.
 string(APPEND CMAKE_SHARED_LINKER_FLAGS " -Wl,-Bsymbolic-functions")
+# phones with 16 KB memory pages (Android 15 on); Android 17 warns at the start of an app without it
+string(APPEND CMAKE_SHARED_LINKER_FLAGS " -Wl,-z,max-page-size=16384")
 add_subdirectory(${XBOXRECOMP_DIR} ${CMAKE_BINARY_DIR}/xboxrecomp)
 
 file(GLOB H2_GEN_SOURCES CONFIGURE_DEPENDS "${H2_RECOMP_DIR}/gen/*.c")

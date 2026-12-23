@@ -47,6 +47,10 @@ extern int halo2_overlay_active(void);
  * terminal (docker logs) gets the server's own lines and the network, crash and error ones ---- */
 #include <signal.h>
 #include <execinfo.h>
+#ifdef __ANDROID__
+#pragma weak backtrace              /* Android 13 on; the app runs from Android 11 */
+#pragma weak backtrace_symbols
+#endif
 static int s_log_fd = -1, s_orig_fd = -1, s_pipe_rd = -1;
 static unsigned long long s_file_bytes;
 static int s_capped;
@@ -171,7 +175,11 @@ static void crash_signal(int sig, siginfo_t *si, void *uc)
     (void)uc;
     n = snprintf(b, sizeof b, "[CRASH] signal %d at address %p\n", sig, si ? si->si_addr : NULL);
     emit(b, (size_t)n);
+#ifdef __ANDROID__
+    n = backtrace && backtrace_symbols ? backtrace(pcs, MAX_FRAMES) : 0;
+#else
     n = backtrace(pcs, MAX_FRAMES);
+#endif
     for (i = 0; i < n; i++) {
         char **nm = backtrace_symbols(pcs + i, 1);
         int k = snprintf(b, sizeof b, "[CRASH]   %s\n", nm ? nm[0] : "?");
