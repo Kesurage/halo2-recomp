@@ -1,0 +1,46 @@
+name: Android Vulkan backend check
+# Compiles the Vulkan renderer for Android arm64 exactly as the app's CMake builds it
+# (the full APK needs src/recomp/gen, generated from the player's own Halo 2 disc, and
+# is built locally with android/app/build_apk.sh -- see halo2-native-tu15/android/wsl_build.sh).
+on:
+  push:
+    paths: [ "halo2-native-tu15/src/gpu/**", "halo2-native-tu15/android/**", ".github/workflows/android-vk-check.yml" ]
+  pull_request:
+    paths: [ "halo2-native-tu15/src/gpu/**", "halo2-native-tu15/android/**" ]
+  workflow_dispatch:
+
+jobs:
+  vk-backend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - name: Install NDK tools
+        run: |
+          ANDROID_HOME=$HOME/android-sdk
+          $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager ndk\;28.2.13676358 > /dev/null || {
+            curl -sL -o cmdline-tools.zip https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip
+            mkdir -p $ANDROID_HOME/cmdline-tools
+            unzip -q cmdline-tools.zip -d $ANDROID_HOME/cmdline-tools
+            mv $ANDROID_HOME/cmdline-tools/cmdline-tools $ANDROID_HOME/cmdline-tools/latest
+            yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --sdk_root=$ANDROID_HOME ndk\;28.2.13676358 > /dev/null
+          }
+          echo "NDK=$ANDROID_HOME/ndk/28.2.13676358" >> $GITHUB_ENV
+      - name: Compile the Vulkan backend (h2_vk sources)
+        run: |
+          CC=$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/clang
+          REPO=$GITHUB_WORKSPACE/halo2-native-tu15
+          TK=$GITHUB_WORKSPACE/xboxrecomp-toolkit
+          VK=$REPO/src/gpu/vk
+          mkdir -p /tmp/gen
+          python3 $VK/port/assemble.py /tmp/gen/vk_backend.c
+          INC="-I$REPO/linux-server/compat -I$VK -I$REPO/src -I$REPO/src/gpu -I$TK/include -I$TK/src -I$TK/src/kernel -I$TK/src/d3d -I$TK/src/video"
+          DEFS="-DH2_LINUX_SERVER=1 -DH2_ANDROID=1 -DH2_VULKAN=1 -DVKR_NO_D3D=1 -DVKD_BACKEND_TU=1"
+          for f in $VK/vk_core.c $VK/vk_output.c $VK/vk_helpers.c $VK/vk_bc.c $VK/vk_smaa.c $VK/vk_win.c \
+                   $VK/vk_stubs.c $VK/vk_tex_pack.c $VK/vk_etc.c /tmp/gen/vk_backend.c \
+                   $REPO/src/gpu/render_scale.c $REPO/src/gpu/texture_decode.c $REPO/src/gpu/shader_cache.c $REPO/src/perf_counters.c; do
+            $CC -target aarch64-linux-android33 -w -U_FORTIFY_SOURCE -ffp-contract=off -gline-tables-only \
+                $DEFS $INC -include $VK/include/vk_prelude.h -c "$f" -o /tmp/$(basename $f .c).o
+          done
+          echo "VK backend compiled for arm64 OK"

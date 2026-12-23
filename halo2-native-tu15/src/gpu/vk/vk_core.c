@@ -3514,6 +3514,35 @@ int vkr_init(void)
         }
         VKR_LOG("custom border colours: %s\n", vkr.has_custom_border ? "yes" : has_cbc ? "no (not format-free, or off)" : "no extension");
         s_no_push = !has_push || (getenv("VKR_NO_PUSH_DESC") && getenv("VKR_NO_PUSH_DESC")[0] == '1');
+#if defined(__ANDROID__)
+        /* Qualcomm's 676.x drivers (Adreno 7xx, 8 Gen 2/3; issue #59) write into freed memory in
+         * vkCmdPushDescriptorSetKHR the first time a full screen draw pushes its descriptors, so the app
+         * crashes seconds into every start; VKR_NO_PUSH_DESC=1 in env.txt cures it. Until Qualcomm ships
+         * a fixed one, the pool path takes over by itself on those, like it always has on Mali (the set
+         * a draw gets from its batch slot's pools there already). VKR_NO_PUSH_DESC=1 still forces it;
+         * VKR_NO_PUSH_DESC=0 refuses the cure on a named driver (a test, on a driver that takes it). */
+        {
+            static VkPhysicalDeviceDriverPropertiesKHR dp;
+            VkPhysicalDeviceProperties2 p2;
+            const char *off = getenv("VKR_NO_PUSH_DESC");
+            if (off && off[0] == '0') {
+                /* kept: the player's own choice of the fast path on their driver */
+            } else if (has_push && vkr_has_ext(VK_KHR_DRIVER_PROPERTIES_EXTENSION_NAME)) {
+                memset(&dp, 0, sizeof dp);
+                memset(&p2, 0, sizeof p2);
+                dp.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES_KHR;
+                p2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+                p2.pNext = &dp;
+                vkGetPhysicalDeviceProperties2(vkr.phys, &p2);
+                if (dp.driverID == VK_DRIVER_ID_QUALCOMM_PROPRIETARY && dp.driverInfo[0] &&
+                    strstr(dp.driverInfo, "676.")) {
+                    s_no_push = 1;
+                    VKR_LOG("driver %s: push descriptors off for it (issue #59; VKR_NO_PUSH_DESC=0 to take them back)\n",
+                            dp.driverInfo);
+                }
+            }
+        }
+#endif
         if (s_no_push) VKR_LOG("no push descriptors%s: descriptor sets from pools\n", has_push ? " (VKR_NO_PUSH_DESC=1)" : "");
         s_rp = !has_dyn || (getenv("VKR_RENDERPASS") && getenv("VKR_RENDERPASS")[0] == '1');
         if (!s_no_push) exts[next++] = VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME;

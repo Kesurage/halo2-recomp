@@ -124,6 +124,7 @@ is recommended; on-screen touch controls are there too (a Fire button, or double
   makes the picture less sharp than the Xbox's for it; 60 fps, chosen by hand, may. **Resolution** > Match display is
   the sharpest.
 - **Android version:** 11 or later (13 before 1.2.5).
+- **Trouble on Android** (crash on start, flickering, black screen): [docs/android-troubleshooting.md](docs/android-troubleshooting.md).
 
 <img src="docs/screenshots/android-touch.png" alt="Android: the title screen with the on-screen touch controls" width="60%">
 
