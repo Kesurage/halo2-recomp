@@ -120,6 +120,11 @@ is recommended; on-screen touch controls are there too (a Fire button, or double
   Link over the internet or a VPN.
 - System Link plays with the PC builds and the dedicated server.
 
+- **Frame rate** (from 1.2.5): Auto plays at 60 fps and changes to 30 on a device that cannot hold it. Auto never
+  makes the picture less sharp than the Xbox's for it; 60 fps, chosen by hand, may. **Resolution** > Match display is
+  the sharpest.
+- **Android version:** 11 or later (13 before 1.2.5).
+
 <img src="docs/screenshots/android-touch.png" alt="Android: the title screen with the on-screen touch controls" width="60%">
 
 ## Settings
