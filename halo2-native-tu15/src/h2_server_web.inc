@@ -922,8 +922,10 @@ static void api_state(Sb *b)
     int n = lobby_list(pl, 16), i, selves;
     uint32_t pool = MEM32(0x4F54F4), sb = MEM32(0x52D898);
     sb_f(b, "{\"screen\":%ld,\"phase\":\"%s\",\"entry\":%d,\"matches\":%ld,\"locked\":%s,\"after\":%ld,\"start_in\":%ld,",
-         s_cur_screen, phase_name(s_cur_screen), s_list_n ? s_list_at % s_list_n : 0, s_matches,
-         s_locked ? "true" : "false", s_after_at, s_cur_screen == 14 && !s_start_done ? s_enough_at : -1);
+         /* long: LONG is 32 bits on Linux too, and %ld then read whatever stood in the upper half
+          * ("starting in 278107722351 s" on the ARM server, 2026-12-22) */
+         (long)s_cur_screen, phase_name(s_cur_screen), s_list_n ? s_list_at % s_list_n : 0, (long)s_matches,
+         s_locked ? "true" : "false", (long)s_after_at, (long)(s_cur_screen == 14 && !s_start_done ? s_enough_at : -1));
     sb_f(b, "\"tray\":%d,\"shuffle\":%d,\"min_players\":%d,\"start_delay\":%d,\"countdown\":%d,\"bots\":%d,\"bot_limit\":%d,\"bots_now\":%u,\"host\":",
          web_has_tray(), s_shuffle, s_min_players, s_start_delay, s_countdown, s_bots, s_bot_limit, local_players() - 1);
     sb_j(b, s_host_default);
@@ -1000,6 +1002,11 @@ static void api_tables(Sb *b)
 {
     uint32_t ui = MEM32(0x4ECC1C), t, n, e, k;
     int first = 1;
+    /* the menus' map list is gone while a match runs: the last one seen stands in for it (a page opened during a match
+     * showed every map as "not found", 2026-12-22). The web thread alone comes here. */
+    static char maps[200][64];
+    static int maps_n;
+    int got = 0;
     sb_s(b, "{\"maps\":[");
     if (ui && (t = MEM32(ui + 0x17C)) != 0) {
         n = MEM32(t + 0x10); e = MEM32(t + 0x14);
@@ -1008,10 +1015,11 @@ static void api_tables(Sb *b)
             if ((int)MEM32(e + k * 0xC64) < 0) continue;
             wide_to_ascii(e + k * 0xC64 + 8, 32, nm, sizeof nm);
             if (!nm[0]) continue;
-            if (!first) sb_s(b, ",");
-            sb_j(b, nm); first = 0;
+            memcpy(maps[got++], nm, sizeof nm);
         }
+        if (got) maps_n = got;
     }
+    for (k = 0; k < (uint32_t)maps_n; k++) { if (k) sb_s(b, ","); sb_j(b, maps[k]); }
     sb_s(b, "],\"types\":[");
     first = 1;
     if ((t = MEM32(0x52D4A4)) != 0) {

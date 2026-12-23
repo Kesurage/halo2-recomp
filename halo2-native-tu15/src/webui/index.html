@@ -319,7 +319,7 @@ function setDirty(d) { plDirty = d; $("plDirty").textContent = d ? "unsaved chan
 function opt(v, label, sel) { const o = document.createElement("option"); o.value = v; o.textContent = label; if (sel) o.selected = true; return o; }
 function sel(list, cur, onch) {
   const s = document.createElement("select");
-  if (cur && !list.includes(cur)) s.appendChild(opt(cur, cur + " (not found)", true));
+  if (cur && !list.includes(cur)) s.appendChild(opt(cur, cur + (list.length ? " (not found)" : ""), true));
   for (const x of list) s.appendChild(opt(x, x, x === cur));
   s.onchange = () => onch(s.value);
   return s;
@@ -756,7 +756,8 @@ $("bRestart").onclick = async () => {
 $("bLock").onclick = async () => { try { await api("/api/lock", { on: S.locked ? 0 : 1 }); refresh(); } catch (x) { toast(x.message, true); } };
 
 async function refresh() {
-  if (!tables.types.length) { try { const t = await api("/api/tables"); if (t.types.length) { tables = t; renderState.last = null; } } catch (x) {} }
+  // again until both lists are there: the maps can come back empty while the server is not in its lobby
+  if (!tables.types.length || !tables.maps.length) { try { const t = await api("/api/tables"); if (t.types.length) { const m = t.maps.length ? t.maps : tables.maps, n = m.length !== tables.maps.length || !tables.types.length; tables = { maps: m, types: t.types }; if (n) { renderState.last = null; if (!plDirty) renderPlaylist(); } } } catch (x) {} }
   try { S = await api("/api/state"); renderState(); } catch (x) { if (x.message !== "login") $("now").textContent = "No answer from the server"; }
 }
 async function refreshLog() {
