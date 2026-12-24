@@ -2113,10 +2113,27 @@ static Layout *make_layout(VkrShader *const sh[3], VkShaderStageFlags stages)
     dci.flags = s_no_push > 0 ? 0 : VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
     dci.bindingCount = l->nbind;
     dci.pBindings = b;
-    if (vkCreateDescriptorSetLayout(vkr.dev, &dci, NULL, &l->dsl) != VK_SUCCESS) { free(l); return NULL; }
+    /* g.lock: four warm threads call this at once, and the render thread may be
+     * creating a layout of its own — on a Mali driver that mix is the same
+     * unsynchronized-driver-entry problem as the pipeline cache was (issue #62's
+     * second face: vkCreateDescriptorSetLayout / vkCreatePipelineLayout from
+     * concurrent threads). Every other driver-object create in this file already
+     * runs under g.lock; these two were the ones left out. */
+    pthread_mutex_lock(&g.lock);
+    if (vkCreateDescriptorSetLayout(vkr.dev, &dci, NULL, &l->dsl) != VK_SUCCESS) {
+        pthread_mutex_unlock(&g.lock);
+        free(l);
+        return NULL;
+    }
     pci.setLayoutCount = 1;
     pci.pSetLayouts = &l->dsl;
-    if (vkCreatePipelineLayout(vkr.dev, &pci, NULL, &l->layout) != VK_SUCCESS) { free(l); return NULL; }
+    if (vkCreatePipelineLayout(vkr.dev, &pci, NULL, &l->layout) != VK_SUCCESS) {
+        vkDestroyDescriptorSetLayout(vkr.dev, l->dsl, NULL);
+        pthread_mutex_unlock(&g.lock);
+        free(l);
+        return NULL;
+    }
+    pthread_mutex_unlock(&g.lock);
     return l;
 }
 static Layout *get_layout(VkrShader *const sh[3], VkShaderStageFlags stages)
@@ -2342,9 +2359,13 @@ static int warm_one(uint32_t ix)
         for (i = 0; i < 3; i++) if (sh[i]) { vkDestroyShaderModule(vkr.dev, sh[i]->mod, NULL); free(sh[i]); }
         pthread_mutex_unlock(&g.lock);
     } else {
+        /* the creates failed before anything was made: the teardown still talks to the
+         * driver (layout destroys), so it goes through g.lock like the branch above */
+        pthread_mutex_lock(&g.lock);
         free(j);
         if (l) { vkDestroyPipelineLayout(vkr.dev, l->layout, NULL); vkDestroyDescriptorSetLayout(vkr.dev, l->dsl, NULL); free(l); }
         for (i = 0; i < 3; i++) if (sh[i]) { vkDestroyShaderModule(vkr.dev, sh[i]->mod, NULL); free(sh[i]); }
+        pthread_mutex_unlock(&g.lock);
         ok = 0;
     }
     return ok;
