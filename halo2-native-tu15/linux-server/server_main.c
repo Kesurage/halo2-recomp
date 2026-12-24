@@ -264,6 +264,119 @@ static int load_file(const char *path, void **out, size_t *size)
     return 1;
 }
 
+#ifdef H2_APP
+/* ---- the title update gate (called from main(), H2_APP only) --------------------------------- */
+
+#include <SDL.h>
+
+/* SHA-256 through the compat layer's BCrypt (win_shim.c, OpenSSL under it): the same way
+ * h2_content.c hashes. 1 ok, 0 failed. */
+static int h2_sha256(const void *d, size_t n, unsigned char out[32])
+{
+    BCRYPT_ALG_HANDLE a;
+    BCRYPT_HASH_HANDLE h;
+    int ok = 0;
+    if (BCryptOpenAlgorithmProvider(&a, BCRYPT_SHA256_ALGORITHM, NULL, 0)) return 0;
+    if (!BCryptCreateHash(a, &h, NULL, 0, NULL, 0, 0)) {
+        ok = !BCryptHashData(h, (PUCHAR)d, (ULONG)n, 0) && !BCryptFinishHash(h, out, 32, 0);
+        BCryptDestroyHash(h);
+    }
+    BCryptCloseAlgorithmProvider(a, 0);
+    return ok;
+}
+
+static long long patch_offtin(const unsigned char *p)
+{
+    unsigned long long v = 0;
+    int i;
+    for (i = 7; i >= 0; i--) v = (v << 8) | p[i];
+    return (v & 0x8000000000000000ull) ? -(long long)(v & 0x7FFFFFFFFFFFFFFFull) : (long long)v;
+}
+
+/* bspatch over an .h2p (H2TUPAT1: the same format installer/halo2_import.c applies at setup,
+ * converted by scripts/convert_tu_patches.py from BSDIFF40). NULL on a bad patch. */
+static unsigned char *h2_bspatch(const unsigned char *old, size_t old_n, const unsigned char *p, size_t pn,
+                                  size_t *out_n)
+{
+    long long clen, dlen, nsize, np = 0, op = 0, x, y, z, i;
+    const unsigned char *ctrl, *diff, *extra, *end = p + pn;
+    unsigned char *nw;
+    if (pn < 32 || memcmp(p, "H2TUPAT1", 8)) return NULL;
+    clen = patch_offtin(p + 8); dlen = patch_offtin(p + 16); nsize = patch_offtin(p + 24);
+    if (clen < 0 || dlen < 0 || nsize <= 0 || nsize > (1 << 28) || 32 + clen + dlen > (long long)pn) return NULL;
+    ctrl = p + 32; diff = ctrl + clen; extra = diff + dlen;
+    if (!(nw = (unsigned char *)malloc((size_t)nsize))) return NULL;
+    while (np < nsize) {
+        if (ctrl + 24 > diff) goto bad;
+        x = patch_offtin(ctrl); y = patch_offtin(ctrl + 8); z = patch_offtin(ctrl + 16); ctrl += 24;
+        if (x < 0 || y < 0 || np + x + y > nsize || diff + x > extra || extra + y > end) goto bad;
+        for (i = 0; i < x; i++)
+            nw[np + i] = (unsigned char)(diff[i] + (op + i >= 0 && op + i < (long long)old_n ? old[op + i] : 0));
+        diff += x; np += x; op += x;
+        memcpy(nw + np, extra, (size_t)y);
+        extra += y; np += y; op += z;
+    }
+    *out_n = (size_t)nsize;
+    return nw;
+bad:
+    free(nw);
+    return NULL;
+}
+
+/* Patch game_files/default.xbe from retail 1.0 to title update 1.5 with the APK's patch
+ * (assets/patches/default.xbe.tu15.h2p, read through SDL's RWops the way app_android.c reads
+ * the shader packs). 1 patched, 0 no patch available, -1 failed to write. */
+static int h2_tu15_patch_xbe(const char *xbe_path)
+{
+    SDL_RWops *in;
+    unsigned char *retail = NULL, *patch = NULL, *made;
+    size_t retail_n = 0, pn = 0, made_n = 0;
+    Sint64 n;
+    int r = 0;
+    in = SDL_RWFromFile("apk_default.xbe.tu15.h2p", "rb");
+    if (!in) {
+        fprintf(stderr, "[BOOT] the APK carries no title update patch (apk_default.xbe.tu15.h2p)\n");
+        return 0;
+    }
+    n = SDL_RWsize(in);
+    if (n > 0 && n < (256 << 20) && (patch = (unsigned char *)malloc((size_t)n)) != NULL &&
+        SDL_RWread(in, patch, 1, (size_t)n) == (size_t)n)
+        pn = (size_t)n;
+    SDL_RWclose(in);
+    if (!pn) { free(patch); return 0; }
+    {   /* the retail XBE is read again from disk: main() holds its copy already, and this
+         * writes the file (which it may not want to hold onto) */
+        FILE *f = fopen(xbe_path, "rb");
+        long sz;
+        if (!f) { free(patch); return 0; }
+        fseek(f, 0, SEEK_END); sz = ftell(f); fseek(f, 0, SEEK_SET);
+        if (sz > 0 && (retail = (unsigned char *)malloc((size_t)sz)) != NULL &&
+            fread(retail, 1, (size_t)sz, f) == (size_t)sz)
+            retail_n = (size_t)sz;
+        fclose(f);
+    }
+    made = h2_bspatch(retail, retail_n, patch, pn, &made_n);
+    free(patch);
+    free(retail);
+    if (!made) {
+        fprintf(stderr, "[BOOT] the title update patch did not apply (a damaged dump)\n");
+        return -1;
+    }
+    {   /* write beside and rename: an interrupted write cannot leave a half-XBE under the game's name */
+        char tmp[1100];
+        FILE *f;
+        int ok;
+        snprintf(tmp, sizeof tmp, "%s.tu15-tmp", xbe_path);
+        if ((f = fopen(tmp, "wb")) == NULL) { free(made); return -1; }
+        ok = fwrite(made, 1, made_n, f) == made_n;
+        ok = !fclose(f) && ok;
+        free(made);
+        if (!ok || rename(tmp, xbe_path) != 0) { remove(tmp); return -1; }
+    }
+    return 1;
+}
+#endif
+
 /* ---- cores (2026-12-21, an 8-core big.LITTLE board): the game runs on one thread (the Xbox had one CPU), so a
  * server copy can keep that thread on one fast core and send every other thread -- sound, the GPU's command
  * walker, the bots, the network, the web page -- to the small cores, leaving the other fast core for a second
@@ -723,6 +836,50 @@ int main(int argc, char **argv)
         fprintf(stderr, "[BOOT] cannot read game_files/default.xbe\n");
         return 1;
     }
+#ifdef H2_APP
+    {   /* The title update gate: this build is recompiled from TU 1.5, and a retail (1.0)
+         * default.xbe under it crashes at once (wild calls, an instant return, the abort
+         * mid-render that follows the exit). Setup imports and patches the disc properly,
+         * but a folder of files copied in by hand -- a re-downloaded dump dropped next to
+         * the app's files -- skips it, and the damage only showed up as that crash. So the
+         * XBE is checked before anything is mapped: the known retail XBE is patched to
+         * 1.5 in place with the .h2p the APK carries (the same patch Setup uses), the
+         * already-patched one passes, and anything else says so and stops (a clean end
+         * beats a wild crash the player cannot read anything out of).
+         *
+         * The retail hash is installer/manifest.h's DISC_XBE_*; the 1.5 one is its manifest
+         * row. Both copied here rather than included: libmain does not link the installer. */
+        static const unsigned char retail_sha256[32] = {3,33,89,25,187,113,99,37,146,87,211,97,244,199,191,128,
+            42,122,177,42,168,94,38,137,67,99,105,181,196,39,147,93};
+        static const unsigned long long retail_size = 4861952ULL;
+        static const unsigned char tu15_sha256[32] = {33,178,7,231,239,218,202,246,18,74,8,34,131,127,139,229,
+            112,118,106,66,80,80,87,247,253,45,43,168,244,9,196,253};
+        static const unsigned long long tu15_size = 4919296ULL;
+        unsigned char h[32];
+        unsigned long long hsize = (unsigned long long)xbe_size;
+        int i, matches = -1;
+        for (i = 0; i < 2; i++) {
+            const unsigned char *want = i ? tu15_sha256 : retail_sha256;
+            unsigned long long ws = i ? tu15_size : retail_size;
+            if (hsize == ws && h2_sha256(xbe, xbe_size, h) && !memcmp(h, want, 32)) { matches = i; break; }
+        }
+        if (matches == 0) {         /* retail: patch it to 1.5 in place */
+            fprintf(stderr, "[BOOT] default.xbe is the retail 1.0 one: patching to title update 1.5\n");
+            free(xbe);
+            if (h2_tu15_patch_xbe("game_files/default.xbe") != 1 ||
+                !load_file("game_files/default.xbe", &xbe, &xbe_size) ||
+                xbe_size != (size_t)tu15_size || !h2_sha256(xbe, xbe_size, h) || memcmp(h, tu15_sha256, 32)) {
+                fprintf(stderr, "[BOOT] the title update 1.5 patch failed: run Setup again (Repair) with your disc image\n");
+                return 1;
+            }
+            fprintf(stderr, "[BOOT] default.xbe patched to title update 1.5\n");
+        } else if (matches < 0) {
+            fprintf(stderr, "[BOOT] game_files/default.xbe is neither the retail 1.0 XBE nor title update 1.5:\n"
+                            "      this build is recompiled from TU 1.5; import your disc with Setup again\n");
+            return 1;
+        }
+    }
+#endif
     if (!xbox_MemoryLayoutInit(xbe, xbe_size)) {
         fprintf(stderr, "[BOOT] cannot map the Xbox memory layout\n");
         return 1;
