@@ -2329,12 +2329,24 @@ static int warm_one(uint32_t ix)
     }
     if (ok && sh[0] && (l = make_layout(sh, VK_SHADER_STAGE_ALL_GRAPHICS)) && (j = (PipeJob *)calloc(1, sizeof *j))) {
         pipe_fill(j, &c.key, sh, l->layout, VK_NULL_HANDLE);
+        /* g.pcache is shared with every other worker's vkCreateGraphicsPipelines and with
+         * pcache_write's vkGetPipelineCacheData; on a Mali driver that mix is not safe
+         * (issue #62: a NULL+0x60 crash in the driver seconds into the first start). The
+         * shader-module creation above already runs under g.lock; the pipeline create and
+         * its teardown belong under it too, for the same reason. */
+        pthread_mutex_lock(&g.lock);
         ok = vkCreateGraphicsPipelines(vkr.dev, g.pcache, 1, &j->pci, NULL, &j->pipe) == VK_SUCCESS;
         if (j->pipe) vkDestroyPipeline(vkr.dev, j->pipe, NULL);
-    } else ok = 0;
-    free(j);
-    if (l) { vkDestroyPipelineLayout(vkr.dev, l->layout, NULL); vkDestroyDescriptorSetLayout(vkr.dev, l->dsl, NULL); free(l); }
-    for (i = 0; i < 3; i++) if (sh[i]) { vkDestroyShaderModule(vkr.dev, sh[i]->mod, NULL); free(sh[i]); }
+        free(j);
+        if (l) { vkDestroyPipelineLayout(vkr.dev, l->layout, NULL); vkDestroyDescriptorSetLayout(vkr.dev, l->dsl, NULL); free(l); }
+        for (i = 0; i < 3; i++) if (sh[i]) { vkDestroyShaderModule(vkr.dev, sh[i]->mod, NULL); free(sh[i]); }
+        pthread_mutex_unlock(&g.lock);
+    } else {
+        free(j);
+        if (l) { vkDestroyPipelineLayout(vkr.dev, l->layout, NULL); vkDestroyDescriptorSetLayout(vkr.dev, l->dsl, NULL); free(l); }
+        for (i = 0; i < 3; i++) if (sh[i]) { vkDestroyShaderModule(vkr.dev, sh[i]->mod, NULL); free(sh[i]); }
+        ok = 0;
+    }
     return ok;
 }
 
@@ -2383,8 +2395,18 @@ static void *pipe_worker(void *arg)
         s_pj_head = j->next;
         if (!s_pj_head) s_pj_tail = NULL;
         pthread_mutex_unlock(&s_pj_lock);
-        if (j->save) { pcache_write(); recipe_save(); free(j); continue; }
+        if (j->save) {
+            pcache_write();
+            recipe_save();
+            free(j);
+            continue;
+        }
+        /* g.pcache again: the same shared cache, so the create goes through g.lock exactly
+         * as warm_one's does. Two workers creating pipelines through one cache at once is
+         * what the Mali driver could not take (issue #62). */
+        pthread_mutex_lock(&g.lock);
         j->result = vkCreateGraphicsPipelines(vkr.dev, g.pcache, 1, &j->pci, NULL, &j->pipe);
+        pthread_mutex_unlock(&g.lock);
         pthread_mutex_lock(&s_pj_lock);
         j->done = 1;
         pthread_cond_broadcast(&s_pj_ready);
@@ -2657,7 +2679,9 @@ static VkPipeline get_pipeline(const VkrPipeKey *k, VkrShader *const sh[3], Layo
     p->next = s_pipes[h];
     s_pipes[h] = p;
     if (!pipe_workers()) {
+        pthread_mutex_lock(&g.lock);
         j->result = vkCreateGraphicsPipelines(vkr.dev, g.pcache, 1, &j->pci, NULL, &j->pipe);
+        pthread_mutex_unlock(&g.lock);
         pipe_finish(p);
         return p->pipe;
     }
@@ -3151,7 +3175,11 @@ int vkr_dispatch(VkrShader *cs, VkrDraw *res, VkImageView storage[8], VkBuffer s
         ci.stage.module = cs->mod;
         ci.stage.pName = "main";
         ci.layout = cp->l->layout;
-        if (vkCreateComputePipelines(vkr.dev, g.pcache, 1, &ci, NULL, &cp->pipe) != VK_SUCCESS) cp->pipe = VK_NULL_HANDLE;
+        {   /* the same shared VkPipelineCache as the graphics workers write through */
+            pthread_mutex_lock(&g.lock);
+            if (vkCreateComputePipelines(vkr.dev, g.pcache, 1, &ci, NULL, &cp->pipe) != VK_SUCCESS) cp->pipe = VK_NULL_HANDLE;
+            pthread_mutex_unlock(&g.lock);
+        }
         cp->next = s_cpipes;
         s_cpipes = cp;
     }
@@ -3717,19 +3745,25 @@ static void pcache_write(void)
     void *data;
     FILE *f;
     pthread_mutex_lock(&one);
-    if (pcache_path(p, sizeof p) && vkGetPipelineCacheData(vkr.dev, g.pcache, &n, NULL) == VK_SUCCESS && n &&
-        (data = malloc(n)) != NULL) {
-        if (vkGetPipelineCacheData(vkr.dev, g.pcache, &n, data) == VK_SUCCESS) {
-            snprintf(tmp, sizeof tmp, "%s.tmp", p);
-            if ((f = fopen(tmp, "wb")) != NULL) {
-                int ok = fwrite(data, 1, n, f) == n;
-                ok = !fclose(f) && ok;
-                if (ok && !rename(tmp, p))
-                    VKR_LOG("pipeline cache saved: %zu KB, %u pipelines made\n", n / 1024, s_pipes_made);
-                else remove(tmp);
+    /* g.lock: vkGetPipelineCacheData reads the same VkPipelineCache the workers create
+     * pipelines through; without this the read can race a create on Mali (issue #62). */
+    if (pcache_path(p, sizeof p)) {
+        pthread_mutex_lock(&g.lock);
+        if (vkGetPipelineCacheData(vkr.dev, g.pcache, &n, NULL) == VK_SUCCESS && n &&
+            (data = malloc(n)) != NULL) {
+            if (vkGetPipelineCacheData(vkr.dev, g.pcache, &n, data) == VK_SUCCESS) {
+                snprintf(tmp, sizeof tmp, "%s.tmp", p);
+                if ((f = fopen(tmp, "wb")) != NULL) {
+                    int ok = fwrite(data, 1, n, f) == n;
+                    ok = !fclose(f) && ok;
+                    if (ok && !rename(tmp, p))
+                        VKR_LOG("pipeline cache saved: %zu KB, %u pipelines made\n", n / 1024, s_pipes_made);
+                    else remove(tmp);
+                }
             }
+            free(data);
         }
-        free(data);
+        pthread_mutex_unlock(&g.lock);
     }
     pthread_mutex_unlock(&one);
 }
